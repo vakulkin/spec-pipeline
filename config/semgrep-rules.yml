@@ -33,6 +33,14 @@ rules:
       - pattern: $EL.outerHTML = $VAL
       - pattern: document.write(...)
 
+  - id: sp-ts-react-xss
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: "Unsafe React HTML injection sink (`dangerouslySetInnerHTML`)."
+    pattern-either:
+      - pattern: <$EL dangerouslySetInnerHTML={...} />
+      - pattern: <$EL dangerouslySetInnerHTML={...}>...</$EL>
+
   - id: sp-py-swallowed-except
     languages: [python]
     severity: WARNING
@@ -65,3 +73,14 @@ rules:
     pattern-either:
       - pattern: var_dump(...)
       - pattern: dd(...)
+
+  - id: sp-php-unsafe-exec
+    languages: [php]
+    severity: ERROR
+    message: "Unsafe dynamic execution or deserialization (`eval`/`unserialize`/`shell_exec`/`passthru`/`proc_open`)."
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: unserialize(...)
+      - pattern: shell_exec(...)
+      - pattern: passthru(...)
+      - pattern: proc_open(...)

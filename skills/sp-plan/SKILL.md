@@ -9,6 +9,6 @@ description: Split SLICE/FULL work into wave-capped vertical stages in docs/PLAN
 2. **Write `docs/PLAN.md` (`<= 10 KB`, `Gate: OPEN`)**: At `0` `BLOCKER`s, enter `Gate: OPEN`:
    - If static type or dead-code validators are missing, make bootstrapping them the first step of `Stage-1` and record `Gate-Fast:` / `Gate-Full:` in `AGENTS.md`.
    - Split into cohesive vertical stages `## Stage-1 [ ] .. ## Stage-N [ ]`, capped at **`<= 5` files (hard max `6`), `<= 6` findings, and `<= 25` turns per stage** (zero forward-stage test deps). Schedule helper extraction first if any target file is `> 800 LOC`.
-   - Organize planned tests by domain/module (`tests/unit/<domain>.test.ts`, `tests/e2e/<screen>.spec.ts`), tagged `[UNIT]`/`[INT]`/`[E2E]`. Defer browser E2E to the final stage / `/sp-ship`.
+   - Organize planned tests by domain/module (grouped by domain/module in the repo's unit/int/e2e suites), tagged `[UNIT]`/`[INT]`/`[E2E]`. Defer browser E2E to the final stage / `/sp-ship`.
    - Per stage include only: (a) Target files (`file:line` for refactors) & Spec/ADR IDs, (b) Applicable verticals (`DOM/UI/INT/DAT/ARC/PERF/SEC/TST`, prune `N/A`), (c) 2-Level Gate commands, (d) 3–5 line Human Check.
 3. **Verify**: Run `python3 -B ~/.gemini/config/plugins/spec-pipeline/scripts/sp-verify.py <repo_root>`, output `Change report`, close to `Gate: CLOSED`.

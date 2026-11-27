@@ -4,20 +4,70 @@
     {
       "id": "macos-sandbox",
       "file": "experience/macos-sandbox.md",
-      "triggers": ["sandbox", "chromium", "headless", "zsh", "mac", "bypass", "playwright"],
+      "triggers": [
+        "sandbox",
+        "chromium",
+        "headless",
+        "zsh",
+        "mac",
+        "bypass",
+        "playwright"
+      ],
       "summary": "Offline Chromium flags, rg fallback, quoting, scratch-first staging, and Playwright webServer cadence under macOS sandbox."
     },
     {
       "id": "sqlite-wasm-opfs",
       "file": "experience/sqlite-wasm-opfs.md",
-      "triggers": ["sqlite", "opfs", "wasm", "trigger", "fts", "pragma"],
+      "triggers": [
+        "sqlite",
+        "opfs",
+        "wasm",
+        "trigger",
+        "fts",
+        "pragma"
+      ],
       "summary": "OPFS SAHPool vs Incognito fallback, deterministic SQLite UDFs, trusted_schema=0, and trigger checks."
     },
     {
       "id": "php-static",
       "file": "experience/php-static.md",
-      "triggers": ["php", "wordpress", "wp", "phpstan", "phpcs", "composer", "symfony", "laravel"],
+      "triggers": [
+        "php",
+        "wordpress",
+        "wp",
+        "phpstan",
+        "phpcs",
+        "composer",
+        "symfony",
+        "laravel"
+      ],
       "summary": "PHPStan override parity (PHP2439), sandbox --debug --no-progress flag, unused-symbol PHPCS checks, and WordPress runtime guards."
+    },
+    {
+      "id": "vue-vite",
+      "file": "experience/vue-vite.md",
+      "triggers": [
+        "vue",
+        "vite",
+        "pinia",
+        "comlink",
+        "vue-tsc",
+        "shallowref"
+      ],
+      "summary": "Vue 3 + Vite: shallowRef for large payloads, toRaw before Worker/Comlink clone, v-html XSS ban, unmount cleanup, vue-tsc/knip solution tsconfig gates."
+    },
+    {
+      "id": "react",
+      "file": "experience/react.md",
+      "triggers": [
+        "react",
+        "jsx",
+        "tsx",
+        "next",
+        "nextjs",
+        "useeffect"
+      ],
+      "summary": "React: dangerouslySetInnerHTML XSS ban, useEffect cleanup, AbortController/stale-response guards, stable refs in virtualized lists, tsc/eslint/knip gates."
     }
   ]
 }

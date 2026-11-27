@@ -153,9 +153,22 @@ def is_in_workspaces(target_path: str, workspaces: list[str]) -> bool:
     return False
 
 
+FILE_PATH_KEYS = ("Path", "path", "TargetFile", "file_path")
+SHELL_NAMES = {"bash", "sh", "zsh", "dash", "ksh"}
+MAX_SHELL_DEPTH = 3
+
+
+def _extract_file_path(args: dict[str, Any]) -> str:
+    for key in FILE_PATH_KEYS:
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
 def _target_key(tool_name: str, args: dict[str, Any]) -> str:
     if tool_name in ("edit_file", "write_file"):
-        raw_p = str(args.get("Path") or "").strip()
+        raw_p = _extract_file_path(args)
         norm_p = os.path.normpath(raw_p) if raw_p else "<empty>"
         return f"{tool_name}:{norm_p}"
     if tool_name == "run_command":
@@ -193,8 +206,18 @@ def _split_shell_segments(cmd: str) -> list[list[str]]:
     return segments
 
 
-def detect_destructive_git(cmd: str) -> str | None:
-    """Return canonical destructive git label if cmd contains a destructive git invocation."""
+def _shell_c_script(rest: list[str]) -> str | None:
+    """Script text of `<shell> [-flags] -c <script>` (also combined flags such as `-lc`)."""
+    for i, tok in enumerate(rest):
+        if not tok.startswith("-") or tok == "--":
+            return None
+        if not tok.startswith("--") and "c" in tok[1:]:
+            return rest[i + 1] if i + 1 < len(rest) else None
+    return None
+
+
+def detect_destructive_git(cmd: str, _depth: int = 0) -> str | None:
+    """Return canonical destructive git label if cmd (or a `bash -c` sub-script) contains a destructive git invocation."""
     for seg in _split_shell_segments(cmd):
         idx = 0
         while idx < len(seg):
@@ -209,6 +232,11 @@ def detect_destructive_git(cmd: str) -> str | None:
                     idx += 1
                 continue
             break
+        if idx < len(seg) and Path(seg[idx]).name.lower() in SHELL_NAMES:
+            inner = _shell_c_script(seg[idx + 1 :])
+            if inner and _depth < MAX_SHELL_DEPTH and (label := detect_destructive_git(inner, _depth + 1)):
+                return label
+            continue
         if idx >= len(seg) or Path(seg[idx]).name.lower() != "git":
             continue
         idx += 1
@@ -321,7 +349,7 @@ def handle_post_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict
         else:
             state["consecutiveFailures"] = 0
             ft.pop(key, None)
-            if tool_name in ("edit_file", "write_file") and is_in_workspaces(str(args.get("Path") or ""), workspaces):
+            if tool_name in ("edit_file", "write_file") and is_in_workspaces(_extract_file_path(args), workspaces):
                 state["dirtyWrite"] = True
         state["failedTargets"] = ft
 

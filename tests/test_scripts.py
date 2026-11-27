@@ -4,6 +4,10 @@
 from __future__ import annotations
 
 import ast
+import asyncio
+import contextlib
+import importlib.util
+import io
 import json
 import os
 import re
@@ -12,6 +16,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = PLUGIN_ROOT / "scripts"
@@ -444,6 +449,18 @@ class TestSpAuditPrep(unittest.TestCase):
                 "const MAX_TAG_NAME_LEN = 120;\nexport const q = { pageSize: 500 };\n",
                 encoding="utf-8",
             )
+            (repo / "src" / "legacy.php").write_text("<?php\n$data = unserialize($raw);\n", encoding="utf-8")
+            (repo / "src" / "Clean.tsx").write_text(
+                "useEffect(() => {\n"
+                "  window.addEventListener('resize', onResize);\n"
+                "  return () => {};\n"
+                "});\n",
+                encoding="utf-8",
+            )
+            (repo / "src" / "Leaky.ts").write_text(
+                "window.addEventListener('resize', onResize);\n",
+                encoding="utf-8",
+            )
 
             proc = run_script("sp-audit-prep.py", ["crosscut", str(repo), "--lens", "all", "--no-external", "--json"])
             self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -453,7 +470,7 @@ class TestSpAuditPrep(unittest.TestCase):
             self.assertTrue(any(h["file"] == "src/Screen.vue" for h in hits["rpc_ipc_calls"]))
             self.assertTrue(any(h["file"] == "src/Screen.vue" for h in hits["swallowed_catch"]))
             self.assertTrue(any("setDensity" in h["snippet"] for h in hits["unawaited_void"]))
-            self.assertTrue(any("KeywordRow" in h["snippet"] for h in hits["shallow_ref_candidates"]))
+            self.assertNotIn("shallow_ref_candidates", hits)
             self.assertTrue(any(h["kind"] == "pageSize:1000" for h in hits["magic_limits"]))
             self.assertTrue(any(h["kind"] == "MAX_TAG_NAME_LEN=120" for h in hits["magic_limits"]))
             dead_tokens = {h["token"] for h in hits["unused_css_tokens"]}
@@ -461,6 +478,19 @@ class TestSpAuditPrep(unittest.TestCase):
             self.assertNotIn("--brand-used", dead_tokens)
             self.assertTrue(any("Phase 1.6" in h["snippet"] for h in hits["legacy_echoes"]))
             self.assertTrue(any("v-html" in h["snippet"] for h in hits["sec_surfaces"]))
+            self.assertTrue(
+                any(h["file"] == "src/legacy.php" and "unserialize($raw)" in h["snippet"] for h in hits["sec_surfaces"])
+            )
+            leak_files = {h["file"] for h in hits["perf_leak_candidates"]}
+            self.assertNotIn("src/Clean.tsx", leak_files)
+            self.assertIn("src/Leaky.ts", leak_files)
+
+            scoped_proc = run_script(
+                "sp-audit-prep.py",
+                ["crosscut", str(repo), "--lens", "all", "--no-external", "--json", "--files", "src/main.css"],
+            )
+            self.assertEqual(scoped_proc.returncode, 0, scoped_proc.stderr)
+            self.assertEqual(json.loads(scoped_proc.stdout)["hits"]["unused_css_tokens"], [])
 
             ext_proc = run_script(
                 "sp-audit-prep.py",
@@ -694,7 +724,7 @@ class TestPluginMetaAndCohesion(unittest.TestCase):
 
         rules_path = PLUGIN_ROOT / "rules" / "AGENTS.md"
         rules_bytes = rules_path.read_bytes()
-        self.assertLessEqual(len(rules_bytes), 4096, f"rules/AGENTS.md too big: {len(rules_bytes)} B")
+        self.assertLessEqual(len(rules_bytes), 2048, f"rules/AGENTS.md too big: {len(rules_bytes)} B")
         self.assertFalse(rules_bytes.decode("utf-8").lstrip().startswith("---"))
         self.assertIsNone(re.search(r"[\u0400-\u04FF]", rules_bytes.decode("utf-8")), "Cyrillic text in rules/AGENTS.md")
 
@@ -703,6 +733,8 @@ class TestPluginMetaAndCohesion(unittest.TestCase):
 
         banned = (
             "/Users/antonvakulov/",
+            "Neon High",
+            "Neon XHigh",
             "enter_plan_mode",
             "exit_plan_mode",
             "CORE.md",
@@ -714,7 +746,7 @@ class TestPluginMetaAndCohesion(unittest.TestCase):
         )
         guided_re = re.compile(r"\bguided\b")
         for path in PLUGIN_ROOT.rglob("*"):
-            if not path.is_file() or "tests" in path.parts or "__pycache__" in path.parts:
+            if not path.is_file() or {"tests", "__pycache__", ".git"} & set(path.parts):
                 continue
             if path.suffix in (".md", ".py", ".js", ".css", ".html", ".json", ".yml", ".svg"):
                 txt = path.read_text(encoding="utf-8", errors="replace")
@@ -996,6 +1028,406 @@ class PromptOwnershipAndDiscoveryTests(unittest.TestCase):
         self.assertIn(f"Modules (`{len(names)}`)", readme)
         for n in names:
             self.assertIn(f"`{n}`", readme)
+
+
+def _load_script(name: str, filename: str):
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS_DIR / filename)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _write_exe(path: Path, body: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/usr/bin/env python3\n" + body, encoding="utf-8")
+    path.chmod(0o755)
+
+
+FAKE_SCANNER = (
+    "import json, os, sys\n"
+    "log = os.environ.get('SP_FAKE_LOG')\n"
+    "if log:\n"
+    "    open(log, 'a').write(os.path.basename(sys.argv[0]) + ' ' + json.dumps(sys.argv[1:]) + '\\n')\n"
+    "if '--report-path' in sys.argv:\n"
+    "    open(sys.argv[sys.argv.index('--report-path') + 1], 'w').write('[]')\n"
+    "print(json.dumps({'results': []}))\n"
+)
+
+
+def _run_runner(args: dict, agent_fn) -> tuple[dict, list[str]]:
+    """Execute sp-wave-runner.py with mocked workflow globals (agent/log/phase/args/WORKSPACES)."""
+    logs: list[str] = []
+    runner = PLUGIN_ROOT / "scripts" / "sp-wave-runner.py"
+    code = compile(runner.read_text(encoding="utf-8"), str(runner), "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+    ns = {
+        "__name__": "sp_wave_runner_under_test",
+        "args": {"plugin_root": str(PLUGIN_ROOT), **args},
+        "WORKSPACES": [],
+        "log": logs.append,
+        "phase": lambda *_a, **_k: None,
+        "agent": agent_fn,
+    }
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        asyncio.run(eval(code, ns))
+    return json.loads(buf.getvalue()), logs
+
+
+def _make_agent(repo: Path, files: list[tuple[str, int]], roles: list[str]):
+    async def agent(prompt, schema=None, role="", type_name="", workspace="", model=""):
+        roles.append(role)
+        if role.startswith("Wave "):
+            for rel, n_lines in files:
+                (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+                (repo / rel).write_text("const x = 1;\n" * n_lines, encoding="utf-8")
+            return {"status": "done", "summary": "implemented", "blocker": "", "changed_files": [r for r, _ in files]}
+        if role.startswith("Fix "):
+            return {"status": "done", "summary": "fixed", "blocker": "", "changed_files": []}
+        return "audit ok"
+
+    return agent
+
+
+PLAN_ONE = "# Plan\n\n## Stage-1 [ ] Build\nTarget files:\n- src/a.ts\n- src/b.ts\n"
+
+
+def _init_feature_repo(td: str, plan: str = PLAN_ONE) -> Path:
+    repo = Path(td)
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "t")
+    _git(repo, "config", "commit.gpgsign", "false")
+    (repo / "docs").mkdir()
+    (repo / "docs" / "PLAN.md").write_text(plan, encoding="utf-8")
+    (repo / "README.md").write_text("demo\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "init")
+    _git(repo, "checkout", "-q", "-b", "feature/demo")
+    return repo
+
+
+class HardeningTests(unittest.TestCase):
+    def test_target_block_shapes(self) -> None:
+        compact = "- **Target files & Spec/ADR IDs:** src/a.ts\n- **Verticals:** DOM\n- **Gate:** verify src/unrelated.ts"
+        self.assertEqual(waves.count_stage_files(compact), ["src/a.ts"])
+        plain = "Target files:\n- src/a.ts\n- src/b.ts\nNotes: see src/other.ts"
+        self.assertEqual(waves.count_stage_files(plain), ["src/a.ts", "src/b.ts"])
+        tests_only = "Target files:\n- tests/unit/a.test.ts\n\nProse mentions src/prod.ts."
+        self.assertEqual(waves.count_stage_files(tests_only), [])
+        long_body = "## Stage-1 [ ] X\n" + "word " * 800
+        with tempfile.TemporaryDirectory() as td:
+            plan = Path(td) / "PLAN.md"
+            plan.write_text(long_body, encoding="utf-8")
+            self.assertIn("[TRUNCATED: stage body > 3500 chars]", waves.parse_plan_stages(plan)[0]["body"])
+
+    def test_inspect_git_state_dirty_paths_and_wip_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_feature_repo(td)
+            (repo / "docs" / "PLAN.md").write_text(PLAN_ONE + "tweak\n", encoding="utf-8")
+            (repo / "docs" / "new dir").mkdir()
+            info = waves.inspect_git_state(repo)
+            self.assertEqual(info["dirtyPaths"], ["docs/PLAN.md"])
+            self.assertTrue(waves.git_head_sha(repo))
+            self.assertEqual(waves.unrelated_dirty_paths(info, "./docs/PLAN.md"), [])
+            (repo / ".hidden.ts").write_text("x\n", encoding="utf-8")
+            info = waves.inspect_git_state(repo)
+            self.assertEqual(waves.unrelated_dirty_paths(info, "docs/PLAN.md"), [".hidden.ts"])
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(waves.git_head_sha(Path(td)), "")
+
+    def test_context_pack_new_file_guard_and_stop_tokens(self) -> None:
+        from _sp_context import build_context_pack, extract_keywords
+
+        self.assertEqual(extract_keywords("`true` `config` `error` `useWidgetState`"), ["useWidgetState"])
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "src").mkdir()
+            (repo / "src" / "mod.ts").write_text("export function useWidgetState() {}\n", encoding="utf-8")
+            pack = build_context_pack(repo, "Create `src/new_mod.ts`, edit `src/mod.ts`, use `useWidgetState`.")
+            self.assertIn("`src/new_mod.ts` (new file to create)", pack)
+            self.assertNotIn("src/new_mod.ts`: 0 hits", pack)
+            stage = {"id": "Stage-1", "rawHeading": "## Stage-1 [ ]", "body": "Create `src/new_mod.ts`, edit `src/mod.ts`, use `useWidgetState`."}
+            prompt = waves.build_stage_prompt(stage, repo, "docs/PLAN.md", [], [])
+            self.assertIn("new file to create", prompt)
+            self.assertNotIn("## Repo Map", prompt)
+
+    def test_context_pack_batches_rg_calls(self) -> None:
+        import shutil
+
+        from _sp_context import build_context_pack
+
+        if not shutil.which("rg"):
+            self.skipTest("rg not installed")
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "src").mkdir()
+            (repo / "src" / "m.ts").write_text("export function alphaThing() {}\nexport function betaThing() {}\nconst gammaThing = 1;\n", encoding="utf-8")
+            real_run = subprocess.run
+            rg_calls: list[list[str]] = []
+
+            def spy(argv, *a, **k):
+                if argv and argv[0] == "rg" and "--files" not in argv:
+                    rg_calls.append(list(argv))
+                return real_run(argv, *a, **k)
+
+            with mock.patch("_sp_context.subprocess.run", side_effect=spy):
+                pack = build_context_pack(repo, "`alphaThing` `betaThing` `gammaThing` `deltaThing` `epsilonThing`")
+            self.assertLessEqual(len(rg_calls), 2, rg_calls)
+            self.assertIn("alphaThing", pack)
+            self.assertIn("`deltaThing`: 0 hits", pack)
+            self.assertIn("-i", rg_calls[-1])
+
+    def test_resolve_ts_configs_jsonc(self) -> None:
+        from _sp_audit_tools import _resolve_ts_configs
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "tsconfig.json").write_text(
+                '{\n  // solution style\n  "files": [], /* none */\n  "url": "http://x.y/*not-a-comment*/",\n'
+                '  "references": [\n    { "path": "./tsconfig.app.json" }, // app\n    { "path": "./tsconfig.node.json" },\n  ],\n}\n',
+                encoding="utf-8",
+            )
+            (repo / "tsconfig.app.json").write_text("{}", encoding="utf-8")
+            (repo / "tsconfig.node.json").write_text("{}", encoding="utf-8")
+            self.assertEqual([p.name for p in _resolve_ts_configs(repo)], ["tsconfig.app.json", "tsconfig.node.json"])
+
+    def test_scanners_target_repo_root_without_prefix(self) -> None:
+        from _sp_audit_tools import _resolve_target, run_gitleaks, run_jscpd, run_semgrep
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "src").mkdir()
+            (repo / "scripts").mkdir()
+            (repo / "scripts" / "deploy.py").write_text("x = 1\n", encoding="utf-8")
+            self.assertEqual(_resolve_target(repo, ""), repo)
+            self.assertEqual(_resolve_target(repo, "missing/dir"), repo)
+            self.assertEqual(_resolve_target(repo, "src"), (repo / "src").resolve())
+            for tool in ("semgrep", "gitleaks", "jscpd"):
+                _write_exe(repo / "node_modules" / ".bin" / tool, FAKE_SCANNER)
+            log = repo / "fake.log"
+            with mock.patch.dict(os.environ, {"SP_FAKE_LOG": str(log)}):
+                run_semgrep(repo, "", PLUGIN_ROOT / "config" / "semgrep-rules.yml")
+                run_gitleaks(repo, "")
+                run_jscpd(repo, "")
+            calls = {ln.split(" ", 1)[0]: json.loads(ln.split(" ", 1)[1]) for ln in log.read_text(encoding="utf-8").splitlines()}
+            self.assertEqual(calls["semgrep"][-1], str(repo))
+            self.assertEqual(calls["gitleaks"][calls["gitleaks"].index("dir") + 1], str(repo))
+            self.assertIn("--config", calls["gitleaks"])
+            self.assertEqual(calls["jscpd"][-1], str(repo))
+            self.assertIn("vendor", calls["semgrep"])
+            self.assertTrue(any("vendor" in a for a in calls["jscpd"]))
+
+    def test_scoped_external_findings_are_filtered_before_truncation(self) -> None:
+        from _sp_audit_tools import parse_semgrep_results
+
+        raw = [{"check_id": "r.a", "path": f"src/f{i}.ts", "start": {"line": 1}, "extra": {"severity": "ERROR", "message": "m"}} for i in range(60)]
+        raw.append({"check_id": "r.b", "path": "src/changed.ts", "start": {"line": 3}, "extra": {"severity": "INFO", "message": "m"}})
+        with tempfile.TemporaryDirectory() as td:
+            findings, counts = parse_semgrep_results(raw, Path(td), Path(td), {"src/changed.ts"})
+        self.assertEqual([f["file"] for f in findings], ["src/changed.ts"])
+        self.assertEqual(counts["ERROR"], 0)
+
+    def test_safe_gate_env_and_chain_reject_meta_ansi_head_tail(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            ok = waves.run_deterministic_gate(
+                repo, PLUGIN_ROOT,
+                ["FOO=1 python3 -c \"import os, sys; sys.exit(0 if os.environ['FOO'] == '1' else 4)\" && python3 -c 'print(1)'"],
+            )
+            self.assertTrue(ok["passed"], ok)
+            for bad in ("echo a | cat", "echo a; echo b", "echo $(whoami)", "echo a > out.txt"):
+                res = waves.run_deterministic_gate(repo, PLUGIN_ROOT, [bad])
+                self.assertFalse(res["passed"], bad)
+                self.assertEqual(res["results"][-1]["exitCode"], -2, bad)
+                self.assertIn("metacharacter", res["errorTail"])
+            self.assertFalse((repo / "out.txt").exists())
+            ansi = waves.run_deterministic_gate(
+                repo, PLUGIN_ROOT, ["python3 -c 'import sys; sys.stderr.write(chr(27) + \"[31mRED\" + chr(27) + \"[0m boom\"); sys.exit(1)'"]
+            )
+            self.assertIn("RED boom", ansi["errorTail"])
+            self.assertNotIn("\x1b", ansi["errorTail"])
+            long_err = waves.run_deterministic_gate(
+                repo, PLUGIN_ROOT, ["python3 -c 'import sys; sys.stderr.write(\"ROOTCAUSE\" + \"x\" * 6000 + \"ENDLINE\"); sys.exit(1)'"]
+            )
+            self.assertIn("ROOTCAUSE", long_err["errorTail"])
+            self.assertIn("ENDLINE", long_err["errorTail"])
+            self.assertIn("(truncated)", long_err["errorTail"])
+            self.assertLess(len(long_err["errorTail"]), 3100)
+            missing = waves.run_deterministic_gate(repo, PLUGIN_ROOT, ["definitely-not-a-command-xyz"])
+            self.assertEqual(missing["results"][-1]["exitCode"], 127)
+        self.assertNotIn("shell=True", (SCRIPTS_DIR / "_sp_waves.py").read_text(encoding="utf-8"))
+        runner_src = (SCRIPTS_DIR / "sp-wave-runner.py").read_text(encoding="utf-8")
+        self.assertNotIn("log(final_sync_report)", runner_src)
+        self.assertIn("finalSyncSummary", runner_src)
+
+    def test_guard_blocks_shell_wrapped_git_and_reads_file_keys(self) -> None:
+        guard = _load_script("sp_guard_under_test", "sp-guard.py")
+        self.assertEqual(guard.detect_destructive_git('bash -c "git reset --hard"'), "git reset --hard")
+        self.assertEqual(guard.detect_destructive_git("sh -c 'git clean -fd'"), "git clean -f")
+        self.assertEqual(guard.detect_destructive_git("sudo zsh -lc 'git push --force origin main'"), "git push --force")
+        self.assertIsNone(guard.detect_destructive_git("bash -c 'echo hello'"))
+        self.assertIsNone(guard.detect_destructive_git("bash script.sh"))
+        self.assertEqual(guard._target_key("edit_file", {"TargetFile": "a/b.py"}), "edit_file:a/b.py")
+        self.assertEqual(guard._target_key("write_file", {"path": "c.py"}), "write_file:c.py")
+        self.assertEqual(guard._target_key("edit_file", {"Path": "d.py"}), "edit_file:d.py")
+        self.assertEqual(guard._extract_file_path({"file_path": "e.py"}), "e.py")
+
+    def test_verify_checks_wave_plans_and_short_ids(self) -> None:
+        verify = _load_script("sp_verify_under_test", "sp-verify.py")
+        warn = verify.check_completed_plan([(1, "## Wave-1 [x] a"), (2, "## Move-2 `[x]` b")])
+        self.assertIn("2 stage(s)", warn or "")
+        self.assertIsNone(verify.check_completed_plan([(1, "## Wave-1 [x] a"), (2, "## Move-2 [ ] b")]))
+        self.assertTrue(verify.SINGLE_ID_RE.search("see BR-12"))
+        self.assertTrue(verify.SPEC_DEF_RE.match("- **BR-12**: rule"))
+        self.assertTrue(verify.SPEC_DEF_RE.match("- **BR-001**: rule"))
+
+    def test_runner_gate_failure_keeps_stage_unchecked(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "docs").mkdir()
+            (repo / "docs" / "PLAN.md").write_text(PLAN_ONE, encoding="utf-8")
+            roles: list[str] = []
+            report, _ = _run_runner(
+                {"repo_root": str(repo), "gate_full": ["python3 -c 'import sys; sys.exit(3)'"], "auto_commit": "off", "run_final_sync": False},
+                _make_agent(repo, [("src/a.ts", 3)], roles),
+            )
+            self.assertEqual(report["haltedReason"], "Stage-1_gate_failed")
+            self.assertEqual(roles, ["Wave Stage-1", "Fix Stage-1"])
+            plan_text = (repo / "docs" / "PLAN.md").read_text(encoding="utf-8")
+            self.assertIn("## Stage-1 [ ] Build", plan_text)
+            self.assertFalse(waves.verify_stage_marked_done(repo / "docs" / "PLAN.md", "Stage-1"))
+            self.assertEqual(report["completed"], [])
+
+    def test_runner_gate_pass_marks_commits_and_keeps_committed_files_in_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_feature_repo(td)
+            (repo / "docs" / "PLAN.md").write_text(PLAN_ONE + "Note: pre-existing plan edit\n", encoding="utf-8")
+            start_sha = waves.git_head_sha(repo)
+            roles: list[str] = []
+            report, logs = _run_runner(
+                {"repo_root": str(repo), "gate_full": ["python3 -c 'print(1)'"]},
+                _make_agent(repo, [("src/a.ts", 5)], roles),
+            )
+            self.assertIsNone(report["haltedReason"], report)
+            self.assertEqual(report["completed"], ["Stage-1"])
+            self.assertTrue(waves.verify_stage_marked_done(repo / "docs" / "PLAN.md", "Stage-1"))
+            self.assertEqual(report["commits"][0]["status"], "committed")
+            self.assertNotEqual(waves.git_head_sha(repo), start_sha)
+            self.assertIn("src/a.ts", waves.collect_changed_files(repo, [], base_sha=start_sha))
+            self.assertNotIn("src/a.ts", waves.collect_changed_files(repo, []))
+            self.assertEqual(waves.count_changed_lines(repo, start_sha, ["src/a.ts"]), 5)
+            self.assertTrue(report["finalSyncSkipped"].startswith("tiny delta (1 files, 5 lines)"), report)
+            self.assertFalse(report["finalSyncRan"])
+            self.assertNotIn("Final Sync Audit", roles)
+            self.assertTrue(any(ln.startswith("SKIP Final Sync") for ln in logs))
+
+    def test_runner_unrelated_dirty_file_disables_wip_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_feature_repo(td)
+            (repo / "stray.txt").write_text("unrelated\n", encoding="utf-8")
+            report, logs = _run_runner(
+                {"repo_root": str(repo), "gate_full": ["python3 -c 'print(1)'"], "run_final_sync": False},
+                _make_agent(repo, [("src/a.ts", 2)], []),
+            )
+            self.assertEqual(report["commits"][0]["status"], "skipped")
+            self.assertIn("auto_commit=off", report["commits"][0]["reason"])
+            self.assertTrue(any("Pre-existing dirty working tree detected" in ln for ln in logs))
+
+    def test_runner_larger_delta_runs_scoped_final_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_feature_repo(td)
+            start_sha = waves.git_head_sha(repo)
+            roles: list[str] = []
+            seen: dict = {}
+
+            def fake_prescan(repo_root, plugin_root, changed_files=None, base_sha=""):
+                seen.update(changed=list(changed_files or []), base=base_sha)
+                return "prescan-ok"
+
+            with mock.patch.object(waves, "run_final_prescan", side_effect=fake_prescan):
+                report, logs = _run_runner(
+                    {"repo_root": str(repo), "gate_full": ["python3 -c 'print(1)'"]},
+                    _make_agent(repo, [("src/a.ts", 60), ("src/b.ts", 60)], roles),
+                )
+            self.assertTrue(report["finalSyncRan"], report)
+            self.assertIn("Final Sync Audit", roles)
+            self.assertEqual(sorted(seen["changed"]), ["src/a.ts", "src/b.ts"])
+            self.assertEqual(seen["base"], start_sha)
+            self.assertTrue(any(ln.startswith("Final Sync complete (") for ln in logs))
+            self.assertNotIn("audit ok", logs)
+
+    def test_audit_prep_digest_and_scoped_crosscut(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "src").mkdir()
+            (repo / "src" / "a.ts").write_text("export const a = 1;\n// @spec BR-001\n", encoding="utf-8")
+            (repo / "src" / "b.ts").write_text("export const b = eval('1');\n", encoding="utf-8")
+            for tool in ("semgrep", "gitleaks", "jscpd"):
+                _write_exe(repo / "node_modules" / ".bin" / tool, FAKE_SCANNER)
+            proc = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS_DIR / "sp-audit-prep.py"), "digest", str(repo), "--lens", "all"],
+                capture_output=True, text=True, timeout=90, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            for section in ("=== verify", "=== dead-code", "=== outline", "=== crosscut", "=== anchors"):
+                self.assertIn(section, proc.stdout)
+            self.assertIn("BR-001", proc.stdout)
+            self.assertLess(len(proc.stdout), 12000)
+            scoped = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS_DIR / "sp-audit-prep.py"), "crosscut", str(repo), "--lens", "all", "--files", "src/a.ts"],
+                capture_output=True, text=True, timeout=60, check=False,
+            )
+            self.assertEqual(scoped.returncode, 0, scoped.stderr)
+            self.assertIn("files=1)", scoped.stdout)
+
+
+class PolyglotParityTests(unittest.TestCase):
+    def test_adr_def_re_accepts_one_to_three_digits(self) -> None:
+        verify = _load_script("sp_verify_adr_re", "sp-verify.py")
+        for row in ("| ADR-1 | Title |", "| ADR-001 | Title |"):
+            self.assertIsNotNone(verify.ADR_DEF_RE.match(row), row)
+
+    def test_run_dead_code_detects_php_vendor_bin_and_go_vet(self) -> None:
+        import _sp_audit_tools as tools
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            (repo / "composer.json").write_text("{}\n", encoding="utf-8")
+            (repo / "go.mod").write_text("module example.com/x\n", encoding="utf-8")
+            _write_exe(repo / "vendor" / "bin" / "phpstan", "raise SystemExit(0)\n")
+            bindir = Path(td) / "bin"
+            _write_exe(bindir / "go", "raise SystemExit(0)\n")
+            (bindir / "python3").symlink_to(sys.executable)
+            buf = io.StringIO()
+            with mock.patch.dict(os.environ, {"PATH": str(bindir)}), contextlib.redirect_stdout(buf):
+                rc = tools.run_dead_code(repo, True)
+            self.assertEqual(rc, 0, buf.getvalue())
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["status"], "PASS")
+            names = {c["tool"] for c in payload["checks"]}
+            self.assertEqual(names, {"phpstan", "go-vet"})
+
+    def test_experience_index_cards_exist(self) -> None:
+        idx = json.loads((PLUGIN_ROOT / "experience" / "index.json").read_text(encoding="utf-8"))
+        ids = {c["id"] for c in idx["cards"]}
+        self.assertEqual(ids, {"macos-sandbox", "sqlite-wasm-opfs", "php-static", "vue-vite", "react"})
+        for card in idx["cards"]:
+            card_path = PLUGIN_ROOT / card["file"]
+            self.assertTrue(card_path.is_file(), card["file"])
+            self.assertLessEqual(card_path.stat().st_size, 1536, card["file"])
+            self.assertTrue(card["triggers"])
+
+    def test_core_prompts_are_stack_agnostic(self) -> None:
+        forbidden = ("en.ts", "ru.ts", "Comlink", "OPFS", "UI Lab", "Playwright", "Zod")
+        core = [PLUGIN_ROOT / "rules" / "AGENTS.md", PLUGIN_ROOT / "references" / "verticals.md"]
+        core += sorted((PLUGIN_ROOT / "agents").glob("*.md"))
+        core += sorted((PLUGIN_ROOT / "skills").glob("*/SKILL.md"))
+        self.assertGreaterEqual(len(core), 13)
+        for path in core:
+            txt = path.read_text(encoding="utf-8")
+            for needle in forbidden:
+                self.assertNotIn(needle, txt, f"Stack-specific token {needle!r} in {path}")
 
 
 if __name__ == "__main__":

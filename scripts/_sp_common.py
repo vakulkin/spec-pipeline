@@ -6,9 +6,11 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 # SSoT Memory & Cohesion Budgets
@@ -41,6 +43,54 @@ WALK_SKIP_DIRS = BASE_SKIP_DIRS
 
 FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 QUOTED_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
+KNIP_CONFIG_NAMES = (
+    "knip.json", "knip.jsonc", "knip.ts", "knip.js",
+    "knip.config.ts", "knip.config.js", "knip.config.mjs",
+)
+STAGE_HEADING_RE = re.compile(r"^##\s+((?:Stage|Wave|Move)[-\s]?\d+)\b(.*)$", re.IGNORECASE)
+CHECK_RE = re.compile(r"`?\[([ xX])\]`?")
+
+
+def strip_jsonc(text: str) -> str:
+    """Remove `//` and `/* */` comments outside double-quoted strings plus trailing commas before `}`/`]`."""
+    out: list[str] = []
+    n, i = len(text), 0
+    in_str = False
+    last_comma: int | None = None
+    while i < n:
+        c = text[i]
+        if in_str:
+            out.append(c)
+            if c == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if c == '"':
+                in_str = False
+            i += 1
+            continue
+        if c == "/" and text.startswith("//", i):
+            while i < n and text[i] not in "\r\n":
+                i += 1
+            continue
+        if c == "/" and text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            out.append(" ")
+            continue
+        if c == '"':
+            in_str, last_comma = True, None
+        elif c == ",":
+            last_comma = len(out)
+        elif c in "}]":
+            if last_comma is not None:
+                out[last_comma] = ""
+            last_comma = None
+        elif not c.isspace():
+            last_comma = None
+        out.append(c)
+        i += 1
+    return "".join(out)
 
 
 def atomic_write_text(path: Path, text: str) -> None:
@@ -114,47 +164,13 @@ def is_prod_code_path(rel_path: str) -> bool:
 
 
 def list_prod_files(repo_root: Path, prefix: str = "", is_git: bool | None = None) -> list[tuple[str, Path]]:
-    """List first-party production files respecting .gitignore when inside a git worktree."""
+    """First-party production files (.gitignore-aware via `list_repo_files`), optionally under a path prefix."""
     norm_prefix = prefix.strip().replace("\\", "/").lstrip("./")
-    candidates: list[tuple[str, Path]] = []
-    used_git = False
-
-    if is_git is not False:
-        try:
-            proc = subprocess.run(
-                [
-                    "git", "-c", "core.quotePath=false", "-C", str(repo_root),
-                    "ls-files", "--cached", "--others", "--exclude-standard", "-z",
-                ],
-                capture_output=True,
-                timeout=5,
-                check=False,
-            )
-            if proc.returncode == 0:
-                used_git = True
-                for rel in sorted(set(proc.stdout.decode("utf-8", errors="replace").split("\0"))):
-                    if not rel or not is_prod_code_path(rel):
-                        continue
-                    if norm_prefix and not rel.startswith(norm_prefix):
-                        continue
-                    fp = repo_root / rel
-                    if fp.is_file():
-                        candidates.append((rel, fp))
-        except (OSError, subprocess.TimeoutExpired):
-            used_git = False
-
-    if not used_git:
-        for root, dirnames, filenames in os.walk(repo_root):
-            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_CODE_DIRS and not d.startswith("."))
-            for fname in sorted(filenames):
-                fp = Path(root) / fname
-                rel = str(fp.relative_to(repo_root)).replace("\\", "/")
-                if not is_prod_code_path(rel):
-                    continue
-                if norm_prefix and not rel.startswith(norm_prefix):
-                    continue
-                candidates.append((rel, fp))
-    return candidates
+    return [
+        (rel, repo_root / rel)
+        for rel in list_repo_files(repo_root, skip_dirs=SKIP_CODE_DIRS, is_git=is_git)
+        if is_prod_code_path(rel) and (not norm_prefix or rel.startswith(norm_prefix))
+    ]
 
 
 LOCKFILE_NAMES = {"package-lock.json", "composer.lock", "pnpm-lock.yaml", "yarn.lock"}
@@ -163,11 +179,9 @@ ARTIFACT_PATTERNS = ("*.lock", "*.min.js", "*.min.css", "*.map", "*.pyc", "*.sql
 
 def _keep_repo_path(rel: str, skip_dirs: set[str]) -> bool:
     parts = rel.split("/")
-    dirs = parts[:-1]
-    if any(p in skip_dirs or p.startswith(".") for p in dirs):
+    if any(p in skip_dirs or p.startswith(".") for p in parts[:-1]):
         return False
-    parent = "/".join(dirs) + "/"
-    if any("/" in d and (parent.startswith(f"{d}/") or f"/{d}/" in f"/{parent}") for d in skip_dirs):
+    if any("/" in d and (rel.startswith(d + "/") or f"/{d}/" in rel) for d in skip_dirs):
         return False
     name = parts[-1]
     return name not in LOCKFILE_NAMES and not any(fnmatch.fnmatch(name, pat) for pat in ARTIFACT_PATTERNS)
@@ -356,3 +370,96 @@ def check_markdown_tables(rel_path: str, active_lines: list[tuple[int, str]]) ->
             if got != expected:
                 errors.append(f"{rel_path}:{lineno} table pipe mismatch (expected {expected}, got {got})")
     return errors
+
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def format_error_tail(text: str, limit: int = 3000) -> str:
+    """Strip ANSI codes; over `limit` keep the first 1200 and last 1600 chars so root-cause lines survive."""
+    clean = ANSI_RE.sub("", text or "").strip()
+    if len(clean) <= limit:
+        return clean
+    return clean[:1200] + "\n... (truncated) ...\n" + clean[-1600:]
+
+
+def _split_safe_segments(cmd: str) -> tuple[list[str], str]:
+    """Split on unquoted `&&`; return ([], error) when an unquoted shell metacharacter is present."""
+    segs: list[str] = []
+    cur: list[str] = []
+    quote: str | None = None
+    i, n = 0, len(cmd)
+    while i < n:
+        c = cmd[i]
+        if quote:
+            cur.append(c)
+            if c == "\\" and quote == '"' and i + 1 < n:
+                cur.append(cmd[i + 1])
+                i += 2
+                continue
+            if c == quote:
+                quote = None
+        elif c == "\\" and i + 1 < n:
+            cur.extend((c, cmd[i + 1]))
+            i += 2
+            continue
+        elif c in "'\"":
+            quote = c
+            cur.append(c)
+        elif cmd.startswith("&&", i):
+            segs.append("".join(cur))
+            cur = []
+            i += 2
+            continue
+        elif c in "|;`<>\n&" or cmd.startswith("$(", i):
+            return [], f"unsupported unquoted shell metacharacter {c!r} (allowed: quoting, `&&`, leading KEY=VAL)"
+        else:
+            cur.append(c)
+        i += 1
+    if quote:
+        return [], "unterminated quote"
+    segs.append("".join(cur))
+    return segs, ""
+
+
+def run_safe_command(cmd: str, cwd: Path, timeout: int) -> tuple[int, str]:
+    """Run `a && b` command lines with shell=False. Returns (exit code, output); -2 = rejected, 127 = not found."""
+    segs, err = _split_safe_segments(cmd.strip())
+    if err:
+        return -2, err
+    deadline = time.monotonic() + timeout
+    workdir = Path(cwd)
+    out: list[str] = []
+    for seg in segs:
+        try:
+            toks = shlex.split(seg)
+        except ValueError as exc:
+            return -2, f"cannot parse command: {exc}"
+        env = os.environ.copy()
+        while toks and ENV_ASSIGN_RE.match(toks[0]):
+            key, val = toks.pop(0).split("=", 1)
+            env[key] = val
+        if not toks:
+            return -2, "empty command segment"
+        if toks[0] == "cd":
+            if len(toks) != 2:
+                return -2, "cd needs exactly one argument"
+            workdir = (workdir / toks[1]).resolve()
+            if not workdir.is_dir():
+                return 1, f"cd: no such directory: {toks[1]}"
+            continue
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        try:
+            proc = subprocess.run(
+                toks, shell=False, cwd=str(workdir), env=env,
+                capture_output=True, text=True, timeout=remaining, check=False,
+            )
+        except FileNotFoundError as exc:
+            return 127, f"command not found: {toks[0]} ({exc})"
+        out.append((proc.stdout or "") + (proc.stderr or ""))
+        if proc.returncode != 0:
+            return proc.returncode, "\n".join(out)
+    return 0, "\n".join(out)

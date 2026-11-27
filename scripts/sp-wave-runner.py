@@ -86,12 +86,14 @@ async def _run_waves_locked() -> None:
     gate_cmds = [str(c) for c in raw_override] if isinstance(raw_override, list) else list(gate_info["full"])
     fast_cmds = list(gate_info["fast"])
     git_info = waves.inspect_git_state(repo_root)
-    if auto_commit_mode == "auto" and git_info["isGit"] and waves.unrelated_dirty_paths(git_info, plan_rel):
+    unrelated_dirty = waves.unrelated_dirty_paths(git_info, plan_rel)
+    if auto_commit_mode == "auto" and git_info["isGit"] and unrelated_dirty:
         log(
             "WARNING: Pre-existing dirty working tree detected; disabling auto WIP commits for this run "
-            "to avoid sweeping unrelated edits"
+            f"to avoid sweeping unrelated edits ({', '.join(unrelated_dirty[:5])})"
         )
         auto_commit_mode = "off"
+    start_sha = waves.git_head_sha(repo_root) or (waves.GIT_EMPTY_TREE if git_info["isGit"] else "")
 
     log(
         f"Repo={repo_root.name} | Pending={len(stages)} | Worker={worker_type}({worker_model}) | "
@@ -208,20 +210,27 @@ async def _run_waves_locked() -> None:
 
     final_sync_report = ""
     final_sync_ran = False
+    final_sync_skipped = ""
     if halted_reason is None and run_final_sync:
-        phase("Final Read-Only /sp-sync")
-        prescan = waves.run_final_prescan(repo_root, plugin_root)
-        sync_prompt = waves.build_final_sync_prompt(repo_root, plugin_root, prescan, changed_all)
-        final_sync_report = await agent(
-            sync_prompt,
-            schema={"type": "string"},
-            role="Final Sync Audit",
-            type_name="sp-cold-eyes",
-            workspace="inherit",
-            model=sync_model,
-        )
-        final_sync_ran = True
-        log(final_sync_report)
+        scoped_changed = waves.collect_changed_files(repo_root, changed_all, base_sha=start_sha)
+        changed_lines = waves.count_changed_lines(repo_root, start_sha, scoped_changed)
+        if not args.get("force_final_sync") and len(scoped_changed) <= 2 and changed_lines < 80:
+            final_sync_skipped = f"tiny delta ({len(scoped_changed)} files, {changed_lines} lines)"
+            log(f"SKIP Final Sync: {final_sync_skipped}")
+        else:
+            phase("Final Read-Only /sp-sync")
+            prescan = waves.run_final_prescan(repo_root, plugin_root, scoped_changed, start_sha)
+            sync_prompt = waves.build_final_sync_prompt(repo_root, plugin_root, prescan, scoped_changed, start_sha)
+            final_sync_report = await agent(
+                sync_prompt,
+                schema={"type": "string"},
+                role="Final Sync Audit",
+                type_name="sp-cold-eyes",
+                workspace="inherit",
+                model=sync_model,
+            )
+            final_sync_ran = True
+            log(f"Final Sync complete ({len(final_sync_report)} chars)")
 
     report = {
         "completed": completed,
@@ -231,6 +240,7 @@ async def _run_waves_locked() -> None:
         "commits": commits,
         "skippedE2e": gate_info["skippedE2e"],
         "finalSyncRan": final_sync_ran,
+        "finalSyncSkipped": final_sync_skipped,
         "finalSyncSummary": final_sync_report[:2500] if final_sync_report else "",
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))

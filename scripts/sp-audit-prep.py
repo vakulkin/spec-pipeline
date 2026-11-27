@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Deterministic read-only audit pre-scanner & CLI for /sp-sync (outline | crosscut | anchors | dead-code)."""
+"""Deterministic read-only audit pre-scanner & CLI for /sp-sync (outline | crosscut | anchors | dead-code | digest)."""
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
 import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -70,9 +73,6 @@ SKIP_METHOD_NAMES = {"if", "for", "while", "switch", "catch", "else", "return", 
 RPC_CALL_RE = re.compile(r"\b(?:[A-Za-z_$][\w$]*(?:Rpc|Api|Client)\.[A-Za-z_$][\w$]*|postMessage|Comlink\.proxy|ipcRenderer\.invoke)\s*\(")
 CATCH_RE = re.compile(r"\bcatch\b(?:\s*\([^)]*\))?\s*\{")
 VOID_ASYNC_RE = re.compile(r"\bvoid\s+([A-Za-z_$][\w$]*\.[A-Za-z_$][\w$.]*)\s*\(")
-SHALLOW_REF_CANDIDATE_RE = re.compile(
-    r"\bref\s*<\s*[^>]*(?:Row\s*\[\]|Item\s*\[\]|Entity\s*\[\]|Record\s*\[\]|Snapshot\b|Summary\b|Result\b|Facets?\b)"
-)
 PAGE_SIZE_RE = re.compile(r"\bpageSize\s*:\s*(\d+)\b")
 MAGIC_CONST_RE = re.compile(r"\b(?:const|let)\s+(MAX_[A-Z0-9_]+|PAGE_SIZE|[A-Z_]+_LIMIT)\s*=\s*(\d[\d_]*)\b")
 SLICE_LIMIT_RE = re.compile(r"\.slice\s*\(\s*0\s*,\s*(\d+)\s*\)")
@@ -85,12 +85,16 @@ LEGACY_COMMENT_RE = re.compile(
 SEMGREP_SEC_SURFACE_RE = re.compile(r"\beval\s*\(|\bnew\s+Function\b|\binnerHTML\b|\bouterHTML\b|\bdocument\.write\s*\(")
 SEC_SURFACE_EXTRA_RE = re.compile(
     r"\bv-html\b|\bdangerouslySetInnerHTML\b|"
+    r"\bunserialize\s*\(|\bshell_exec\s*\(|\bpassthru\s*\(|\bproc_open\s*\(|"
     r"AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|sk-[A-Za-z0-9]{20,}|"
     r"ghp_[A-Za-z0-9]{36}|BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY"
 )
 RAW_SVG_RE = re.compile(r"<svg\b", re.IGNORECASE)
 PERF_RESOURCE_RE = re.compile(r"\b(?:setInterval|ResizeObserver|URL\.createObjectURL|(?:window|document)\.addEventListener)\b")
-PERF_CLEANUP_RE = re.compile(r"\b(?:onBeforeUnmount|onUnmounted|clearInterval|removeEventListener|disconnect|revokeObjectURL)\b")
+PERF_CLEANUP_RE = re.compile(
+    r"\b(?:onBeforeUnmount|onUnmounted|clearInterval|removeEventListener|disconnect|revokeObjectURL|AbortController)\b"
+    r"|\b(?:abort|dispose|destroy)\s*\(|\breturn\s*\(\s*\)\s*=>"
+)
 OPTIONAL_TOOLS = ("rg", "semgrep", "jscpd", "gitleaks", "knip", "eslint", "ruff")
 
 # Spec anchor patterns
@@ -328,8 +332,17 @@ def _is_swallowed_catch(lines: list[str], idx: int) -> bool:
     return joined.strip() == ""
 
 
-def cmd_crosscut(repo_root: Path, lens: str, prefix: str, as_json: bool, run_external: bool = True) -> int:
+def cmd_crosscut(
+    repo_root: Path,
+    lens: str,
+    prefix: str,
+    as_json: bool,
+    run_external: bool = True,
+    only_files: set[str] | None = None,
+) -> int:
     files = list_prod_files(repo_root, prefix)
+    if only_files is not None:
+        files = [(rel, fp) for rel, fp in files if rel in only_files]
     lens_norm = lens.strip().lower()
     want_arch = lens_norm in ("all", "arch")
     want_sec = lens_norm in ("all", "sec")
@@ -337,7 +350,7 @@ def cmd_crosscut(repo_root: Path, lens: str, prefix: str, as_json: bool, run_ext
     want_perf = lens_norm in ("all", "perf")
 
     external_results = (
-        run_external_scanners(repo_root, lens_norm, prefix, SCRIPT_DIR.parent) if run_external else []
+        run_external_scanners(repo_root, lens_norm, prefix, SCRIPT_DIR.parent, only_files) if run_external else []
     )
     semgrep_verified = any(r.get("tool") == "semgrep" and r.get("status") == "VERIFIED" for r in external_results)
 
@@ -345,7 +358,6 @@ def cmd_crosscut(repo_root: Path, lens: str, prefix: str, as_json: bool, run_ext
         "rpc_ipc_calls": [],
         "swallowed_catch": [],
         "unawaited_void": [],
-        "shallow_ref_candidates": [],
         "magic_limits": [],
         "unused_css_tokens": [],
         "legacy_echoes": [],
@@ -387,8 +399,6 @@ def cmd_crosscut(repo_root: Path, lens: str, prefix: str, as_json: bool, run_ext
                 by_category["swallowed_catch"].append({"file": rel, "line": lineno, "snippet": line.strip()[:100]})
             if want_arch and not skip_semgrep_js and VOID_ASYNC_RE.search(line):
                 by_category["unawaited_void"].append({"file": rel, "line": lineno, "snippet": line.strip()[:100]})
-            if (want_arch or want_perf) and ext in (".vue", ".ts", ".tsx") and SHALLOW_REF_CANDIDATE_RE.search(line):
-                by_category["shallow_ref_candidates"].append({"file": rel, "line": lineno, "snippet": line.strip()[:100]})
             if want_arch:
                 if (pm := PAGE_SIZE_RE.search(line)):
                     page_size_map.setdefault(pm.group(1), []).append(f"{rel}:{lineno}")
@@ -425,7 +435,7 @@ def cmd_crosscut(repo_root: Path, lens: str, prefix: str, as_json: bool, run_ext
             if len(locs) >= 2:
                 by_category["magic_limits"].append({"kind": key, "count": len(locs), "locations": locs})
 
-    if (want_arch or want_ui) and css_defs:
+    if (want_arch or want_ui) and css_defs and only_files is None:
         non_css_corpus = "\n".join(txt for _, txt in all_non_css_texts)
         full_corpus = non_css_corpus + "\n" + "\n".join(all_css_texts)
         seen_tok: set[str] = set()
@@ -461,7 +471,8 @@ def cmd_crosscut(repo_root: Path, lens: str, prefix: str, as_json: bool, run_ext
                 print(f"  {tool}: {st} ({res.get('reason', '')})")
                 continue
             if tool == "jscpd":
-                print(f"  jscpd: VERIFIED (clones={res['clones']}, dupLines={res['duplicatedLines']}, pct={res['percentage']}%)")
+                pct = "scoped" if res["percentage"] is None else f"{res['percentage']}%"
+                print(f"  jscpd: VERIFIED (clones={res['clones']}, dupLines={res['duplicatedLines']}, pct={pct})")
                 for cl in res.get("topClones", [])[:10]:
                     print(f"    {cl['lines']:>3}L | {cl['fileA']} <-> {cl['fileB']}")
             elif tool == "gitleaks":
@@ -560,9 +571,49 @@ def cmd_anchors(repo_root: Path, as_json: bool) -> int:
     return 0
 
 
+DIGEST_CAPS = {"verify": 1200, "dead-code": 1200, "outline": 2500, "crosscut": 3500, "anchors": 1200}
+
+
+def _capture(fn: Any, *fn_args: Any) -> tuple[int, str]:
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = fn(*fn_args)
+    return rc, buf.getvalue().strip()
+
+
+def cmd_digest(repo_root: Path, lens: str, prefix: str) -> int:
+    """One invocation: sp-verify --full-scan + dead-code + outline + crosscut (+ anchors for sync/all), each bounded."""
+    lens_norm = lens.strip().lower()
+    results: list[tuple[str, int, str]] = []
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT_DIR / "sp-verify.py"), str(repo_root), "--full-scan"],
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        results.append(("verify", proc.returncode, (proc.stdout or proc.stderr).strip()))
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        results.append(("verify", -1, str(exc)))
+    results.append(("dead-code", *_capture(run_dead_code, repo_root, False)))
+    results.append(("outline", *_capture(cmd_outline, repo_root, 500, prefix, False)))
+    results.append(("crosscut", *_capture(cmd_crosscut, repo_root, lens_norm, prefix, False)))
+    if lens_norm in ("sync", "all"):
+        results.append(("anchors", *_capture(cmd_anchors, repo_root, False)))
+    print(f"sp-audit-prep digest ({repo_root.name}, lens={lens_norm})")
+    for name, rc, text in results:
+        cap = DIGEST_CAPS[name]
+        body = text if len(text) <= cap else text[:cap] + f"\n... (+{len(text) - cap} chars; run `sp-audit-prep.py {name}` for full)"
+        print(f"\n=== {name} (exit={rc}) ===\n{body}")
+    return 0
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Deterministic /sp-sync pre-scanner: outline, crosscut, anchors, dead-code.")
+    parser = argparse.ArgumentParser(description="Deterministic /sp-sync pre-scanner: outline, crosscut, anchors, dead-code, digest.")
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_dg = sub.add_parser("digest", help="Run verify, dead-code, outline, crosscut (+anchors for sync/all) in one bounded report")
+    p_dg.add_argument("repo_root", nargs="?", default=".")
+    p_dg.add_argument("--lens", default="all", choices=["all", "arch", "db", "sec", "qa", "ui", "perf", "sync"])
+    p_dg.add_argument("--prefix", default="")
 
     p_out = sub.add_parser("outline", help="Build compact monolith symbol index, SSOT spec anchors & file manifest")
     p_out.add_argument("repo_root", nargs="?", default=".")
@@ -576,6 +627,7 @@ def main() -> int:
     p_cc.add_argument("--prefix", default="")
     p_cc.add_argument("--json", action="store_true")
     p_cc.add_argument("--no-external", action="store_true", help="Skip optional external CLI scanners (jscpd/gitleaks/semgrep)")
+    p_cc.add_argument("--files", default="", help="Comma-separated relative paths: restrict hits and external findings to these files")
 
     p_an = sub.add_parser("anchors", help="Index lightweight comment @spec and HTML data-spec anchors")
     p_an.add_argument("repo_root", nargs="?", default=".")
@@ -593,8 +645,11 @@ def main() -> int:
         return 1
     if args.cmd == "outline":
         return cmd_outline(repo_root, max(100, args.monolith_loc), args.prefix, args.json)
+    if args.cmd == "digest":
+        return cmd_digest(repo_root, args.lens, args.prefix)
     if args.cmd == "crosscut":
-        return cmd_crosscut(repo_root, args.lens, args.prefix, args.json, run_external=not args.no_external)
+        scoped = {f.strip().replace("\\", "/").removeprefix("./") for f in args.files.split(",") if f.strip()} if args.files else None
+        return cmd_crosscut(repo_root, args.lens, args.prefix, args.json, run_external=not args.no_external, only_files=scoped)
     if args.cmd == "anchors":
         return cmd_anchors(repo_root, args.json)
     if args.cmd == "dead-code":

@@ -15,10 +15,24 @@ import time
 from pathlib import Path
 from typing import Any
 
-from _sp_common import atomic_write_text, list_repo_files, safe_read_text, strip_fenced_blocks
+from _sp_common import (
+    CHECK_RE,
+    KNIP_CONFIG_NAMES,
+    STAGE_HEADING_RE,
+    _keep_repo_path,
+    atomic_write_text,
+    format_error_tail,
+    list_repo_files,
+    run_safe_command,
+    safe_read_text,
+    strip_fenced_blocks,
+)
 from _sp_context import PATH_RE, SKIP_PARTS, TEST_RE, build_context_pack
 from _sp_repomap import build_repomap
 from _sp_symbols import CTAGS_EXCLUDES, load_tags
+
+_run_safe_command = run_safe_command
+_format_error_tail = format_error_tail
 
 LOCK_STALE_SEC = 45 * 60
 STAGE_FILE_RE = PATH_RE
@@ -77,7 +91,7 @@ def heartbeat_run_lock(repo_root: Path) -> None:
         info = json.loads(path.read_text(encoding="utf-8"))
         if int(info.get("pid", 0)) == os.getpid():
             info["ts"] = time.time()
-            path.write_text(json.dumps(info), encoding="utf-8")
+            atomic_write_text(path, json.dumps(info))
     except (OSError, ValueError):
         pass
 
@@ -105,19 +119,22 @@ def count_stage_files(body: str) -> list[str]:
 
 
 def _target_files_block(body: str) -> str:
-    """`Target files...:` line plus following lines until a blank line, heading, or sibling bullet/labeled line."""
+    """`Target files...:` line plus following lines until a blank line, heading, or the next sibling/labeled field."""
     lines = body.splitlines()
     for i, ln in enumerate(lines):
         m = TARGET_FILES_RE.match(ln)
         if not m:
             continue
-        base = len(ln) - len(ln.lstrip())
-        is_bullet = bool(BULLET_RE.match(ln))
+        base_indent = len(ln) - len(ln.lstrip(" "))
+        is_bullet_header = bool(BULLET_RE.match(ln))
         out = [m.group(1)]
         for nxt in lines[i + 1 :]:
             if not nxt.strip() or nxt.lstrip().startswith("#"):
                 break
-            if len(nxt) - len(nxt.lstrip()) <= base and ((is_bullet and BULLET_RE.match(nxt)) or LABEL_RE.match(nxt)):
+            indent = len(nxt) - len(nxt.lstrip(" "))
+            if is_bullet_header and indent <= base_indent:
+                break
+            if not is_bullet_header and not BULLET_RE.match(nxt) and indent <= base_indent and LABEL_RE.match(nxt):
                 break
             out.append(nxt)
         return "\n".join(out)
@@ -139,12 +156,9 @@ REPOMAP_MIN_FILES = 4
 
 PROTECTED_BRANCHES = {"main", "master", "HEAD", ""}
 E2E_SKIP_RE = re.compile(r"\b(?:playwright|cypress|wdio)\b", re.IGNORECASE)
-STAGE_HEADING_RE = re.compile(r"^##\s+((?:Stage|Wave|Move)[-\s]?\d+)\b(.*)$", re.IGNORECASE)
-CHECK_RE = re.compile(r"`?\[([ xX])\]`?")
 GATE_FAST_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?(?:\*\*)?Gate-Fast(?:\*\*)?\s*:?\s*(?:\*\*)?\s*(.+)$")
 GATE_FULL_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?(?:\*\*)?Gate-Full(?:\*\*)?\s*:?\s*(?:\*\*)?\s*(.+)$")
 BACKTICK_CMD_RE = re.compile(r"`([^`]+)`")
-KNIP_CONFIG_NAMES = ("knip.json", "knip.jsonc", "knip.ts", "knip.js", "knip.config.ts", "knip.config.js")
 
 
 def _norm_stage_id(raw_id: str) -> str:
@@ -186,7 +200,8 @@ def parse_plan_stages(plan_path: Path, only_stages: list[str] | None = None) -> 
         if want_set is not None and stage_id.lower() not in want_set:
             continue
         next_lineno = headings[idx + 1][0] - 1 if idx + 1 < len(headings) else len(lines)
-        body_slice = "\n".join(lines[lineno:next_lineno]).strip()[:3500]
+        full_body = "\n".join(lines[lineno:next_lineno]).strip()
+        body_slice = full_body[:3500] + ("\n... [TRUNCATED: stage body > 3500 chars]" if len(full_body) > 3500 else "")
         stages.append({
             "id": stage_id,
             "line": lineno,
@@ -239,39 +254,46 @@ def mark_stage_done(plan_path: Path, stage_id: str) -> bool:
     return False
 
 
+GIT_EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+
+def git_head_sha(repo_root: Path) -> str:
+    """Current HEAD SHA, or "" for a non-git directory or a repository without commits."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--verify", "HEAD"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def _git_lines(repo_root: Path, *argv: str) -> list[str]:
+    try:
+        proc = subprocess.run(
+            ["git", "-c", "core.quotePath=false", "-C", str(repo_root), *argv],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return proc.stdout.splitlines() if proc.returncode == 0 else []
+
+
 def collect_changed_files(
     repo_root: Path,
     reported: list[str] | None = None,
     limit: int = 60,
+    base_sha: str = "",
 ) -> list[str]:
-    """Collect deduplicated changed and untracked first-party paths for scoped final audit."""
+    """Deduplicated changed paths: reported + `git diff --name-only <base_sha|HEAD>` + untracked (commits since base_sha included)."""
     root_prefix = str(repo_root.resolve()).replace("\\", "/").rstrip("/") + "/"
     raw_items: list[str] = list(reported or [])
 
-    git_info = inspect_git_state(repo_root)
-    if git_info["isGit"]:
-        try:
-            has_head = subprocess.run(
-                ["git", "-C", str(repo_root), "rev-parse", "--verify", "HEAD"],
-                capture_output=True, text=True, timeout=5, check=False,
-            ).returncode == 0
-        except (OSError, subprocess.TimeoutExpired):
-            has_head = False
-        diff_argv = (
-            ["git", "-c", "core.quotePath=false", "-C", str(repo_root), "diff", "--name-only", "HEAD"]
-            if has_head
-            else ["git", "-c", "core.quotePath=false", "-C", str(repo_root), "diff", "--name-only"]
-        )
-        for argv in (
-            diff_argv,
-            ["git", "-c", "core.quotePath=false", "-C", str(repo_root), "ls-files", "--others", "--exclude-standard"],
-        ):
-            try:
-                proc = subprocess.run(argv, capture_output=True, text=True, timeout=5, check=False)
-                if proc.returncode == 0:
-                    raw_items.extend(proc.stdout.splitlines())
-            except (OSError, subprocess.TimeoutExpired):
-                pass
+    if inspect_git_state(repo_root)["isGit"]:
+        base = base_sha or git_head_sha(repo_root)
+        raw_items.extend(_git_lines(repo_root, "diff", "--name-only", *([base] if base else [])))
+        raw_items.extend(_git_lines(repo_root, "ls-files", "--others", "--exclude-standard"))
 
     out: list[str] = []
     seen: set[str] = set()
@@ -279,7 +301,8 @@ def collect_changed_files(
         norm = str(item).strip().replace("\\", "/")
         if norm.startswith(root_prefix):
             norm = norm[len(root_prefix) :]
-        norm = norm.lstrip("./")
+        while norm.startswith("./"):
+            norm = norm[2:]
         if not norm or norm == "docs/PLAN.md":
             continue
         if norm.startswith("node_modules/") or "/node_modules/" in norm:
@@ -290,6 +313,32 @@ def collect_changed_files(
             if len(out) >= max(1, limit):
                 break
     return out
+
+
+def count_changed_lines(repo_root: Path, base_sha: str, paths: list[str]) -> int:
+    """Added+deleted lines vs base_sha (`git diff --numstat`); untracked and non-git files count their full line total."""
+    numstat: dict[str, int] = {}
+    untracked: set[str] = set()
+    if paths and inspect_git_state(repo_root)["isGit"]:
+        if base_sha:
+            for ln in _git_lines(repo_root, "diff", "--numstat", "--no-renames", base_sha, "--", *paths):
+                added, deleted, name = (ln.split("\t", 2) + ["", "", ""])[:3]
+                numstat[name] = (int(added) if added.isdigit() else 0) + (int(deleted) if deleted.isdigit() else 0)
+        untracked = set(_git_lines(repo_root, "ls-files", "--others", "--exclude-standard"))
+        is_git = True
+    else:
+        is_git = False
+    total = 0
+    for p in paths:
+        if p in numstat:
+            total += numstat[p]
+        elif p in untracked or not is_git:
+            try:
+                with (repo_root / p).open("rb") as fh:
+                    total += sum(1 for _ in fh)
+            except OSError:
+                continue
+    return total
 
 
 def _filter_e2e(cmds: list[str]) -> tuple[list[str], list[str]]:
@@ -454,33 +503,37 @@ def run_deterministic_gate(
             )
             results.append({"cmd": "sp-verify.py", "exitCode": proc.returncode, "passed": proc.returncode == 0})
             if proc.returncode != 0:
-                tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-3000:]
+                tail = _format_error_tail((proc.stdout or "") + "\n" + (proc.stderr or ""))
                 return {"passed": False, "failedCmd": "sp-verify.py", "results": results, "errorTail": tail}
         except (OSError, subprocess.TimeoutExpired) as exc:
             results.append({"cmd": "sp-verify.py", "exitCode": -1, "passed": False})
-            return {"passed": False, "failedCmd": "sp-verify.py", "results": results, "errorTail": str(exc)[-3000:]}
+            return {"passed": False, "failedCmd": "sp-verify.py", "results": results, "errorTail": _format_error_tail(str(exc))}
 
     for cmd in gate_cmds:
         if E2E_SKIP_RE.search(cmd):
             continue
         try:
-            proc = subprocess.run(
-                cmd, shell=True, cwd=str(repo_root),
-                capture_output=True, text=True, timeout=timeout_sec, check=False,
-            )
-            results.append({"cmd": cmd, "exitCode": proc.returncode, "passed": proc.returncode == 0})
-            if proc.returncode != 0:
-                tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-3000:]
-                return {"passed": False, "failedCmd": cmd, "results": results, "errorTail": tail}
+            code, output = _run_safe_command(cmd, repo_root, timeout_sec)
+            results.append({"cmd": cmd, "exitCode": code, "passed": code == 0})
+            if code != 0:
+                return {"passed": False, "failedCmd": cmd, "results": results, "errorTail": _format_error_tail(output)}
         except (OSError, subprocess.TimeoutExpired) as exc:
             results.append({"cmd": cmd, "exitCode": -1, "passed": False})
-            return {"passed": False, "failedCmd": cmd, "results": results, "errorTail": str(exc)[-3000:]}
+            return {"passed": False, "failedCmd": cmd, "results": results, "errorTail": _format_error_tail(str(exc))}
 
     return {"passed": True, "failedCmd": None, "results": results, "errorTail": ""}
 
 
+def _norm_rel(path: str) -> str:
+    """POSIX relative path without surrounding quotes or leading `./`."""
+    norm = path.strip().strip('"').replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
 def inspect_git_state(repo_root: Path) -> dict[str, Any]:
-    """Inspect git branch and working tree cleanliness without modifying state."""
+    """Inspect git branch and working tree cleanliness (incl. `dirtyPaths`) without modifying state."""
     try:
         inside = subprocess.run(
             ["git", "-C", str(repo_root), "rev-parse", "--is-inside-work-tree"],
@@ -498,7 +551,7 @@ def inspect_git_state(repo_root: Path) -> dict[str, Any]:
             capture_output=True, text=True, timeout=5, check=False,
         )
         lines = [ln for ln in st.stdout.splitlines() if ln.strip()] if st.returncode == 0 else []
-        paths = [ln[3:].split(" -> ")[-1].strip().strip('"') for ln in lines]
+        paths = [_norm_rel(ln[3:].split(" -> ")[-1]) for ln in lines]
         return {"isGit": True, "branch": branch, "dirtyCount": len(lines), "dirtyPaths": paths, "isProtected": branch in PROTECTED_BRANCHES}
     except (OSError, subprocess.TimeoutExpired):
         return {"isGit": False, "branch": "", "dirtyCount": 0, "dirtyPaths": [], "isProtected": True}
@@ -506,8 +559,8 @@ def inspect_git_state(repo_root: Path) -> dict[str, Any]:
 
 def unrelated_dirty_paths(git_info: dict[str, Any], plan_rel: str) -> list[str]:
     """Pre-existing dirty paths other than the plan file (which /sp-plan, /sp-sync, /sp-refactor legitimately write)."""
-    plan = plan_rel.replace("\\", "/").lstrip("./")
-    return [p for p in git_info.get("dirtyPaths", []) if p.replace("\\", "/").lstrip("./") != plan]
+    plan = _norm_rel(plan_rel)
+    return [p for p in git_info.get("dirtyPaths", []) if p != plan]
 
 
 def maybe_wip_commit(
@@ -543,23 +596,32 @@ def maybe_wip_commit(
         return {"status": "error", "reason": str(exc)[:300]}
 
 
-def run_final_prescan(repo_root: Path, plugin_root: Path) -> str:
-    """Gather deterministic pre-scan digest for the final read-only /sp-sync pass."""
-    sections: list[str] = []
+def run_final_prescan(
+    repo_root: Path, plugin_root: Path, changed_files: list[str] | None = None, base_sha: str = ""
+) -> str:
+    """Deterministic pre-scan digest for the final read-only /sp-sync pass (crosscut scoped to changed files)."""
+    prep = str(plugin_root / "scripts" / "sp-audit-prep.py")
+    crosscut = [sys.executable, "-B", prep, "crosscut", str(repo_root), "--lens", "all"]
+    if changed_files:
+        crosscut += ["--files", ",".join(changed_files)]
+    diff = (
+        ["git", "-C", str(repo_root), "diff", "--stat", base_sha]
+        if base_sha
+        else ["git", "-C", str(repo_root), "status", "--short"]
+    )
     cmds = [
-        ("sp-verify", [sys.executable, "-B", str(plugin_root / "scripts" / "sp-verify.py"), str(repo_root), "--strict-budgets", "--full-scan"]),
-        ("outline", [sys.executable, "-B", str(plugin_root / "scripts" / "sp-audit-prep.py"), "outline", str(repo_root)]),
-        ("crosscut", [sys.executable, "-B", str(plugin_root / "scripts" / "sp-audit-prep.py"), "crosscut", str(repo_root), "--lens", "all"]),
-        ("dead-code", [sys.executable, "-B", str(plugin_root / "scripts" / "sp-audit-prep.py"), "dead-code", str(repo_root)]),
-        ("git-status", ["git", "-C", str(repo_root), "status", "--short"]),
+        ("sp-verify", [sys.executable, "-B", str(plugin_root / "scripts" / "sp-verify.py"), str(repo_root), "--strict-budgets"], 900),
+        ("crosscut", crosscut, 3200),
+        ("git-diff", diff, 1200),
     ]
-    for label, argv in cmds:
+    sections: list[str] = []
+    for label, argv, cap in cmds:
         try:
             proc = subprocess.run(argv, capture_output=True, text=True, timeout=45, check=False)
             out = (proc.stdout or proc.stderr or "").strip()
-            if label == "git-status" and proc.returncode != 0:
+            if label == "git-diff" and proc.returncode != 0:
                 continue
-            sections.append(f"=== {label} (exit={proc.returncode}) ===\n{out[:1400]}")
+            sections.append(f"=== {label} (exit={proc.returncode}) ===\n{out[:cap]}")
         except (OSError, subprocess.TimeoutExpired) as exc:
             sections.append(f"=== {label} (error) ===\n{exc}")
     return "\n\n".join(sections)[:6000]
@@ -575,7 +637,7 @@ def build_stage_prompt(
     fast_note = "; ".join(fast_cmds) if fast_cmds else "targeted unit tests for modified files"
     full_note = "; ".join(full_cmds) if full_cmds else "external gate"
     repo_files = list_repo_files(repo_root, skip_dirs=SKIP_PARTS)
-    tag_files = [f for f in repo_files if not (set(f.split("/")[:-1]) & set(CTAGS_EXCLUDES))]
+    tag_files = [f for f in repo_files if _keep_repo_path(f, set(CTAGS_EXCLUDES))]
     tags = load_tags(repo_root, files=tag_files)
     pack = build_context_pack(repo_root, stage["body"], tags=tags, repo_files=repo_files)
     pack_lines = "\n".join(ln for ln in pack.splitlines() if not ln.startswith("## Context Pack"))
@@ -636,8 +698,9 @@ def build_final_sync_prompt(
     plugin_root: Path,
     prescan: str,
     changed_files: list[str] | None = None,
+    base_sha: str = "",
 ) -> str:
-    scoped = collect_changed_files(repo_root, changed_files)
+    scoped = collect_changed_files(repo_root, changed_files, base_sha=base_sha)
     scoped_block = (
         "\n".join(f"- `{p}`" for p in scoped)
         if scoped

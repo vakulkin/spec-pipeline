@@ -18,7 +18,11 @@ from _sp_symbols import load_tags
 BACKTICK_RE = re.compile(r"`([^`\n]{3,120})`")
 PATH_RE = re.compile(r"(?<![\w/.-])((?:[\w.-]+/)*[\w.-]+\.(?:ts|tsx|vue|js|jsx|mjs|py|go|rb|php|phtml|twig|java|kt|rs|cs|css|scss|sql|md|json|html|sh|yml|yaml|toml))\b")
 IDENT_RE = re.compile(r"\b([A-Z][a-z0-9]+(?:[A-Z][a-z0-9]+)+|[a-z]+(?:[A-Z][a-z0-9]+)+|[a-z0-9]+(?:_[a-z0-9]+)+|(?:BR|UI|DB|API|INV|NG|ADR)-\d{1,4})\b")
-STOP = {"node_modules", "package.json", "composer.json", "AGENTS.md", "PLAN.md", "docs/PLAN.md", "SPEC.md", "DECISIONS.md"}
+STOP = {
+    "node_modules", "package.json", "composer.json", "AGENTS.md", "PLAN.md", "docs/PLAN.md", "SPEC.md", "DECISIONS.md", "spec.html",
+    "true", "false", "null", "none", "return", "const", "export", "import", "async", "await", "error", "status", "config",
+    "index", "items", "value", "props", "state", "types", "utils",
+}
 RG_GLOBS = (
     "!node_modules", "!vendor", "!dist", "!build", "!.git", "!.venv", "!venv", "!__pycache__", "!docs/archive", "!storage/framework",
     "!*.lock", "!package-lock.json", "!pnpm-lock.yaml", "!composer.lock", "!*.min.*", "!*.sqlite*", "!coverage", "!*.map", "!*.pyc",
@@ -27,6 +31,7 @@ SKIP_PARTS = {"node_modules", "vendor", "dist", "build", ".git", "coverage", "__
 DEF_WINDOW = 40
 MAX_KEYWORDS = 24
 MAX_HIT_LINES = 400
+RG_CHUNK = 8
 TEST_RE = re.compile(
     r"(^|/)(tests?|__tests__|e2e|spec|specs)/|\.(test|spec)\.[a-z]+$|(^|/)test_[^/]+\.py$|_test\.(py|go|rb)$|Test\.php$|Spec\.rb$|Tests?\.(java|kt|cs)$"
 )
@@ -56,23 +61,33 @@ def extract_keywords(text: str, limit: int = MAX_KEYWORDS) -> list[str]:
 Hit = tuple[str, int, str]  # (relative path, line, line text)
 
 
-def _rg_hits(repo: Path, kw: str, ignore_case: bool = False) -> list[Hit]:
-    argv = ["rg", "-F", "-n", "--no-heading", "--color", "never", "--sort", "path"]
-    if ignore_case:
-        argv.append("-i")
-    for g in RG_GLOBS:
-        argv += ["-g", g]
-    argv += ["--", kw, "."]
-    try:
-        proc = subprocess.run(argv, cwd=str(repo), capture_output=True, text=True, timeout=10, check=False)
-    except (OSError, subprocess.TimeoutExpired):
-        return []
-    hits: list[Hit] = []
-    for line in proc.stdout.splitlines()[:MAX_HIT_LINES]:
-        parts = line.split(":", 2)
-        if len(parts) == 3 and parts[1].isdigit():
-            hits.append((parts[0].removeprefix("./"), int(parts[1]), parts[2][:200]))
-    return hits
+def _rg_batch(repo: Path, kws: list[str], ignore_case: bool = False) -> dict[str, list[Hit]]:
+    """One `rg -F` per chunk of keywords; matched lines are mapped back to keywords in Python."""
+    out: dict[str, list[Hit]] = {k: [] for k in kws}
+    for start in range(0, len(kws), RG_CHUNK):
+        chunk = kws[start : start + RG_CHUNK]
+        argv = ["rg", "-F", "-n", "--no-heading", "--color", "never", "--sort", "path"]
+        if ignore_case:
+            argv.append("-i")
+        for g in RG_GLOBS:
+            argv += ["-g", g]
+        for kw in chunk:
+            argv += ["-e", kw]
+        argv += ["--", "."]
+        try:
+            proc = subprocess.run(argv, cwd=str(repo), capture_output=True, text=True, timeout=15, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        needles = [(kw, kw.lower() if ignore_case else kw) for kw in chunk]
+        for line in proc.stdout.splitlines():
+            parts = line.split(":", 2)
+            if len(parts) != 3 or not parts[1].isdigit():
+                continue
+            hay = parts[2].lower() if ignore_case else parts[2]
+            for kw, needle in needles:
+                if needle in hay and len(out[kw]) < MAX_HIT_LINES:
+                    out[kw].append((parts[0].removeprefix("./"), int(parts[1]), parts[2][:200]))
+    return out
 
 
 def _py_hits(repo: Path, keywords: list[str], repo_files: list[str]) -> dict[str, list[Hit]]:
@@ -203,16 +218,27 @@ def build_context_pack(
             tags_by_name.setdefault(t["name"], []).append(t)
     lines: list[str] = []
     stage_files: list[str] = []
+    search_kws: list[str] = []
     for kw in kws:
-        cand = repo / kw
-        if "/" in kw and cand.is_file():
-            stage_files.append(f"- `{kw}` ({_loc(cand)} L, exists)")
-            continue
-        hits = _rg_hits(repo, kw) if use_rg else py_map.get(kw, [])
-        ci = False
-        if not hits and use_rg:
-            hits, ci = _rg_hits(repo, kw, ignore_case=True), True
+        if "/" in kw and (repo / kw).is_file():
+            stage_files.append(f"- `{kw}` ({_loc(repo / kw)} L, exists)")
+        elif "/" in kw and PATH_RE.fullmatch(kw):
+            stage_files.append(f"- `{kw}` (new file to create)")
+        else:
+            search_kws.append(kw)
+    hits_map = _rg_batch(repo, search_kws) if use_rg else {k: py_map.get(k, []) for k in search_kws}
+    ci_kws: set[str] = set()
+    if use_rg:
+        missing = [k for k in search_kws if not hits_map[k]]
+        if missing:
+            ci_kws = set(missing)
+            hits_map.update(_rg_batch(repo, missing, ignore_case=True))
+    new_paths = [s.split("`")[1] for s in stage_files if s.endswith("(new file to create)")]
+    for kw in search_kws:
+        hits, ci = hits_map[kw], kw in ci_kws
         sf = _stem_file(repo_files, kw)
+        if not hits and not sf and kw not in tags_by_name and any(kw in p for p in new_paths):
+            continue  # fragment of a path the stage creates: absence is expected, not a gap
         lines.append(_describe(kw, hits, ci, sf, _loc(repo / sf) if sf else 0, tags_by_name.get(kw)))
     head = "## Context Pack (deterministic `rg` index; DEF = definition, read that window; usage lines are exact; search only if a pointer is missing or marked unconfirmed)\n"
     if stage_files:

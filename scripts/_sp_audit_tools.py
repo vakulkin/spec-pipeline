@@ -12,12 +12,17 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from _sp_common import safe_read_text
+from _sp_common import KNIP_CONFIG_NAMES, safe_read_text, strip_jsonc
 
 DEFAULT_IGNORES = (
     "**/node_modules/**",
+    "**/vendor/**",
     "**/dist/**",
     "**/build/**",
+    "**/.venv/**",
+    "**/venv/**",
+    "**/coverage/**",
+    "**/__pycache__/**",
     "**/tests/**",
     "**/test/**",
     "**/__tests__/**",
@@ -25,10 +30,10 @@ DEFAULT_IGNORES = (
     "**/support/**",
     "**/.git/**",
 )
-
-KNIP_CONFIG_NAMES = (
-    "knip.json", "knip.jsonc", "knip.ts", "knip.js",
-    "knip.config.ts", "knip.config.js", "knip.config.mjs",
+SEMGREP_EXCLUDES = ("node_modules", "vendor", "dist", "build", ".venv", "venv", "coverage", "__pycache__", ".git", "tests", "support")
+GITLEAKS_CONFIG = (
+    "[extend]\nuseDefault = true\n\n[allowlist]\n"
+    "paths = ['''(^|/)(node_modules|vendor|dist|build|\\.venv|venv|coverage|__pycache__|\\.git)/''']\n"
 )
 
 SEMGREP_SEVERITY_RANK = {"ERROR": 0, "WARNING": 1, "INFO": 2}
@@ -42,13 +47,13 @@ def _find_binary(name: str, repo_root: Path) -> str | None:
 
 
 def _resolve_target(repo_root: Path, prefix: str) -> Path:
+    """Explicit existing prefix, else the whole repo root (never silently narrowed to `src/`)."""
     norm = prefix.strip().replace("\\", "/").lstrip("./")
     if norm:
         cand = (repo_root / norm).resolve()
         if cand.exists():
             return cand
-    src_dir = repo_root / "src"
-    return src_dir if src_dir.is_dir() else repo_root
+    return repo_root
 
 
 def _rel_path(raw_path: str, repo_root: Path, target: Path) -> str:
@@ -65,7 +70,7 @@ def _rel_path(raw_path: str, repo_root: Path, target: Path) -> str:
     return raw_path.replace("\\", "/")
 
 
-def run_jscpd(repo_root: Path, prefix: str = "") -> dict[str, Any]:
+def run_jscpd(repo_root: Path, prefix: str = "", only_files: set[str] | None = None) -> dict[str, Any]:
     """Run jscpd copy-paste detector if installed; return compact top-clones summary."""
     exe = _find_binary("jscpd", repo_root)
     if not exe:
@@ -100,6 +105,12 @@ def run_jscpd(repo_root: Path, prefix: str = "") -> dict[str, Any]:
 
     tot = (data.get("statistics") or {}).get("total") or {}
     dups = data.get("duplicates") or []
+    if only_files is not None:
+        dups = [
+            d for d in dups
+            if any(_rel_path(str((d.get(k) or {}).get("name") or ""), repo_root, target) in only_files for k in ("firstFile", "secondFile"))
+        ]
+        tot = {"clones": len(dups), "duplicatedLines": sum(int(d.get("lines") or 0) for d in dups), "percentage": None}
     top_clones: list[dict[str, Any]] = []
     for dup in sorted(dups, key=lambda x: -int(x.get("lines") or 0))[:15]:
         a = dup.get("firstFile") or {}
@@ -109,17 +120,18 @@ def run_jscpd(repo_root: Path, prefix: str = "") -> dict[str, Any]:
             "fileA": f"{_rel_path(str(a.get('name') or ''), repo_root, target)}:{a.get('start')}-{a.get('end')}",
             "fileB": f"{_rel_path(str(b.get('name') or ''), repo_root, target)}:{b.get('start')}-{b.get('end')}",
         })
+    pct = tot.get("percentage")
     return {
         "tool": "jscpd",
         "status": "VERIFIED",
         "clones": int(tot.get("clones") or 0),
         "duplicatedLines": int(tot.get("duplicatedLines") or 0),
-        "percentage": round(float(tot.get("percentage") or 0.0), 2),
+        "percentage": None if pct is None else round(float(pct or 0.0), 2),
         "topClones": top_clones,
     }
 
 
-def run_gitleaks(repo_root: Path, prefix: str = "") -> dict[str, Any]:
+def run_gitleaks(repo_root: Path, prefix: str = "", only_files: set[str] | None = None) -> dict[str, Any]:
     """Run gitleaks secret scanner on working directory without printing raw secret values."""
     exe = _find_binary("gitleaks", repo_root)
     if not exe:
@@ -127,10 +139,13 @@ def run_gitleaks(repo_root: Path, prefix: str = "") -> dict[str, Any]:
     target = _resolve_target(repo_root, prefix)
     with tempfile.TemporaryDirectory(prefix="sp-gitleaks-") as td:
         report_file = Path(td) / "gitleaks.json"
+        config_file = Path(td) / "gitleaks.toml"
+        config_file.write_text(GITLEAKS_CONFIG, encoding="utf-8")
         cmd = [
             exe,
             "dir",
             str(target),
+            "--config", str(config_file),
             "--report-format", "json",
             "--report-path", str(report_file),
             "--exit-code", "0",
@@ -145,6 +160,7 @@ def run_gitleaks(repo_root: Path, prefix: str = "") -> dict[str, Any]:
                     "detect",
                     "--no-git",
                     "--source", str(target),
+                    "--config", str(config_file),
                     "--report-format", "json",
                     "--report-path", str(report_file),
                     "--exit-code", "0",
@@ -168,19 +184,25 @@ def run_gitleaks(repo_root: Path, prefix: str = "") -> dict[str, Any]:
             return {"tool": "gitleaks", "status": "ERROR", "reason": f"invalid JSON: {exc}"}
 
     findings: list[dict[str, Any]] = []
-    for it in (items if isinstance(items, list) else [])[:30]:
+    for it in (items if isinstance(items, list) else []):
         if not isinstance(it, dict):
+            continue
+        rel = _rel_path(str(it.get("File") or ""), repo_root, target)
+        if only_files is not None and rel not in only_files:
             continue
         findings.append({
             "ruleId": str(it.get("RuleID") or "secret"),
-            "file": _rel_path(str(it.get("File") or ""), repo_root, target),
+            "file": rel,
             "line": int(it.get("StartLine") or 0),
             "description": str(it.get("Description") or "")[:100],
         })
+    findings = findings[:30]
     return {"tool": "gitleaks", "status": "VERIFIED", "count": len(findings), "findings": findings}
 
 
-def parse_semgrep_results(raw_results: list[Any], repo_root: Path, target: Path) -> tuple[list[dict[str, Any]], dict[str, int]]:
+def parse_semgrep_results(
+    raw_results: list[Any], repo_root: Path, target: Path, only_files: set[str] | None = None
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Normalize semgrep results, compute full severityCounts, and prioritize ERROR/WARNING before slicing."""
     counts: dict[str, int] = {"ERROR": 0, "WARNING": 0, "INFO": 0}
     normalized: list[dict[str, Any]] = []
@@ -190,12 +212,15 @@ def parse_semgrep_results(raw_results: list[Any], repo_root: Path, target: Path)
         extra = res.get("extra") if isinstance(res.get("extra"), dict) else {}
         start = res.get("start") if isinstance(res.get("start"), dict) else {}
         severity = str(extra.get("severity") or "INFO").upper()
+        rel = _rel_path(str(res.get("path") or ""), repo_root, target)
+        if only_files is not None and rel not in only_files:
+            continue
         counts[severity] = counts.get(severity, 0) + 1
         rule_id = str(res.get("check_id") or "").split(".")[-1]
         normalized.append({
             "ruleId": rule_id,
             "severity": severity,
-            "file": _rel_path(str(res.get("path") or ""), repo_root, target),
+            "file": rel,
             "line": int(start.get("line") or 0),
             "message": str(extra.get("message") or "")[:110],
         })
@@ -206,7 +231,7 @@ def parse_semgrep_results(raw_results: list[Any], repo_root: Path, target: Path)
     return prioritized[:40], counts
 
 
-def run_semgrep(repo_root: Path, prefix: str, rules_path: Path) -> dict[str, Any]:
+def run_semgrep(repo_root: Path, prefix: str, rules_path: Path, only_files: set[str] | None = None) -> dict[str, Any]:
     """Run offline Semgrep with plugin-local YAML rules (zero network/telemetry, sandbox-safe)."""
     exe = _find_binary("semgrep", repo_root)
     if not exe:
@@ -214,25 +239,21 @@ def run_semgrep(repo_root: Path, prefix: str, rules_path: Path) -> dict[str, Any
     if not rules_path.is_file():
         return {"tool": "semgrep", "status": "SKIPPED", "reason": f"missing rules file {rules_path.name}"}
     target = _resolve_target(repo_root, prefix)
+    targets = [str(target)]
+    if only_files is not None:
+        targets = sorted(f for f in only_files if (repo_root / f).is_file())
+        if not targets:
+            return {"tool": "semgrep", "status": "VERIFIED", "count": 0, "severityCounts": {"ERROR": 0, "WARNING": 0, "INFO": 0}, "findings": []}
     with tempfile.TemporaryDirectory(prefix="sp-semgrep-") as td:
         env = os.environ.copy()
         env["HOME"] = td
         env["SEMGREP_SEND_METRICS"] = "off"
         env["SEMGREP_ENABLE_VERSION_CHECK"] = "0"
         env["XDG_CONFIG_HOME"] = td
-        cmd = [
-            exe,
-            "scan",
-            "--config", str(rules_path),
-            "--metrics=off",
-            "--json",
-            "--quiet",
-            "--exclude", "node_modules",
-            "--exclude", "dist",
-            "--exclude", "tests",
-            "--exclude", "support",
-            str(target),
-        ]
+        cmd = [exe, "scan", "--config", str(rules_path), "--metrics=off", "--json", "--quiet"]
+        for ex in SEMGREP_EXCLUDES:
+            cmd += ["--exclude", ex]
+        cmd += targets
         try:
             proc = subprocess.run(cmd, cwd=str(repo_root), env=env, capture_output=True, text=True, timeout=45, check=False)
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -249,7 +270,7 @@ def run_semgrep(repo_root: Path, prefix: str, rules_path: Path) -> dict[str, Any
         return {"tool": "semgrep", "status": "ERROR", "reason": f"invalid JSON: {exc}"}
 
     raw_results = data.get("results") or []
-    findings, counts = parse_semgrep_results(raw_results, repo_root, target)
+    findings, counts = parse_semgrep_results(raw_results, repo_root, target, only_files)
     return {
         "tool": "semgrep",
         "status": "VERIFIED",
@@ -259,16 +280,18 @@ def run_semgrep(repo_root: Path, prefix: str, rules_path: Path) -> dict[str, Any
     }
 
 
-def run_external_scanners(repo_root: Path, lens: str, prefix: str, plugin_root: Path) -> list[dict[str, Any]]:
+def run_external_scanners(
+    repo_root: Path, lens: str, prefix: str, plugin_root: Path, only_files: set[str] | None = None
+) -> list[dict[str, Any]]:
     """Invoke applicable installed off-the-shelf CLI tools without breaking zero-dep portability."""
     lens_norm = lens.strip().lower()
     out: list[dict[str, Any]] = []
     if lens_norm in ("all", "arch"):
-        out.append(run_jscpd(repo_root, prefix))
+        out.append(run_jscpd(repo_root, prefix, only_files))
     if lens_norm in ("all", "sec"):
-        out.append(run_gitleaks(repo_root, prefix))
+        out.append(run_gitleaks(repo_root, prefix, only_files))
     if lens_norm in ("all", "arch", "sec"):
-        out.append(run_semgrep(repo_root, prefix, plugin_root / "config" / "semgrep-rules.yml"))
+        out.append(run_semgrep(repo_root, prefix, plugin_root / "config" / "semgrep-rules.yml", only_files))
     return out
 
 
@@ -280,7 +303,7 @@ def _resolve_ts_configs(repo_root: Path) -> list[Path]:
     text, _ = safe_read_text(root_cfg)
     if text is None:
         return []
-    cleaned = re.sub(r"(?m)^\s*//.*$", "", text)
+    cleaned = strip_jsonc(text.lstrip("\ufeff"))
     try:
         data = json.loads(cleaned)
     except ValueError:
@@ -298,6 +321,41 @@ def _resolve_ts_configs(repo_root: Path) -> list[Path]:
                     resolved.append(cand)
         return resolved
     return [root_cfg]
+
+
+PHP_ANALYZER_RE = re.compile(r"phpstan|psalm|analy[sz]e|phpcs")
+
+
+def _php_dead_code_cmds(repo_root: Path) -> list[tuple[str, list[str]]]:
+    """Detect PHP static analyzers: composer scripts first, then local vendor/bin binaries."""
+    composer_json = repo_root / "composer.json"
+    has_php = composer_json.is_file() or any(repo_root.glob("*.php"))
+    if not has_php:
+        for sub_dir in ("src", "app", "includes"):
+            d = repo_root / sub_dir
+            if d.is_dir() and next(d.rglob("*.php"), None) is not None:
+                has_php = True
+                break
+    if not has_php:
+        return []
+    if composer_json.is_file() and shutil.which("composer"):
+        text, _ = safe_read_text(composer_json)
+        try:
+            loaded = json.loads(text) if text else {}
+        except ValueError:
+            loaded = {}
+        c_scripts = loaded.get("scripts") if isinstance(loaded, dict) else None
+        if isinstance(c_scripts, dict):
+            for key, val in c_scripts.items():
+                body = " ".join(val) if isinstance(val, list) else str(val)
+                if PHP_ANALYZER_RE.search(str(key).lower()) or PHP_ANALYZER_RE.search(body.lower()):
+                    return [(f"composer:{key}", ["composer", "run-script", str(key), "--no-interaction"])]
+    found: list[tuple[str, list[str]]] = []
+    for name, extra in (("phpstan", ["analyse", "--no-progress"]), ("psalm", ["--no-progress"]), ("phpcs", [])):
+        exe = repo_root / "vendor" / "bin" / name
+        if exe.is_file():
+            found.append((name, [str(exe), *extra]))
+    return found
 
 
 def run_dead_code(repo_root: Path, as_json: bool, require_verified: bool = False) -> int:
@@ -340,8 +398,16 @@ def run_dead_code(repo_root: Path, as_json: bool, require_verified: bool = False
     if has_py and shutil.which("ruff"):
         cmds.append(("ruff-unused", ["ruff", "check", "--select", "F401,F841", "."]))
 
+    cmds.extend(_php_dead_code_cmds(repo_root))
+    if (repo_root / "go.mod").is_file() and shutil.which("go"):
+        cmds.append(("go-vet", ["go", "vet", "./..."]))
+
     if not cmds:
-        payload = {"status": "UNVERIFIED", "reason": "No runnable dead-code analyzer (knip/tsc/vue-tsc/ruff) detected", "checks": []}
+        payload = {
+            "status": "UNVERIFIED",
+            "reason": "No runnable dead-code analyzer (knip/tsc/vue-tsc/ruff/phpstan/psalm/phpcs/go vet) detected",
+            "checks": [],
+        }
         print(json.dumps(payload, ensure_ascii=False, indent=2) if as_json else "sp-audit-prep dead-code: UNVERIFIED (no runnable analyzer)")
         return 1 if require_verified else 0
 

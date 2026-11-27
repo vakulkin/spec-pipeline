@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import os
 import re
 import subprocess
 import sys
@@ -15,17 +14,20 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from _sp_common import (  # noqa: E402
+    CHECK_RE,
     CODE_EXTS,
     GOD_FILE_LOC_WARN,
     QUOTED_STR_RE,
     SHARD_FILE_CAP,
     SHARD_INDEX_CAP,
     SINGLE_SPEC_CAP,
+    STAGE_HEADING_RE,
     STATIC_BUDGETS,
     WALK_SKIP_DIRS,
     check_markdown_tables,
     is_prod_code_path,
     list_prod_files,
+    list_repo_files,
     resolve_repo_root,
     safe_read_text,
     strip_fenced_blocks,
@@ -33,23 +35,22 @@ from _sp_common import (  # noqa: E402
 )
 
 SPEC_DEF_RE = re.compile(
-    r"^(?:\s*[-*]\s+\*\*`?((?:BR|UI|DB|API|INV|NG)-\d{3})`?(?:\s*[—:-]|\*\*)"
-    r"|#{1,6}\s+`?((?:BR|UI|DB|API|INV|NG)-\d{3})`?\b"
-    r"|\|\s*`?((?:BR|UI|DB|API|INV|NG)-\d{3})`?\s*\|)"
+    r"^(?:\s*[-*]\s+\*\*`?((?:BR|UI|DB|API|INV|NG)-\d{1,3})`?(?:\s*[—:-]|\*\*)"
+    r"|#{1,6}\s+`?((?:BR|UI|DB|API|INV|NG)-\d{1,3})`?\b"
+    r"|\|\s*`?((?:BR|UI|DB|API|INV|NG)-\d{1,3})`?\s*\|)"
 )
 ADR_DEF_RE = re.compile(
-    r"^(?:\|\s*`?(ADR-\d{3})`?\s*\|"
-    r"|\s*[-*]\s+\*\*`?(ADR-\d{3})`?(?:\s*[—:-]|\*\*)"
-    r"|#{1,6}\s+`?(ADR-\d{3})`?\b)"
+    r"^(?:\|\s*`?(ADR-\d{1,3})`?\s*\|"
+    r"|\s*[-*]\s+\*\*`?(ADR-\d{1,3})`?(?:\s*[—:-]|\*\*)"
+    r"|#{1,6}\s+`?(ADR-\d{1,3})`?\b)"
 )
 HEADING_RE = re.compile(r"^#{1,6}\s+")
 RETIRED_MARKER_RE = re.compile(r"(?:\[RETIRED\]|\*\*RETIRED\*\*|\bRETIRED\s*:)")
 PLACEHOLDER_RE = re.compile(r"\bTBD\b|\bTODO\s*:|\bFIXME\s*:|\[(?:TODO|TBD|FIXME)\]")
 RANGE_RE = re.compile(
-    r"\b(BR|UI|DB|API|INV|NG|ADR)-(\d{3})\s*\.\.\s*(?:(BR|UI|DB|API|INV|NG|ADR)-)?(\d{3})\b"
+    r"\b(BR|UI|DB|API|INV|NG|ADR)-(\d{1,3})\s*\.\.\s*(?:(BR|UI|DB|API|INV|NG|ADR)-)?(\d{1,3})\b"
 )
-SINGLE_ID_RE = re.compile(r"\b(BR|UI|DB|API|INV|NG|ADR)-(\d{3})\b")
-STAGE_HEADING_RE = re.compile(r"^##\s+Stage-\d+\b.*`?\[(x|X| )\]`?")
+SINGLE_ID_RE = re.compile(r"\b(BR|UI|DB|API|INV|NG|ADR)-(\d{1,3})\b")
 
 CONFLICT_RE = re.compile(r"^(?:<<<<<<<|=======|>>>>>>>|\|\|\|\|\|\|\|)(?:\s|$)")
 PHP_DUMP_RE = re.compile(r"\b(?:var_dump|dd)\s*\(")
@@ -134,7 +135,7 @@ def extract_cited_ids(active_lines: list[tuple[int, str]]) -> list[tuple[int, st
             start, end = int(n1), int(n2)
             if 0 <= start <= end <= 999:
                 for n in range(start, end + 1):
-                    item = f"{p1}-{n:03d}"
+                    item = f"{p1}-{n:0{len(n1)}d}"
                     if item not in seen_on_line:
                         cited.append((lineno, item))
                         seen_on_line.add(item)
@@ -296,23 +297,7 @@ def is_repo_code_path(rel_path: str) -> bool:
 
 
 def repo_has_code_files(repo_root: Path, is_git: bool) -> bool:
-    if is_git:
-        try:
-            proc = subprocess.run(
-                ["git", "-c", "core.quotePath=false", "-C", str(repo_root), "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
-                capture_output=True, timeout=5, check=False,
-            )
-            if proc.returncode == 0:
-                return any(raw_rel and is_repo_code_path(raw_rel) for raw_rel in proc.stdout.decode("utf-8", errors="replace").split("\0"))
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-
-    for _, dirnames, filenames in os.walk(repo_root):
-        dirnames[:] = [d for d in dirnames if d not in WALK_SKIP_DIRS and not d.startswith(".")]
-        for fname in filenames:
-            if any(fname.endswith(ext) for ext in CODE_EXTS) and not fname.endswith((".min.js", ".min.css")):
-                return True
-    return False
+    return any(is_repo_code_path(rel) for rel in list_repo_files(repo_root, skip_dirs=WALK_SKIP_DIRS, is_git=is_git))
 
 
 def check_validator_registration(repo_root: Path, agents_path: Path, is_git: bool) -> str | None:
@@ -328,9 +313,9 @@ def check_validator_registration(repo_root: Path, agents_path: Path, is_git: boo
 
 
 def check_completed_plan(plan_lines: list[tuple[int, str]]) -> str | None:
-    stages = [m.group(1) for _, line in plan_lines if (m := STAGE_HEADING_RE.match(line))]
-    if stages and all(s.lower() == "x" for s in stages):
-        return f"docs/PLAN.md has all {len(stages)} stage(s) marked [x] — run /sp-ship to archive/delete it"
+    marks = [cm.group(1) for _, line in plan_lines if STAGE_HEADING_RE.match(line) and (cm := CHECK_RE.search(line))]
+    if marks and all(s.lower() == "x" for s in marks):
+        return f"docs/PLAN.md has all {len(marks)} stage(s) marked [x] — run /sp-ship to archive/delete it"
     return None
 
 
