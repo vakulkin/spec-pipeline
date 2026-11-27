@@ -1,7 +1,7 @@
 {
   "name": "spec-pipeline",
   "displayName": "Spec Pipeline",
-  "version": "4.1.0",
+  "version": "4.2.0",
   "description": "Production contract-first harness: stateless run_workflow wave autopilot with external Python gates & non-main WIP checkpoints, unified 8-vertical /sp-sync audit (Spec/UI/Code + T-Ref), token-disciplined 2-level gates, static/secret/dead-code scanners, and safety hooks.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

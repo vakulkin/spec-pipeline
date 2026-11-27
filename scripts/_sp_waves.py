@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -22,7 +23,12 @@ from _sp_common import (
     _keep_repo_path,
     atomic_write_text,
     format_error_tail,
+    has_files_with_ext,
+    is_prod_code_path,
     list_repo_files,
+    match_experience_cards,
+    needs_phpstan_debug_retry,
+    resolve_ts_configs,
     run_safe_command,
     safe_read_text,
     strip_fenced_blocks,
@@ -307,6 +313,8 @@ def collect_changed_files(
             continue
         if norm.startswith("node_modules/") or "/node_modules/" in norm:
             continue
+        if not (repo_root / norm).is_file():
+            continue
         if norm not in seen:
             seen.add(norm)
             out.append(norm)
@@ -396,7 +404,14 @@ def detect_gate_commands(repo_root: Path) -> dict[str, Any]:
             full.append("npm run check")
         elif (repo_root / "tsconfig.json").is_file():
             use_vue = "vue-tsc" in deps or any("vue-tsc" in str(v) for v in scripts.values())
-            full.append(f"npx --no-install {'vue-tsc' if use_vue else 'tsc'} --noEmit")
+            bin_name = "vue-tsc" if use_vue else "tsc"
+            repo_res = repo_root.resolve()
+            for cfg in resolve_ts_configs(repo_res):
+                rel_cfg = cfg.relative_to(repo_res).as_posix()
+                if rel_cfg == "tsconfig.json":
+                    full.append(f"npx --no-install {bin_name} --noEmit")
+                else:
+                    full.append(f"npx --no-install {bin_name} -p {rel_cfg} --noEmit")
 
         if "lint" in scripts:
             full.append("npm run lint")
@@ -430,7 +445,7 @@ def detect_gate_commands(repo_root: Path) -> dict[str, Any]:
             source = "auto"
 
     composer_path = repo_root / "composer.json"
-    if not pkg_path.is_file() and composer_path.is_file():
+    if composer_path.is_file():
         ctext, _ = safe_read_text(composer_path)
         cscripts: dict[str, Any] = {}
         try:
@@ -439,28 +454,28 @@ def detect_gate_commands(repo_root: Path) -> dict[str, Any]:
                 cscripts = cjson["scripts"]
         except ValueError:
             cscripts = {}
-        for name in ("typecheck", "analyse", "analyze", "phpstan", "psalm", "stan", "lint", "cs", "cs-check"):
-            if name in cscripts:
-                full.append(f"composer run {name}")
+        has_composer = bool(shutil.which("composer"))
+        if has_composer:
+            for name in ("typecheck", "analyse", "analyze", "phpstan", "psalm", "stan", "lint", "cs", "cs-check"):
+                if name in cscripts:
+                    full.append(f"composer run {name} --no-interaction")
         if not any(c.startswith("composer run") for c in full):
             for tool, cmd in (("phpstan", "vendor/bin/phpstan analyse --no-progress"), ("psalm", "vendor/bin/psalm --no-progress")):
                 if (repo_root / "vendor" / "bin" / tool).is_file():
                     full.append(cmd)
                     break
-        if "test" in cscripts:
-            full.append("composer run test")
-            fast.append("composer run test")
+        if "test" in cscripts and has_composer:
+            full.append("composer run test --no-interaction")
+            fast.append("composer run test --no-interaction")
         elif (repo_root / "vendor" / "bin" / "phpunit").is_file():
             full.append("vendor/bin/phpunit")
             fast.append("vendor/bin/phpunit")
         if full:
             source = "auto"
 
-    if not pkg_path.is_file() and not composer_path.is_file() and (
-        (repo_root / "pyproject.toml").is_file() or (repo_root / "tests").is_dir()
-    ):
-        has_py = any(repo_root.glob("*.py")) or (repo_root / "src").is_dir() or (repo_root / "scripts").is_dir()
-        if has_py and shutil.which("ruff"):
+    has_py = has_files_with_ext(repo_root, (".py",))
+    if has_py and ((repo_root / "pyproject.toml").is_file() or (repo_root / "tests").is_dir()):
+        if shutil.which("ruff"):
             full.append("ruff check .")
         if (repo_root / "mypy.ini").is_file() and shutil.which("mypy"):
             full.append("mypy .")
@@ -496,29 +511,33 @@ def run_deterministic_gate(
     verify_py = plugin_root / "scripts" / "sp-verify.py"
 
     if verify_py.is_file():
+        t0 = time.monotonic()
         try:
             proc = subprocess.run(
                 [sys.executable, "-B", str(verify_py), str(repo_root)],
                 capture_output=True, text=True, timeout=min(30, timeout_sec), check=False,
             )
-            results.append({"cmd": "sp-verify.py", "exitCode": proc.returncode, "passed": proc.returncode == 0})
+            results.append({"cmd": "sp-verify.py", "exitCode": proc.returncode, "passed": proc.returncode == 0, "elapsedSec": round(time.monotonic() - t0, 3)})
             if proc.returncode != 0:
                 tail = _format_error_tail((proc.stdout or "") + "\n" + (proc.stderr or ""))
                 return {"passed": False, "failedCmd": "sp-verify.py", "results": results, "errorTail": tail}
         except (OSError, subprocess.TimeoutExpired) as exc:
-            results.append({"cmd": "sp-verify.py", "exitCode": -1, "passed": False})
+            results.append({"cmd": "sp-verify.py", "exitCode": -1, "passed": False, "elapsedSec": round(time.monotonic() - t0, 3)})
             return {"passed": False, "failedCmd": "sp-verify.py", "results": results, "errorTail": _format_error_tail(str(exc))}
 
     for cmd in gate_cmds:
         if E2E_SKIP_RE.search(cmd):
             continue
+        t0 = time.monotonic()
         try:
             code, output = _run_safe_command(cmd, repo_root, timeout_sec)
-            results.append({"cmd": cmd, "exitCode": code, "passed": code == 0})
+            if code > 0 and needs_phpstan_debug_retry(shlex.split(cmd), output):
+                code, output = _run_safe_command(f"{cmd} --debug", repo_root, timeout_sec)
+            results.append({"cmd": cmd, "exitCode": code, "passed": code == 0, "elapsedSec": round(time.monotonic() - t0, 3)})
             if code != 0:
                 return {"passed": False, "failedCmd": cmd, "results": results, "errorTail": _format_error_tail(output)}
         except (OSError, subprocess.TimeoutExpired) as exc:
-            results.append({"cmd": cmd, "exitCode": -1, "passed": False})
+            results.append({"cmd": cmd, "exitCode": -1, "passed": False, "elapsedSec": round(time.monotonic() - t0, 3)})
             return {"passed": False, "failedCmd": cmd, "results": results, "errorTail": _format_error_tail(str(exc))}
 
     return {"passed": True, "failedCmd": None, "results": results, "errorTail": ""}
@@ -627,12 +646,24 @@ def run_final_prescan(
     return "\n\n".join(sections)[:6000]
 
 
+def _stack_guardrails_block(
+    repo_root: Path, plugin_root: Path, text: str = "", repo_files: list[str] | None = None
+) -> str:
+    """`## Stack Guardrails (auto-matched)` block from stack-matched experience cards, or '' when none match."""
+    cards = match_experience_cards(repo_root, plugin_root, text=text, repo_files=repo_files)
+    if not cards:
+        return ""
+    body = "\n\n".join(f"### {c['id']}\n{c['content']}" for c in cards)
+    return f"\n\n## Stack Guardrails (auto-matched)\n{body}"
+
+
 def build_stage_prompt(
     stage: dict[str, Any],
     repo_root: Path,
     plan_rel: str,
     fast_cmds: list[str],
     full_cmds: list[str],
+    plugin_root: Path | None = None,
 ) -> str:
     fast_note = "; ".join(fast_cmds) if fast_cmds else "targeted unit tests for modified files"
     full_note = "; ".join(full_cmds) if full_cmds else "external gate"
@@ -652,10 +683,16 @@ def build_stage_prompt(
         focus = list(dict.fromkeys(m.group(1) for m in PATH_RE.finditer(stage["body"] + "\n" + pack)))
         repomap = build_repomap(repo_root, focus, budget=1500, tags=tags, repo_files=repo_files)
     pack_block = "".join(f"\n\n{b}" for b in (pack, repomap) if b)
+    guardrails = _stack_guardrails_block(
+        repo_root,
+        plugin_root or Path(__file__).resolve().parent.parent,
+        stage["body"],
+        [f for f in repo_files if is_prod_code_path(f)],
+    )
     return (
         f"Execute ONLY `{stage['id']}` in `{repo_root}`.\n"
         f"Fast tests only: {fast_note}. Forbidden here (runner runs them after `finish`): full `Gate-Full` ({full_note}), `sp-verify.py`, E2E.\n\n"
-        f"## Stage Spec ({stage['rawHeading']})\n{stage['body']}{pack_block}"
+        f"## Stage Spec ({stage['rawHeading']})\n{stage['body']}{pack_block}{guardrails}"
     )
 
 
@@ -665,16 +702,20 @@ def build_continue_prompt(
     plan_rel: str,
     remaining: str,
     fast_cmds: list[str],
+    plugin_root: Path | None = None,
 ) -> str:
     fast_note = "; ".join(fast_cmds) if fast_cmds else "targeted unit tests for modified files"
     pack = build_context_pack(repo_root, remaining + "\n" + stage["body"], budget=2000)
     pack_block = f"\n\n{pack}" if pack else ""
+    guardrails = _stack_guardrails_block(
+        repo_root, plugin_root or Path(__file__).resolve().parent.parent, stage["body"]
+    )
     return (
         f"Continue `{stage['id']}` in `{repo_root}` (`Gate: OPEN`, <=15 model turns). A previous worker ran out of budget; its edits are on disk.\n"
         f"First run `git status --short` and `git diff --stat`, then finish ONLY the remaining work. Do not redo finished edits.\n"
         f"Remaining: {remaining[:1500]}\n"
         f"Gate: run ONLY targeted fast tests ({fast_note}); never full Gate-Full or `sp-verify.py`. Do NOT edit `{plan_rel}`; return `needs_user` on a true BLOCKER.\n\n"
-        f"## Stage Spec ({stage['rawHeading']})\n{stage['body']}{pack_block}"
+        f"## Stage Spec ({stage['rawHeading']})\n{stage['body']}{pack_block}{guardrails}"
     )
 
 
@@ -684,12 +725,16 @@ def build_retry_prompt(
     plan_rel: str,
     failed_cmd: str | None,
     error_tail: str,
+    plugin_root: Path | None = None,
 ) -> str:
+    guardrails = _stack_guardrails_block(
+        repo_root, plugin_root or Path(__file__).resolve().parent.parent, stage["body"]
+    )
     return (
         f"Fix deterministic verification failure after `{stage['id']}` in `{repo_root}` (<=10 turns, batch reads/edits).\n"
         f"Failed check: `{failed_cmd or 'gate'}`. Do NOT edit `{plan_rel}`.\n"
         f"Error tail:\n```\n{error_tail}\n```\n"
-        f"Fix the root cause cleanly, verify with the targeted failing command/test only, and report via `finish`."
+        f"Fix the root cause cleanly, verify with the targeted failing command/test only, and report via `finish`.{guardrails}"
     )
 
 
@@ -710,9 +755,10 @@ def build_final_sync_prompt(
         f"Run a strict read-only scoped `/sp-sync all` audit in `{repo_root}` after automated wave execution (<=10 turns, 0 re-reads).\n"
         f"Read `~/.gemini/config/plugins/spec-pipeline/references/verticals.md` (`{plugin_root}/references/verticals.md` resolved without shell) "
         f"and inspect ONLY the changed files below plus directly affected SSOT spec anchors/tests via batched parallel 300-600L `read_file` calls.\n"
-        f"NEVER scan the entire repository and NEVER read `node_modules/*`.\n\n"
+        f"NEVER scan the entire repository and never read dependency/build directories or lockfiles.\n\n"
         f"Changed files ({len(scoped)}):\n{scoped_block}\n\n"
         f"Pre-scan results:\n{prescan}\n\n"
         f"Return <=4 KB via `finish`: dense table of any confirmed P0/P1/P2 drifts with verbatim `file:line`, `Observed Risks`, "
-        f"or clean `Checked: N files, 0 drifts` + note that repo is ready for `/sp-ship` (including final browser E2E)."
+        f"or clean `Checked: N files, 0 drifts` + note that repo is ready for `/sp-ship` (including final browser E2E).\n"
+        f"{_stack_guardrails_block(repo_root, plugin_root)}"
     )

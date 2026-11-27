@@ -18,6 +18,9 @@ from _sp_symbols import load_tags
 BACKTICK_RE = re.compile(r"`([^`\n]{3,120})`")
 PATH_RE = re.compile(r"(?<![\w/.-])((?:[\w.-]+/)*[\w.-]+\.(?:ts|tsx|vue|js|jsx|mjs|py|go|rb|php|phtml|twig|java|kt|rs|cs|css|scss|sql|md|json|html|sh|yml|yaml|toml))\b")
 IDENT_RE = re.compile(r"\b([A-Z][a-z0-9]+(?:[A-Z][a-z0-9]+)+|[a-z]+(?:[A-Z][a-z0-9]+)+|[a-z0-9]+(?:_[a-z0-9]+)+|(?:BR|UI|DB|API|INV|NG|ADR)-\d{1,4})\b")
+# `path:line` / `path:start-end` (optional trailing `:col`); group 1 = path, 2 = start, 3 = end.
+PATH_LINE_RE = re.compile(PATH_RE.pattern + r":(\d+)(?:-(\d+))?(?::\d+)?(?![\w-])")
+_PATH_LINE_TOKEN_RE = re.compile(r"(.+?):(\d+)(?:-(\d+))?(?::\d+)?")
 STOP = {
     "node_modules", "package.json", "composer.json", "AGENTS.md", "PLAN.md", "docs/PLAN.md", "SPEC.md", "DECISIONS.md", "spec.html",
     "true", "false", "null", "none", "return", "const", "export", "import", "async", "await", "error", "status", "config",
@@ -37,6 +40,25 @@ TEST_RE = re.compile(
 )
 
 
+def split_path_line(tok: str) -> tuple[str, str] | None:
+    """`src/a.ts:120-180` -> (`src/a.ts`, `120-180`); None unless the left side is a real path token."""
+    m = _PATH_LINE_TOKEN_RE.fullmatch(tok.strip())
+    if not m or not PATH_RE.fullmatch(m.group(1)):
+        return None
+    return m.group(1), (f"{m.group(2)}-{m.group(3)}" if m.group(3) else m.group(2))
+
+
+def extract_path_focus(text: str) -> dict[str, list[str]]:
+    """Map each `path:line(-end)` mention in `text` to its ordered, de-duplicated focus ranges."""
+    out: dict[str, list[str]] = {}
+    for m in PATH_LINE_RE.finditer(text):
+        rng = f"{m.group(2)}-{m.group(3)}" if m.group(3) else m.group(2)
+        ranges = out.setdefault(m.group(1), [])
+        if rng not in ranges:
+            ranges.append(rng)
+    return out
+
+
 def extract_keywords(text: str, limit: int = MAX_KEYWORDS) -> list[str]:
     """Search anchors in priority order: paths, backticked tokens, CamelCase/snake_case, spec IDs."""
     found: list[str] = []
@@ -52,7 +74,8 @@ def extract_keywords(text: str, limit: int = MAX_KEYWORDS) -> list[str]:
     for m in BACKTICK_RE.finditer(text):
         tok = m.group(1)
         if " " not in tok and not tok.startswith(("npm", "npx", "git", "python")):
-            add(tok)
+            pl = split_path_line(tok.strip("`'\"()[],;"))
+            add(pl[0] if pl else tok)
     for m in IDENT_RE.finditer(text):
         add(m.group(1))
     return found[:limit]
@@ -90,8 +113,11 @@ def _rg_batch(repo: Path, kws: list[str], ignore_case: bool = False) -> dict[str
     return out
 
 
-def _py_hits(repo: Path, keywords: list[str], repo_files: list[str]) -> dict[str, list[Hit]]:
+def _py_hits(
+    repo: Path, keywords: list[str], repo_files: list[str], ignore_case: bool = False
+) -> dict[str, list[Hit]]:
     out: dict[str, list[Hit]] = {k: [] for k in keywords}
+    needles = [(k, k.lower() if ignore_case else k) for k in keywords]
     for rel in repo_files:
         p = repo / rel
         try:
@@ -101,8 +127,9 @@ def _py_hits(repo: Path, keywords: list[str], repo_files: list[str]) -> dict[str
         except (OSError, UnicodeDecodeError):
             continue
         for i, ln in enumerate(lines, 1):
-            for k in keywords:
-                if len(out[k]) < MAX_HIT_LINES and k in ln:
+            hay = ln.lower() if ignore_case else ln
+            for k, needle in needles:
+                if len(out[k]) < MAX_HIT_LINES and needle in hay:
                     out[k].append((rel, i, ln[:200]))
     return out
 
@@ -205,7 +232,17 @@ def build_context_pack(
     repo_files: list[str] | None = None,
 ) -> str:
     """Return a ranked pointer map (<= budget chars, whole lines only)."""
-    kws = list(dict.fromkeys((extra_keywords or []) + extract_keywords(text)))[:MAX_KEYWORDS]
+    focus = extract_path_focus(text)
+    clean_kws: list[str] = []
+    for kw in (extra_keywords or []) + extract_keywords(text):
+        pl = split_path_line(kw)
+        if pl:  # never send `path:line` to `rg -F`; keep the range as stage focus instead
+            ranges = focus.setdefault(pl[0], [])
+            if pl[1] not in ranges:
+                ranges.append(pl[1])
+            kw = pl[0]
+        clean_kws.append(kw)
+    kws = list(dict.fromkeys(clean_kws))[:MAX_KEYWORDS]
     if not kws:
         return ""
     if repo_files is None:
@@ -220,19 +257,22 @@ def build_context_pack(
     stage_files: list[str] = []
     search_kws: list[str] = []
     for kw in kws:
-        if "/" in kw and (repo / kw).is_file():
-            stage_files.append(f"- `{kw}` ({_loc(repo / kw)} L, exists)")
+        if PATH_RE.fullmatch(kw) and (repo / kw).is_file():
+            note = f"; stage focus {', '.join(focus[kw])}" if focus.get(kw) else ""
+            stage_files.append(f"- `{kw}` ({_loc(repo / kw)} L, exists{note})")
         elif "/" in kw and PATH_RE.fullmatch(kw):
             stage_files.append(f"- `{kw}` (new file to create)")
         else:
             search_kws.append(kw)
     hits_map = _rg_batch(repo, search_kws) if use_rg else {k: py_map.get(k, []) for k in search_kws}
     ci_kws: set[str] = set()
-    if use_rg:
-        missing = [k for k in search_kws if not hits_map[k]]
-        if missing:
-            ci_kws = set(missing)
+    missing = [k for k in search_kws if not hits_map[k]]
+    if missing:
+        ci_kws = set(missing)
+        if use_rg:
             hits_map.update(_rg_batch(repo, missing, ignore_case=True))
+        else:
+            hits_map.update(_py_hits(repo, missing, repo_files, ignore_case=True))
     new_paths = [s.split("`")[1] for s in stage_files if s.endswith("(new file to create)")]
     for kw in search_kws:
         hits, ci = hits_map[kw], kw in ci_kws

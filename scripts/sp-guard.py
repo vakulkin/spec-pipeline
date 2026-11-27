@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic Spec Pipeline v4.0 Safety Governor (PreToolUse / PostToolUse / Stop)."""
+"""Deterministic Spec Pipeline v4.2 Safety Governor (PreToolUse / PostToolUse / Stop)."""
 
 from __future__ import annotations
 
@@ -42,6 +42,7 @@ NEGATION_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 STOP_TOTAL_BUDGET_SEC = 17.0
+WORKTREE_WIPE_PATHSPECS = {".", "./", ":/"}  # `git checkout [<ref>] .` discards every uncommitted edit under the pathspec
 
 
 def data_dir() -> Path:
@@ -126,9 +127,10 @@ def load_state(path: Path, last_user_input: str) -> dict[str, Any]:
                     }
         except (OSError, ValueError, TypeError):
             pass
-    if st.get("lastUserInput") != last_user_input:
+    if st.get("lastUserInput") != last_user_input:  # new user prompt: per-turn state (incl. dirtyWrite) starts clean
         st["consecutiveFailures"] = 0
         st["failedTargets"] = {}
+        st["dirtyWrite"] = False
         st["lastUserInput"] = last_user_input
     return st
 
@@ -153,7 +155,8 @@ def is_in_workspaces(target_path: str, workspaces: list[str]) -> bool:
     return False
 
 
-FILE_PATH_KEYS = ("Path", "path", "TargetFile", "file_path")
+FILE_PATH_KEYS = ("Path", "path", "TargetFile", "file_path", "AbsolutePath")
+FILE_TOOLS = ("edit_file", "write_file", "read_file")
 SHELL_NAMES = {"bash", "sh", "zsh", "dash", "ksh"}
 MAX_SHELL_DEPTH = 3
 
@@ -166,11 +169,23 @@ def _extract_file_path(args: dict[str, Any]) -> str:
     return ""
 
 
-def _target_key(tool_name: str, args: dict[str, Any]) -> str:
-    if tool_name in ("edit_file", "write_file"):
+def _target_key(tool_name: str, args: dict[str, Any], workspaces: list[str] | None = None) -> str:
+    """Stop-loss key. edit/write/read share `file:<path>` so write_file cannot bypass an edit_file stop-loss.
+
+    With `workspaces`, relative and absolute spellings of one in-workspace file collapse to `file:<rel-posix>`."""
+    if tool_name in FILE_TOOLS:
         raw_p = _extract_file_path(args)
-        norm_p = os.path.normpath(raw_p) if raw_p else "<empty>"
-        return f"{tool_name}:{norm_p}"
+        if not raw_p:
+            return "file:<empty>"
+        for ws in workspaces or []:
+            try:
+                wsp = Path(ws).resolve()
+                tp = Path(raw_p).resolve() if os.path.isabs(raw_p) else (wsp / raw_p).resolve()
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if tp == wsp or wsp in tp.parents:
+                return f"file:{tp.relative_to(wsp).as_posix()}"
+        return f"file:{os.path.normpath(raw_p).replace(chr(92), '/')}"
     if tool_name == "run_command":
         return f"run_command:{' '.join(str(args.get('CommandLine') or '').split())[:80]}"
     return tool_name
@@ -264,8 +279,11 @@ def detect_destructive_git(cmd: str, _depth: int = 0) -> str | None:
             for t in rest:
                 if t == "--force" or (t.startswith("-") and not t.startswith("--") and "f" in t[1:]):
                     return "git clean -f"
-        if sub == "checkout" and ("--" in rest or any(t in ("-f", "--force") for t in rest)):
-            return "git checkout --"
+        if sub == "checkout":
+            if "--" in rest or any(t in ("-f", "--force") for t in rest):
+                return "git checkout --"
+            if any(t in WORKTREE_WIPE_PATHSPECS for t in rest):
+                return "git checkout ."
         if sub == "restore":
             staged_only = any(t in ("-S", "--staged") for t in rest) and not any(t in ("-W", "--worktree") for t in rest)
             if not staged_only:
@@ -318,7 +336,7 @@ def handle_pre_tool_use(payload: dict[str, Any], policy: dict[str, Any], state: 
     max_failures = int(limits.get("maxConsecutiveToolFailures", 2))
     failures = int(state.get("consecutiveFailures") or 0)
     if tool_name in ("edit_file", "write_file"):
-        key = _target_key(tool_name, args)
+        key = _target_key(tool_name, args, [str(w) for w in (payload.get("workspacePaths") or []) if w])
         ft = state.get("failedTargets") if isinstance(state.get("failedTargets"), dict) else {}
         target_fails = int(ft.get(key) or 0)
         if target_fails >= max_failures or failures >= max_failures * 3:
@@ -340,8 +358,16 @@ def handle_post_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict
     err = str(payload.get("error") or "").strip()
     workspaces = [str(w) for w in (payload.get("workspacePaths") or []) if w]
 
+    if tool_name == "read_file":
+        if not err:  # a successful read-only diagnostic unblocks editing that file and clears the global streak
+            state["consecutiveFailures"] = 0
+            ft = dict(state.get("failedTargets") or {})
+            ft.pop(_target_key(tool_name, args, workspaces), None)
+            state["failedTargets"] = ft
+        return {}
+
     if tool_name in ("run_command", "edit_file", "write_file"):
-        key = _target_key(tool_name, args)
+        key = _target_key(tool_name, args, workspaces)
         ft = dict(state.get("failedTargets") or {})
         if err:
             state["consecutiveFailures"] = int(state.get("consecutiveFailures") or 0) + 1
@@ -406,6 +432,14 @@ def handle_stop(payload: dict[str, Any], policy: dict[str, Any], state: dict[str
 
 
 def main() -> int:
+    try:
+        return _main()
+    except Exception:  # a governor crash must never wedge the agent loop: fail open
+        print(json.dumps({"decision": "allow"}))
+        return 0
+
+
+def _main() -> int:
     raw = sys.stdin.read().strip()
     if not raw:
         print(json.dumps({"decision": "allow"}))

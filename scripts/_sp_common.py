@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import fnmatch
+import json
 import os
 import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -217,6 +219,123 @@ def list_repo_files(repo_root: Path, skip_dirs: set[str] | None = None, is_git: 
             raw.extend((Path(root) / f).relative_to(repo_root).as_posix() for f in filenames)
     out = {r.replace("\\", "/").removeprefix("./") for r in raw if r}
     return sorted(r for r in out if _keep_repo_path(r, skips) and (Path(repo_root) / r).is_file())
+
+
+def has_files_with_ext(repo_root: Path, exts: tuple[str, ...], repo_files: list[str] | None = None) -> bool:
+    """True when the repo contains at least one real first-party file with one of `exts` (case-insensitive)."""
+    files = repo_files if repo_files is not None else list_repo_files(repo_root, skip_dirs=SKIP_CODE_DIRS)
+    lowered = tuple(e.lower() for e in exts)
+    return any(f.lower().endswith(lowered) for f in files)
+
+
+def resolve_ts_configs(repo_root: Path) -> list[Path]:
+    """Real TS project configs; JSONC-safe solution `tsconfig.json` (`files: []` + `references`) expands to its references."""
+    root_cfg = repo_root / "tsconfig.json"
+    if not root_cfg.is_file():
+        return []
+    text, _ = safe_read_text(root_cfg)
+    if text is None:
+        return []
+    try:
+        data = json.loads(strip_jsonc(text.lstrip("\ufeff")))
+    except ValueError:
+        return [root_cfg]
+    if not isinstance(data, dict):
+        return []
+    if data.get("files") == [] and isinstance(data.get("references"), list):
+        resolved: list[Path] = []
+        for ref in data["references"]:
+            if isinstance(ref, dict) and isinstance(ref.get("path"), str):
+                cand = (repo_root / ref["path"]).resolve()
+                if cand.is_dir():
+                    cand = cand / "tsconfig.json"
+                if cand.is_file():
+                    resolved.append(cand)
+        return resolved
+    return [root_cfg]
+
+
+SANDBOX_WORKER_ERR_RE = re.compile(r"socket|parallel|operation not permitted|stream_socket_server", re.IGNORECASE)
+
+
+def needs_phpstan_debug_retry(argv: list[str], output: str, name: str = "") -> bool:
+    """True when a failed PHPStan run hit a sandbox worker/socket error and was not yet retried with `--debug`."""
+    idx = 0
+    while idx < len(argv) and ENV_ASSIGN_RE.match(argv[idx]):
+        idx += 1
+    is_phpstan = name == "phpstan" or (idx < len(argv) and Path(argv[idx]).name == "phpstan")
+    return is_phpstan and "--debug" not in argv and bool(SANDBOX_WORKER_ERR_RE.search(output))
+
+
+# Experience-card matching: deterministic stack signals (no prose substring guessing). Order = priority.
+EXPERIENCE_CARD_ORDER = ("vue-vite", "react", "php-static", "sqlite-wasm-opfs", "macos-sandbox")
+_PROSE_SQLITE_RE = re.compile(r"\b(?:sqlite|opfs|sql\.js)\b", re.IGNORECASE)
+_PROSE_SANDBOX_RE = re.compile(r"\b(?:playwright|chromium|sandbox)\b", re.IGNORECASE)
+_TOKEN_RE = re.compile(r"[a-z0-9@/_.-]+")
+
+
+def _package_signals(repo_root: Path) -> tuple[set[str], str]:
+    """Return (exact dependency + script-command tokens, lowercase blob of dep names and scripts) from package.json."""
+    pkg_path = repo_root / "package.json"
+    if not pkg_path.is_file():
+        return set(), ""
+    text, _ = safe_read_text(pkg_path)
+    try:
+        data = json.loads(text) if text else {}
+    except ValueError:
+        return set(), ""
+    if not isinstance(data, dict):
+        return set(), ""
+    names: list[str] = []
+    for key in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):
+        if isinstance(data.get(key), dict):
+            names.extend(str(n).lower() for n in data[key])
+    scripts = data.get("scripts") if isinstance(data.get("scripts"), dict) else {}
+    bodies = [str(v).lower() for v in scripts.values()]
+    tokens = set(names)
+    for body in bodies:
+        tokens.update(_TOKEN_RE.findall(body))
+    return tokens, " ".join(names + bodies)
+
+
+def match_experience_cards(
+    repo_root: Path,
+    plugin_root: Path,
+    text: str = "",
+    repo_files: list[str] | None = None,
+    max_cards: int = 2,
+    max_chars: int = 2600,
+) -> list[dict[str, str]]:
+    """Pick stack-matched `experience/<id>.md` cards (priority order, whole cards only) as {id, file, content}."""
+    files = repo_files if repo_files is not None else list_repo_files(repo_root, skip_dirs=SKIP_CODE_DIRS)
+    tokens, blob = _package_signals(repo_root)
+    signals = {
+        "vue-vite": has_files_with_ext(repo_root, (".vue",), files) or bool(tokens & {"vue", "pinia", "vue-tsc"}),
+        "react": has_files_with_ext(repo_root, (".tsx", ".jsx"), files) or bool(tokens & {"react", "react-dom", "next"}),
+        "php-static": (repo_root / "composer.json").is_file() or has_files_with_ext(repo_root, (".php",), files),
+        "sqlite-wasm-opfs": bool(re.search(r"sqlite|opfs|sql\.js", blob)) or bool(_PROSE_SQLITE_RE.search(text)),
+        "macos-sandbox": sys.platform == "darwin"
+        and (bool(re.search(r"playwright|chromium|sandbox", blob)) or bool(_PROSE_SANDBOX_RE.search(text))),
+    }
+    out: list[dict[str, str]] = []
+    used = 0
+    plugin_res = plugin_root.resolve()
+    for cid in EXPERIENCE_CARD_ORDER:
+        if len(out) >= max_cards:
+            break
+        if not signals.get(cid):
+            continue
+        rel = f"experience/{cid}.md"
+        card_path = (plugin_root / rel).resolve()
+        if plugin_res not in card_path.parents:
+            continue
+        content, _ = safe_read_text(card_path)
+        content = (content or "").strip()
+        if not content or used + len(content) > max_chars:
+            continue
+        used += len(content)
+        out.append({"id": cid, "file": rel, "content": content})
+    return out
 
 
 def strip_fenced_blocks(lines: list[str]) -> list[tuple[int, str]]:

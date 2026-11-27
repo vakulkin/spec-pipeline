@@ -300,6 +300,18 @@ class TestSpGuard(unittest.TestCase):
                 dd,
             )
             self.assertEqual(stop1.get("decision"), "continue")
+            _, stop_same = self._guard(
+                {
+                    "hookEventName": "Stop",
+                    "conversationId": "c5",
+                    "lastUserInput": "edit",
+                    "terminationReason": "NO_TOOL_CALL",
+                    "continuationActive": False,
+                    "workspacePaths": [str(ws)],
+                },
+                dd,
+            )
+            self.assertEqual(stop_same.get("decision"), "continue", "same prompt keeps the dirty write")
             _, stop2 = self._guard(
                 {
                     "hookEventName": "Stop",
@@ -311,7 +323,7 @@ class TestSpGuard(unittest.TestCase):
                 },
                 dd,
             )
-            self.assertEqual(stop2.get("decision"), "continue")
+            self.assertEqual(stop2.get("decision"), "allow", "a new user prompt must not inherit a stale dirtyWrite")
 
 
 class TestSpVerify(unittest.TestCase):
@@ -446,7 +458,9 @@ class TestSpAuditPrep(unittest.TestCase):
                 encoding="utf-8",
             )
             (repo / "src" / "Other.ts").write_text(
-                "const MAX_TAG_NAME_LEN = 120;\nexport const q = { pageSize: 500 };\n",
+                "const MAX_TAG_NAME_LEN = 120;\nexport const q = { pageSize: 500 };\n"
+                "const a = items.slice(0, 50); setTimeout(tick, 300); Comlink.proxy(cb); ipcRenderer.invoke('x');\n"
+                "const b = items.slice(0, 50); setTimeout(tock, 300); const PAGE_SIZE = 25;\n",
                 encoding="utf-8",
             )
             (repo / "src" / "legacy.php").write_text("<?php\n$data = unserialize($raw);\n", encoding="utf-8")
@@ -471,11 +485,15 @@ class TestSpAuditPrep(unittest.TestCase):
             self.assertTrue(any(h["file"] == "src/Screen.vue" for h in hits["swallowed_catch"]))
             self.assertTrue(any("setDensity" in h["snippet"] for h in hits["unawaited_void"]))
             self.assertNotIn("shallow_ref_candidates", hits)
-            self.assertTrue(any(h["kind"] == "pageSize:1000" for h in hits["magic_limits"]))
-            self.assertTrue(any(h["kind"] == "MAX_TAG_NAME_LEN=120" for h in hits["magic_limits"]))
-            dead_tokens = {h["token"] for h in hits["unused_css_tokens"]}
-            self.assertIn("--brand-dead", dead_tokens)
-            self.assertNotIn("--brand-used", dead_tokens)
+            self.assertEqual(
+                set(hits),
+                {"rpc_ipc_calls", "swallowed_catch", "unawaited_void", "magic_limits", "legacy_echoes", "sec_surfaces", "perf_leak_candidates"},
+            )
+            self.assertNotIn("unused_css_tokens", hits)
+            kinds = {h["kind"] for h in hits["magic_limits"]}
+            self.assertEqual(kinds, {"MAX_TAG_NAME_LEN=120"}, "only duplicated MAX_*/*_LIMIT constants are reported")
+            self.assertFalse(any("Comlink" in h["snippet"] or "ipcRenderer" in h["snippet"] for h in hits["rpc_ipc_calls"]))
+            self.assertFalse(any("raw <svg>" in h["snippet"] for h in hits["sec_surfaces"]))
             self.assertTrue(any("Phase 1.6" in h["snippet"] for h in hits["legacy_echoes"]))
             self.assertTrue(any("v-html" in h["snippet"] for h in hits["sec_surfaces"]))
             self.assertTrue(
@@ -490,7 +508,7 @@ class TestSpAuditPrep(unittest.TestCase):
                 ["crosscut", str(repo), "--lens", "all", "--no-external", "--json", "--files", "src/main.css"],
             )
             self.assertEqual(scoped_proc.returncode, 0, scoped_proc.stderr)
-            self.assertEqual(json.loads(scoped_proc.stdout)["hits"]["unused_css_tokens"], [])
+            self.assertEqual(json.loads(scoped_proc.stdout)["scannedFiles"], 1)
 
             ext_proc = run_script(
                 "sp-audit-prep.py",
@@ -672,7 +690,7 @@ class TestSpWaves(unittest.TestCase):
             self.assertIn("Stage-2", stage_prompt)
             worker_md = (PLUGIN_ROOT / "agents" / "sp-wave-worker.md").read_text(encoding="utf-8")
             self.assertIn("Direct execution mode", worker_md)
-            self.assertIn("node_modules/*", worker_md)
+            self.assertIn("dependency/build directories", worker_md)
 
             final_prompt = waves.build_final_sync_prompt(
                 repo,
@@ -689,7 +707,7 @@ class TestSpWaves(unittest.TestCase):
 class TestPluginMetaAndCohesion(unittest.TestCase):
     def test_v4_structure_budgets_and_stale_ref_hygiene(self) -> None:
         pj = json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(pj.get("version"), "4.1.0")
+        self.assertEqual(pj.get("version"), "4.2.0")
         self.assertLessEqual(len(pj.get("suggestedPrompts", [])), 3)
         self.assertFalse((PLUGIN_ROOT / ".DS_Store").exists())
 
@@ -703,10 +721,12 @@ class TestPluginMetaAndCohesion(unittest.TestCase):
         scripts = {p.name for p in (PLUGIN_ROOT / "scripts").glob("*.py")}
         self.assertEqual(
             scripts,
-            {"_sp_audit_tools.py", "_sp_common.py", "_sp_context.py", "_sp_repomap.py", "_sp_symbols.py", "_sp_waves.py", "sp-audit-prep.py", "sp-context.py", "sp-guard.py", "sp-repomap.py", "sp-verify.py", "sp-wave-runner.py"},
+            {"_sp_audit_tools.py", "_sp_common.py", "_sp_context.py", "_sp_repomap.py", "_sp_symbols.py", "_sp_waves.py", "sp-audit-prep.py", "sp-context.py", "sp-guard.py", "sp-verify.py", "sp-wave-runner.py"},
         )
+        self.assertEqual(len(scripts), 11)
 
         for removed in (
+            "experience/index.json",
             "CORE.md",
             "templates",
             "agents/sp-architect.md",
@@ -724,12 +744,12 @@ class TestPluginMetaAndCohesion(unittest.TestCase):
 
         rules_path = PLUGIN_ROOT / "rules" / "AGENTS.md"
         rules_bytes = rules_path.read_bytes()
-        self.assertLessEqual(len(rules_bytes), 2048, f"rules/AGENTS.md too big: {len(rules_bytes)} B")
+        self.assertLessEqual(len(rules_bytes), 1800, f"rules/AGENTS.md too big: {len(rules_bytes)} B")
         self.assertFalse(rules_bytes.decode("utf-8").lstrip().startswith("---"))
         self.assertIsNone(re.search(r"[\u0400-\u04FF]", rules_bytes.decode("utf-8")), "Cyrillic text in rules/AGENTS.md")
 
         vert_bytes = (PLUGIN_ROOT / "references" / "verticals.md").read_bytes()
-        self.assertLessEqual(len(vert_bytes), 4500, f"references/verticals.md too big: {len(vert_bytes)} B")
+        self.assertLessEqual(len(vert_bytes), 2200, f"references/verticals.md too big: {len(vert_bytes)} B")
 
         banned = (
             "/Users/antonvakulov/",
@@ -865,10 +885,11 @@ class WaveGuardsTests(unittest.TestCase):
             repo = Path(td)
             (repo / "composer.json").write_text(json.dumps({"scripts": {"test": "phpunit", "analyse": "phpstan"}}), encoding="utf-8")
             (repo / "tests").mkdir()
-            info = waves.detect_gate_commands(repo)
-            self.assertIn("composer run analyse", info["full"])
-            self.assertIn("composer run test", info["full"])
-            self.assertEqual(info["fast"], ["composer run test"])
+            with mock.patch("shutil.which", side_effect=lambda n: "/usr/bin/composer" if n == "composer" else None):
+                info = waves.detect_gate_commands(repo)
+            self.assertIn("composer run analyse --no-interaction", info["full"])
+            self.assertIn("composer run test --no-interaction", info["full"])
+            self.assertEqual(info["fast"], ["composer run test --no-interaction"])
             self.assertFalse(any("unittest" in c for c in info["full"]))
 
 
@@ -1178,7 +1199,7 @@ class HardeningTests(unittest.TestCase):
             self.assertIn("-i", rg_calls[-1])
 
     def test_resolve_ts_configs_jsonc(self) -> None:
-        from _sp_audit_tools import _resolve_ts_configs
+        from _sp_common import resolve_ts_configs as _resolve_ts_configs
 
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
@@ -1267,9 +1288,12 @@ class HardeningTests(unittest.TestCase):
         self.assertEqual(guard.detect_destructive_git("sudo zsh -lc 'git push --force origin main'"), "git push --force")
         self.assertIsNone(guard.detect_destructive_git("bash -c 'echo hello'"))
         self.assertIsNone(guard.detect_destructive_git("bash script.sh"))
-        self.assertEqual(guard._target_key("edit_file", {"TargetFile": "a/b.py"}), "edit_file:a/b.py")
-        self.assertEqual(guard._target_key("write_file", {"path": "c.py"}), "write_file:c.py")
-        self.assertEqual(guard._target_key("edit_file", {"Path": "d.py"}), "edit_file:d.py")
+        self.assertEqual(guard._target_key("edit_file", {"TargetFile": "a/b.py"}), "file:a/b.py")
+        self.assertEqual(guard._target_key("write_file", {"path": "c.py"}), "file:c.py")
+        self.assertEqual(guard._target_key("edit_file", {"Path": "d.py"}), "file:d.py")
+        self.assertEqual(guard._target_key("read_file", {"Path": "./a/../a/b.py"}), "file:a/b.py")
+        self.assertEqual(guard._target_key("read_file", {"AbsolutePath": "/x/y.py"}), "file:/x/y.py")
+        self.assertEqual(guard._target_key("edit_file", {}), "file:<empty>")
         self.assertEqual(guard._extract_file_path({"file_path": "e.py"}), "e.py")
 
     def test_verify_checks_wave_plans_and_short_ids(self) -> None:
@@ -1408,18 +1432,47 @@ class PolyglotParityTests(unittest.TestCase):
             names = {c["tool"] for c in payload["checks"]}
             self.assertEqual(names, {"phpstan", "go-vet"})
 
-    def test_experience_index_cards_exist(self) -> None:
-        idx = json.loads((PLUGIN_ROOT / "experience" / "index.json").read_text(encoding="utf-8"))
-        ids = {c["id"] for c in idx["cards"]}
-        self.assertEqual(ids, {"macos-sandbox", "sqlite-wasm-opfs", "php-static", "vue-vite", "react"})
-        for card in idx["cards"]:
-            card_path = PLUGIN_ROOT / card["file"]
-            self.assertTrue(card_path.is_file(), card["file"])
-            self.assertLessEqual(card_path.stat().st_size, 1536, card["file"])
-            self.assertTrue(card["triggers"])
+    def test_experience_cards_load_directly_without_index(self) -> None:
+        import _sp_common as common
+
+        self.assertFalse((PLUGIN_ROOT / "experience" / "index.json").exists(), "dead experience/index.json must stay deleted")
+        self.assertEqual(set(common.EXPERIENCE_CARD_ORDER), {"macos-sandbox", "sqlite-wasm-opfs", "php-static", "vue-vite", "react"})
+        on_disk = {p.stem for p in (PLUGIN_ROOT / "experience").glob("*.md")}
+        self.assertEqual(on_disk, set(common.EXPERIENCE_CARD_ORDER))
+        for cid in common.EXPERIENCE_CARD_ORDER:
+            card_path = PLUGIN_ROOT / "experience" / f"{cid}.md"
+            self.assertLessEqual(card_path.stat().st_size, 1536, cid)
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            (repo / "composer.json").write_text("{}\n", encoding="utf-8")
+            plugin = Path(td) / "plugin"
+            (plugin / "experience").mkdir(parents=True)
+            (plugin / "experience" / "php-static.md").write_text("DIRECT-CARD\n", encoding="utf-8")
+            self.assertEqual(
+                common.match_experience_cards(repo, plugin),
+                [{"id": "php-static", "file": "experience/php-static.md", "content": "DIRECT-CARD"}],
+            )
+
+    def test_shared_polyglot_helpers_live_in_common(self) -> None:
+        import _sp_audit_tools as tools
+        import _sp_common as common
+
+        self.assertFalse(hasattr(tools, "_resolve_ts_configs"), "duplicate TS resolver must not return")
+        self.assertFalse(hasattr(tools, "SANDBOX_WORKER_ERR_RE"))
+        self.assertIs(tools.resolve_ts_configs, common.resolve_ts_configs)
+        self.assertIs(tools.needs_phpstan_debug_retry, common.needs_phpstan_debug_retry)
+        err = "stream_socket_server(): Operation not permitted"
+        self.assertTrue(common.needs_phpstan_debug_retry(["vendor/bin/phpstan", "analyse"], err))
+        self.assertFalse(common.needs_phpstan_debug_retry(["vendor/bin/phpstan", "--debug"], err))
+        self.assertFalse(common.needs_phpstan_debug_retry(["vendor/bin/phpstan"], "Found 3 errors"))
+        self.assertFalse(common.needs_phpstan_debug_retry(["ruff", "check"], err))
 
     def test_core_prompts_are_stack_agnostic(self) -> None:
-        forbidden = ("en.ts", "ru.ts", "Comlink", "OPFS", "UI Lab", "Playwright", "Zod")
+        forbidden = (
+            "en.ts", "ru.ts", "Comlink", "OPFS", "UI Lab", "Playwright", "Zod",
+            "tabular-nums", "KeyboardEvent.code", "vue-tsc", "phpstan", "psalm", "ruff", "vulture", "knip", "node_modules",
+        )
         core = [PLUGIN_ROOT / "rules" / "AGENTS.md", PLUGIN_ROOT / "references" / "verticals.md"]
         core += sorted((PLUGIN_ROOT / "agents").glob("*.md"))
         core += sorted((PLUGIN_ROOT / "skills").glob("*/SKILL.md"))
@@ -1428,6 +1481,912 @@ class PolyglotParityTests(unittest.TestCase):
             txt = path.read_text(encoding="utf-8")
             for needle in forbidden:
                 self.assertNotIn(needle, txt, f"Stack-specific token {needle!r} in {path}")
+
+
+def _fake_bin_dir(td: str) -> Path:
+    """Isolated PATH directory that still resolves `#!/usr/bin/env python3` shebangs."""
+    bindir = Path(td) / "bin"
+    bindir.mkdir(exist_ok=True)
+    if not (bindir / "python3").exists():
+        (bindir / "python3").symlink_to(sys.executable)
+    return bindir
+
+
+def _logging_exe(path: Path, log: Path, extra: str = "") -> None:
+    _write_exe(path, f"import sys\nopen({str(log)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n{extra}")
+
+
+class Stage1AnalyzerTests(unittest.TestCase):
+    def _dead_code(self, repo: Path, path_dir: Path) -> tuple[int, dict]:
+        import _sp_audit_tools as tools
+
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {"PATH": str(path_dir)}), contextlib.redirect_stdout(buf):
+            rc = tools.run_dead_code(repo, True)
+        return rc, json.loads(buf.getvalue())
+
+    def test_has_files_with_ext_checks_real_files(self) -> None:
+        import _sp_common as common
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            (repo / "src").mkdir(parents=True)
+            (repo / "tests").mkdir()
+            (repo / "src" / "a.ts").write_text("x\n", encoding="utf-8")
+            (repo / "tests" / "t.py").write_text("x\n", encoding="utf-8")
+            self.assertFalse(common.has_files_with_ext(repo, (".py",)))
+            self.assertTrue(common.has_files_with_ext(repo, (".ts", ".tsx")))
+            self.assertTrue(common.has_files_with_ext(repo, (".py",), repo_files=["pkg/x.py"]))
+            self.assertFalse(common.has_files_with_ext(repo, (".py",), repo_files=[]))
+
+    def test_non_python_repo_with_ruff_on_path_never_false_green(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            (repo / "src").mkdir(parents=True)
+            (repo / "scripts").mkdir()
+            (repo / "src" / "app.ts").write_text("export const a = 1;\n", encoding="utf-8")
+            (repo / "scripts" / "build.sh").write_text("echo hi\n", encoding="utf-8")
+            log = Path(td) / "ruff.log"
+            bindir = _fake_bin_dir(td)
+            _logging_exe(bindir / "ruff", log)
+            rc, payload = self._dead_code(repo, bindir)
+            self.assertEqual(rc, 0)
+            self.assertEqual(payload["status"], "UNVERIFIED")
+            self.assertEqual(payload["checks"], [])
+            self.assertFalse(log.exists(), "ruff must not run on a repo without .py files")
+
+            (repo / "src" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+            rc, payload = self._dead_code(repo, bindir)
+            self.assertEqual(payload["status"], "PASS")
+            self.assertEqual([c["tool"] for c in payload["checks"]], ["ruff-unused"])
+            self.assertTrue(log.exists())
+
+    def test_composer_collects_all_readonly_analyzers_and_skips_fixers(self) -> None:
+        import _sp_audit_tools as tools
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            scripts = {
+                "phpstan": "phpstan analyse src",
+                "phpcs": ["phpcs --standard=PSR12 src"],
+                "cs-fix": "phpcbf --standard=PSR12 src && phpcs src",
+                "lint:fix": "phpcs --fix src",
+                "cs-dry": "phpcs --fix --dry-run src",
+                "test": "phpunit",
+            }
+            (repo / "composer.json").write_text(json.dumps({"scripts": scripts}), encoding="utf-8")
+            log = Path(td) / "composer.log"
+            bindir = _fake_bin_dir(td)
+            _logging_exe(bindir / "composer", log)
+
+            with mock.patch.dict(os.environ, {"PATH": str(bindir)}):
+                names = [n for n, _ in tools._php_dead_code_cmds(repo)]
+            self.assertEqual(names, ["composer:phpstan", "composer:phpcs", "composer:cs-dry"])
+
+            only = {"phpstan": scripts["phpstan"], "phpcs": scripts["phpcs"], "cs-fix": scripts["cs-fix"]}
+            (repo / "composer.json").write_text(json.dumps({"scripts": only}), encoding="utf-8")
+            rc, payload = self._dead_code(repo, bindir)
+            self.assertEqual(rc, 0, payload)
+            self.assertEqual({c["tool"] for c in payload["checks"]}, {"composer:phpstan", "composer:phpcs"})
+            calls = log.read_text(encoding="utf-8")
+            self.assertIn("run-script phpstan", calls)
+            self.assertIn("run-script phpcs", calls)
+            self.assertNotIn("cs-fix", calls)
+
+    def test_phpstan_sandbox_socket_error_retries_once_with_debug(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            (repo / "composer.json").write_text("{}\n", encoding="utf-8")
+            log = Path(td) / "phpstan.log"
+            bindir = _fake_bin_dir(td)
+            _logging_exe(
+                repo / "vendor" / "bin" / "phpstan",
+                log,
+                "if '--debug' not in sys.argv:\n"
+                "    sys.stderr.write('stream_socket_server(): Unable to connect: Operation not permitted\\n')\n"
+                "    raise SystemExit(255)\n",
+            )
+            rc, payload = self._dead_code(repo, bindir)
+            self.assertEqual(rc, 0, payload)
+            self.assertEqual(payload["status"], "PASS")
+            lines = log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertNotIn("--debug", lines[0])
+            self.assertIn("--debug", lines[1])
+
+            log.unlink()
+            _logging_exe(repo / "vendor" / "bin" / "phpstan", log, "sys.stderr.write('Found 3 errors\\n')\nraise SystemExit(1)\n")
+            rc, payload = self._dead_code(repo, bindir)
+            self.assertEqual(rc, 1)
+            self.assertEqual(payload["status"], "FAIL")
+            self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()), 1)
+
+
+class Stage1DigestAndExperienceTests(unittest.TestCase):
+    def test_digest_keeps_sec_and_perf_before_noisy_rpc_sections(self) -> None:
+        audit = _load_script("sp_audit_prep_stage1", "sp-audit-prep.py")
+        self.assertEqual(
+            audit.CROSSCUT_PRINT_ORDER,
+            (
+                "sec_surfaces", "swallowed_catch", "perf_leak_candidates", "unawaited_void",
+                "legacy_echoes", "magic_limits", "rpc_ipc_calls",
+            ),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            (repo / "src" / "rpc").mkdir(parents=True)
+            (repo / "src" / "rpc2").mkdir(parents=True)
+            (repo / "src" / "Sec.vue").write_text('<template><div v-html="x" /></template>\n', encoding="utf-8")
+            (repo / "src" / "Leaky.ts").write_text("window.addEventListener('resize', onResize);\n", encoding="utf-8")
+            for i in range(60):
+                (repo / "src" / "rpc" / f"f{i:02d}.ts").write_text(
+                    f"apiRpc.load{i}();\nexport const MAX_ROWS_{i} = 5;\n", encoding="utf-8"
+                )
+                (repo / "src" / "rpc2" / f"g{i:02d}.ts").write_text(f"export const MAX_ROWS_{i} = 5;\n", encoding="utf-8")
+            buf = io.StringIO()
+            with mock.patch.object(audit, "run_external_scanners", return_value=[]), contextlib.redirect_stdout(buf):
+                self.assertEqual(audit.cmd_digest(repo, "all", ""), 0)
+            out = buf.getvalue()
+            self.assertIn("src/Sec.vue:1", out)
+            self.assertIn("src/Leaky.ts:1", out)
+            self.assertLess(out.index("[sec_surfaces]"), out.index("[perf_leak_candidates]"))
+            self.assertLess(out.index("[perf_leak_candidates]"), out.index("[rpc_ipc_calls]"))
+            self.assertIn("(+48 more; --json)", out)  # rpc_ipc_calls: 60 files, 12 shown
+            self.assertIn("(+48 more; --json)", out.split("[magic_limits]")[1].split("[rpc_ipc_calls]")[0])
+            self.assertNotIn("unused_css_tokens", out)
+            self.assertNotIn("=== anchors", out, "empty anchor index must not emit a digest section")
+            self.assertNotIn("run `sp-audit-prep.py crosscut`", out, "crosscut section must not be truncated")
+            self.assertIn("Experience Cards:", out)
+            self.assertIn("vue-vite", out)
+
+            (repo / "src" / "Sec.vue").write_text('<template><div v-html="x" /></template>\n<!-- @spec BR-001 -->\n', encoding="utf-8")
+            buf = io.StringIO()
+            with mock.patch.object(audit, "run_external_scanners", return_value=[]), contextlib.redirect_stdout(buf):
+                audit.cmd_digest(repo, "all", "")
+            self.assertIn("=== anchors", buf.getvalue())
+            self.assertIn("BR-001", buf.getvalue())
+            cli = run_script("sp-audit-prep.py", ["anchors", str(repo / "src" / "rpc2"), "--json"])
+            self.assertEqual(json.loads(cli.stdout)["totalIds"], 0, "anchors subcommand stays available when empty")
+
+    def test_crosscut_skips_react_xss_duplicate_only_when_semgrep_verified(self) -> None:
+        audit = _load_script("sp_audit_prep_react_xss", "sp-audit-prep.py")
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "src").mkdir()
+            (repo / "src" / "X.tsx").write_text("export const X = () => <div dangerouslySetInnerHTML={{ __html: h }} />;\n", encoding="utf-8")
+            (repo / "src" / "Y.vue").write_text('<template><i v-html="h" /></template>\n', encoding="utf-8")
+
+            def sec_files(scanners: list[dict]) -> set[str]:
+                buf = io.StringIO()
+                with mock.patch.object(audit, "run_external_scanners", return_value=scanners), contextlib.redirect_stdout(buf):
+                    audit.cmd_crosscut(repo, "sec", "", True)
+                return {h["file"] for h in json.loads(buf.getvalue())["hits"]["sec_surfaces"]}
+
+            verified = [{"tool": "semgrep", "status": "VERIFIED", "count": 0, "severityCounts": {}, "findings": []}]
+            self.assertEqual(sec_files(verified), {"src/Y.vue"})
+            self.assertEqual(sec_files([{"tool": "semgrep", "status": "SKIPPED", "reason": "x"}]), {"src/X.tsx", "src/Y.vue"})
+
+    def test_unified_symbol_extraction_shared_by_outline_and_repomap(self) -> None:
+        import _sp_repomap as repomap
+        import _sp_symbols as symbols
+
+        audit = _load_script("sp_audit_prep_symbols", "sp-audit-prep.py")
+        for stale in ("_extract_file_symbols", "JS_FN_RE", "PY_SYM_RE", "PHP_SYM_RE", "GO_SYM_RE", "VUE_TAG_RE"):
+            self.assertFalse(hasattr(audit, stale), f"audit-prep must reuse _sp_symbols, not own {stale}")
+        self.assertFalse(hasattr(repomap, "_regex_symbols"))
+        self.assertFalse(hasattr(repomap, "TOP_RE"))
+        self.assertIs(audit.extract_symbols, symbols.extract_symbols)
+
+        ts = [
+            "export const fetchRows = async (id: string) => {",
+            "  return id;",
+            "};",
+            "export function plain(a: number) {}",
+            "export default class Store {",
+            "  async load(req: unknown) {",
+            "    return req;",
+            "  }",
+            "}",
+            "interface Hidden {}",
+        ]
+        names = [s["symbol"] for s in symbols.extract_symbols("src/a.ts", ts)]
+        self.assertEqual(names, ["fetchRows", "plain", "Store", "load", "Hidden"])
+        self.assertEqual(symbols.top_level_names("src/a.ts", "\n".join(ts)), ["fetchRows", "plain", "Store", "Hidden"])
+        self.assertEqual(symbols.top_level_names("src/a.ts", "\n".join(ts), exported_only=True), ["fetchRows", "plain", "Store"])
+        sfc = ["<script setup lang=\"ts\">", "export const helper = () => 1", "function local() {}", "</script>", "<template><i/></template>"]
+        self.assertEqual([s["symbol"] for s in symbols.extract_symbols("A.vue", sfc)][:2], ["<script>", "helper"])
+        self.assertEqual(symbols.top_level_names("A.vue", "\n".join(sfc), exported_only=True), ["helper"])
+        self.assertEqual([s["symbol"] for s in symbols.extract_symbols("m.py", ["class A:", "    def x(self):", "async def run():"])], ["A", "run"])
+        self.assertEqual([s["symbol"] for s in symbols.extract_symbols("a.php", ["<?php", "final class Foo {", "    public function bar() {}"])], ["Foo", "bar"])
+        self.assertEqual([s["symbol"] for s in symbols.extract_symbols("m.go", ["package m", "func (r *R) Do() {}", "type T struct{}"])], ["Do", "T"])
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "src").mkdir()
+            (repo / "src" / "Widget.vue").write_text("<script setup>\nexport const widgetHelper = () => 1\n</script>\n", encoding="utf-8")
+            (repo / "src" / "util.ts").write_text("export const computeTotals = (a: number) => a;\n", encoding="utf-8")
+            rmap = repomap.build_repomap(repo, tags=[])
+            self.assertIn("computeTotals", rmap)
+            self.assertIn("Widget", rmap)
+
+    def test_match_experience_cards_stack_detection_priority_and_limits(self) -> None:
+        import _sp_common as common
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            (repo / "src").mkdir(parents=True)
+            (repo / "src" / "App.vue").write_text("<template/>\n", encoding="utf-8")
+            (repo / "composer.json").write_text("{}\n", encoding="utf-8")
+            cards = common.match_experience_cards(repo, PLUGIN_ROOT)
+            self.assertEqual([c["id"] for c in cards], ["vue-vite", "php-static"])
+            self.assertEqual(set(cards[0]), {"id", "file", "content"})
+            self.assertEqual(cards[0]["file"], "experience/vue-vite.md")
+            self.assertTrue(cards[0]["content"].strip())
+            self.assertEqual([c["id"] for c in common.match_experience_cards(repo, PLUGIN_ROOT, max_cards=1)], ["vue-vite"])
+            fit = common.match_experience_cards(repo, PLUGIN_ROOT, max_chars=len(cards[0]["content"]))
+            self.assertEqual([c["id"] for c in fit], ["vue-vite"])
+            self.assertEqual(common.match_experience_cards(repo, PLUGIN_ROOT, max_chars=10), [])
+            # An injected empty file list hides App.vue, but composer.json still signals php-static.
+            self.assertEqual(
+                [c["id"] for c in common.match_experience_cards(repo, PLUGIN_ROOT, repo_files=[])], ["php-static"]
+            )
+            missing = Path(td) / "no-plugin"
+            self.assertEqual(common.match_experience_cards(repo, missing), [])
+
+    def test_match_experience_cards_package_json_text_and_platform_gates(self) -> None:
+        import _sp_common as common
+
+        def ids(repo: Path, **kw: object) -> list[str]:
+            return [c["id"] for c in common.match_experience_cards(repo, PLUGIN_ROOT, max_cards=5, max_chars=99999, **kw)]
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+
+            def repo_with(name: str, pkg: dict | None) -> Path:
+                repo = base / name
+                repo.mkdir()
+                if pkg is not None:
+                    (repo / "package.json").write_text(json.dumps(pkg), encoding="utf-8")
+                return repo
+
+            with mock.patch.object(common.sys, "platform", "darwin"):
+                self.assertEqual(ids(repo_with("plain", None), text="I use a mac laptop and a macro"), [])
+                self.assertEqual(ids(repo_with("vue", {"scripts": {"typecheck": "vue-tsc --noEmit"}})), ["vue-vite"])
+                self.assertEqual(ids(repo_with("react", {"dependencies": {"next": "14"}})), ["react"])
+                self.assertEqual(ids(repo_with("sql", {"dependencies": {"@sqlite.org/sqlite-wasm": "1"}})), ["sqlite-wasm-opfs"])
+                self.assertEqual(ids(repo_with("opfs", None), text="persist to OPFS"), ["sqlite-wasm-opfs"])
+                pw = repo_with("pw", {"devDependencies": {"@playwright/test": "1"}})
+                self.assertEqual(ids(pw), ["macos-sandbox"])
+                self.assertEqual(ids(repo_with("txt", None), text="chromium blocked by sandbox"), ["macos-sandbox"])
+            with mock.patch.object(common.sys, "platform", "linux"):
+                self.assertEqual(ids(pw), [])
+                self.assertEqual(ids(repo_with("txt2", None), text="chromium blocked by sandbox"), [])
+
+
+class Stage2ContextAndGateTests(unittest.TestCase):
+    def test_path_line_tokens_become_stage_files_with_focus_and_never_hit_rg(self) -> None:
+        from _sp_context import build_context_pack, extract_keywords
+
+        self.assertEqual(extract_keywords("Edit `src/mod.ts:10-25` and `src/mod.ts:40`."), ["src/mod.ts"])
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "src").mkdir()
+            (repo / "src" / "mod.ts").write_text("export const a = 1;\n" * 240, encoding="utf-8")
+            body = "Target files:\n- `src/mod.ts:10-25`\n- `src/mod.ts:40`\n"
+            pack = build_context_pack(repo, body)
+            self.assertIn("- `src/mod.ts` (240 L, exists; stage focus 10-25, 40)", pack)
+            self.assertNotIn("0 hits", pack)
+            self.assertNotIn("src/mod.ts:10-25`:", pack)
+            stage = {"id": "Stage-1", "rawHeading": "## Stage-1 [ ]", "body": body}
+            prompt = waves.build_stage_prompt(stage, repo, "docs/PLAN.md", [], [])
+            self.assertNotIn("0 hits", prompt)
+            self.assertNotIn("## Repo Map", prompt)
+            single = build_context_pack(repo, "Fix `src/mod.ts:120-180` now")
+            self.assertIn("(240 L, exists; stage focus 120-180)", single)
+
+    def test_root_level_file_with_line_range_becomes_stage_file(self) -> None:
+        from _sp_context import build_context_pack
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "my-plugin.php").write_text("<?php // x\n" * 60, encoding="utf-8")
+            body = "Target files:\n- `my-plugin.php:10-30`\n"
+            pack = build_context_pack(repo, body)
+            self.assertIn("Files named by stage", pack)
+            self.assertIn("- `my-plugin.php` (60 L, exists; stage focus 10-30)", pack)
+            self.assertNotIn("0 hits", pack)
+            self.assertNotIn("new file to create", pack)
+            stage = {"id": "Stage-1", "rawHeading": "## Stage-1 [ ]", "body": body}
+            prompt = waves.build_stage_prompt(stage, repo, "docs/PLAN.md", [], [])
+            self.assertIn("Files named by stage", prompt)
+            self.assertIn("stage focus 10-30", prompt)
+            self.assertNotIn("0 hits", prompt)
+            self.assertNotIn("## Repo Map", prompt)
+
+    def test_polyglot_repo_collects_npm_composer_and_python_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "package.json").write_text(
+                json.dumps({"scripts": {"typecheck": "tsc --noEmit", "test": "vitest run", "build": "vite build"}}),
+                encoding="utf-8",
+            )
+            (repo / "composer.json").write_text(
+                json.dumps({"scripts": {"analyse": "phpstan analyse", "test": "phpunit"}}), encoding="utf-8"
+            )
+            with mock.patch("shutil.which", side_effect=lambda n: f"/usr/bin/{n}" if n in ("composer", "pytest", "ruff") else None):
+                info = waves.detect_gate_commands(repo)
+            for cmd in (
+                "npm run typecheck", "npm run test", "npm run build",
+                "composer run analyse --no-interaction", "composer run test --no-interaction",
+            ):
+                self.assertIn(cmd, info["full"])
+            self.assertEqual(info["source"], "auto")
+            self.assertFalse(any("unittest" in c for c in info["full"]), "no .py files: no python gate")
+
+            (repo / "tools").mkdir()
+            (repo / "tools" / "gen.py").write_text("x = 1\n", encoding="utf-8")
+            (repo / "tests").mkdir()
+            (repo / "tests" / "test_gen.py").write_text("x = 1\n", encoding="utf-8")
+            with mock.patch("shutil.which", side_effect=lambda n: f"/usr/bin/{n}" if n in ("composer", "pytest", "ruff") else None):
+                info = waves.detect_gate_commands(repo)
+            self.assertTrue(any("unittest" in c or c.startswith("pytest") for c in info["full"]), info["full"])
+            self.assertIn("npm run typecheck", info["full"])
+
+    def test_stage_and_final_sync_prompts_inject_stack_guardrails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            (repo / "src").mkdir(parents=True)
+            (repo / "src" / "App.vue").write_text("<template/>\n", encoding="utf-8")
+            stage = {"id": "Stage-1", "rawHeading": "## Stage-1 [ ]", "body": "Edit `src/App.vue`."}
+            prompt = waves.build_stage_prompt(stage, repo, "docs/PLAN.md", [], [])
+            self.assertIn("## Stack Guardrails (auto-matched)", prompt)
+            self.assertIn("vue-vite", prompt.split("## Stack Guardrails (auto-matched)")[1])
+
+            plugin = Path(td) / "plugin"
+            (plugin / "experience").mkdir(parents=True)
+            (plugin / "experience" / "vue-vite.md").write_text("CUSTOM-CARD-MARKER\n", encoding="utf-8")
+            custom = waves.build_stage_prompt(stage, repo, "docs/PLAN.md", [], [], plugin_root=plugin)
+            self.assertIn("CUSTOM-CARD-MARKER", custom)
+            self.assertNotIn("CUSTOM-CARD-MARKER", prompt)
+
+            sync = waves.build_final_sync_prompt(repo, PLUGIN_ROOT, "prescan-ok", ["src/App.vue"])
+            self.assertIn("## Stack Guardrails (auto-matched)", sync)
+
+            plain = Path(td) / "plain"
+            (plain / "src").mkdir(parents=True)
+            (plain / "src" / "a.ts").write_text("export const a = 1;\n", encoding="utf-8")
+            self.assertNotIn("Stack Guardrails", waves.build_stage_prompt(stage, plain, "docs/PLAN.md", [], []))
+            self.assertNotIn("Stack Guardrails", waves.build_final_sync_prompt(plain, PLUGIN_ROOT, "p", ["src/a.ts"]))
+
+    def test_runner_halts_without_gate_when_code_exists_unless_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_feature_repo(td)
+            (repo / "src").mkdir()
+            (repo / "src" / "existing.ts").write_text("export const e = 1;\n", encoding="utf-8")
+            base = {"repo_root": str(repo), "auto_commit": "off", "run_final_sync": False}
+            roles: list[str] = []
+            report, logs = _run_runner(dict(base), _make_agent(repo, [("src/a.ts", 3)], roles))
+            self.assertEqual(report["haltedReason"], "no_gate_configured")
+            self.assertIn("allow_no_gate", report["haltedDetail"])
+            self.assertIn("Gate-Full", report["haltedDetail"])
+            self.assertEqual(report["completed"], [])
+            self.assertEqual(roles, [], "no worker may run before a gate exists")
+            self.assertFalse(waves.verify_stage_marked_done(repo / "docs" / "PLAN.md", "Stage-1"))
+
+            report, _ = _run_runner({**base, "allow_no_gate": True}, _make_agent(repo, [("src/a.ts", 3)], roles))
+            self.assertIsNone(report["haltedReason"], report)
+            self.assertEqual(report["completed"], ["Stage-1"])
+
+        with tempfile.TemporaryDirectory() as td:  # greenfield repo (no production code yet) is not blocked
+            repo = _init_feature_repo(td)
+            report, _ = _run_runner(
+                {"repo_root": str(repo), "auto_commit": "off", "run_final_sync": False},
+                _make_agent(repo, [("src/a.ts", 3)], []),
+            )
+            self.assertIsNone(report["haltedReason"], report)
+
+    def test_runner_final_sync_summary_keeps_4k_audit_report(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_feature_repo(td)
+            inner = _make_agent(repo, [("src/a.ts", 60), ("src/b.ts", 60)], [])
+
+            async def agent(prompt, schema=None, role="", type_name="", workspace="", model=""):
+                if role == "Final Sync Audit":
+                    return "A" * 3800
+                return await inner(prompt, schema=schema, role=role, type_name=type_name, workspace=workspace, model=model)
+
+            with mock.patch.object(waves, "run_final_prescan", return_value="prescan-ok"):
+                report, _ = _run_runner({"repo_root": str(repo), "gate_full": ["python3 -c 'print(1)'"]}, agent)
+            self.assertTrue(report["finalSyncRan"], report)
+            self.assertEqual(report["finalSyncSummary"], "A" * 3800)
+
+
+def _semgrep_rule_structure(test: unittest.TestCase, text: str) -> list[dict]:
+    """Deterministic, stdlib-only structural check of the semgrep rules YAML (indentation + required keys)."""
+    rules: list[dict] = []
+    cur: dict | None = None
+    seen_root = False
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        test.assertNotIn("\t", line, f"line {n}: tab indentation")
+        indent = len(line) - len(line.lstrip(" "))
+        test.assertEqual(indent % 2, 0, f"line {n}: odd indentation {line!r}")
+        if line == "rules:":
+            seen_root = True
+            continue
+        test.assertTrue(seen_root, f"line {n}: content before `rules:`")
+        m_id = re.match(r"^  - id: (\S+)$", line)
+        if m_id:
+            cur = {"id": m_id.group(1), "keys": {}, "line": n}
+            rules.append(cur)
+            continue
+        m_key = re.match(r"^    ([A-Za-z][\w-]*):(?: (.*))?$", line)
+        if m_key:
+            test.assertIsNotNone(cur, f"line {n}: key outside a rule")
+            cur["keys"][m_key.group(1)] = (m_key.group(2) or "").strip()
+            continue
+        test.assertGreaterEqual(indent, 6, f"line {n}: mis-indented nested content {line!r}")
+        test.assertIsNotNone(cur, f"line {n}: nested content outside a rule")
+    return rules
+
+
+class Stage3GuardVerifyAndRulesTests(unittest.TestCase):
+    def _guard(
+        self, event: str, data_dir: Path, tool: str, args: dict, error: str = "", workspaces: list[str] | None = None
+    ) -> dict:
+        payload = {
+            "hookEventName": event,
+            "conversationId": "s3",
+            "lastUserInput": "fix a.py",
+            "workspacePaths": workspaces or [],
+            "toolCall": {"name": tool, "args": args},
+        }
+        if error:
+            payload["error"] = error
+        proc = run_script(
+            "sp-guard.py", [], stdin_data=json.dumps(payload),
+            env={"PLUGIN_ROOT": str(PLUGIN_ROOT), "PLUGIN_DATA": str(data_dir)},
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout) if proc.stdout.strip() else {}
+
+    def test_edit_failures_block_write_and_successful_read_restores_access(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dd = Path(td) / "data"
+
+            def pre(tool: str, path: str) -> str:
+                return self._guard("PreToolUse", dd, tool, {"Path": path}).get("decision", "")
+
+            for _ in range(2):
+                self._guard("PostToolUse", dd, "edit_file", {"Path": "a.py"}, error="target not found")
+            self.assertEqual(pre("edit_file", "a.py"), "deny")
+            self.assertEqual(pre("write_file", "a.py"), "deny", "write_file must not bypass an edit_file stop-loss")
+            self.assertEqual(pre("write_file", "./a.py"), "deny")
+            self.assertEqual(pre("edit_file", "b.py"), "allow")
+
+            self._guard("PostToolUse", dd, "read_file", {"Path": "a.py"}, error="cannot read")
+            self.assertEqual(pre("edit_file", "a.py"), "deny", "a failed read is not a diagnostic")
+            self._guard("PostToolUse", dd, "read_file", {"Path": "b.py"})
+            self.assertEqual(pre("edit_file", "a.py"), "deny", "reading another file must not unblock a.py")
+
+            self._guard("PostToolUse", dd, "read_file", {"Path": "a.py"})
+            self.assertEqual(pre("edit_file", "a.py"), "allow")
+            self.assertEqual(pre("write_file", "a.py"), "allow")
+
+    def test_relative_and_absolute_paths_share_one_stop_loss_key(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dd = Path(td) / "data"
+            ws = Path(td) / "repo"
+            (ws / "src").mkdir(parents=True)
+            wss = [str(ws)]
+            rel, abs_p = "src/a.py", str(ws / "src" / "a.py")
+
+            def pre(tool: str, args: dict) -> str:
+                return self._guard("PreToolUse", dd, tool, args, workspaces=wss).get("decision", "")
+
+            for _ in range(2):
+                self._guard("PostToolUse", dd, "edit_file", {"Path": rel}, error="target not found", workspaces=wss)
+            self.assertEqual(pre("edit_file", {"Path": rel}), "deny")
+            self.assertEqual(pre("write_file", {"AbsolutePath": abs_p}), "deny", "absolute write must hit relative edit stop-loss")
+            self.assertEqual(pre("write_file", {"AbsolutePath": str(ws / "src" / "b.py")}), "allow")
+
+            self._guard("PostToolUse", dd, "read_file", {"AbsolutePath": abs_p}, workspaces=wss)
+            self.assertEqual(pre("edit_file", {"Path": rel}), "allow")
+            self.assertEqual(pre("write_file", {"AbsolutePath": abs_p}), "allow")
+
+    def test_target_key_normalizes_workspace_paths(self) -> None:
+        guard = _load_script("sp_guard_key", "sp-guard.py")
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "repo"
+            ws.mkdir()
+            wss = [str(ws)]
+            for tool in ("edit_file", "write_file", "read_file"):
+                self.assertEqual(guard._target_key(tool, {"Path": "src/a.py"}, wss), "file:src/a.py")
+                self.assertEqual(guard._target_key(tool, {"AbsolutePath": str(ws / "src" / "a.py")}, wss), "file:src/a.py")
+            self.assertEqual(guard._target_key("edit_file", {"Path": "./src/a.py"}), "file:src/a.py")
+            self.assertEqual(guard._target_key("edit_file", {"Path": "/elsewhere/x.py"}, wss), "file:/elsewhere/x.py")
+            self.assertEqual(guard._target_key("edit_file", {}, wss), "file:<empty>")
+
+    def test_blueprint_skill_monotonic_ids_include_sec(self) -> None:
+        text = (PLUGIN_ROOT / "skills" / "sp-blueprint" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertRegex(text, r"monotonic IDs \(`BR`, `UI`, `DB`, `API`, `INV`, `NG`, `SEC`\)")
+
+    def test_successful_read_resets_global_failure_streak(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dd = Path(td) / "data"
+            for idx in range(6):
+                self._guard("PostToolUse", dd, "edit_file", {"Path": f"f{idx}.py"}, error="target not found")
+            self.assertEqual(self._guard("PreToolUse", dd, "edit_file", {"Path": "new.py"}).get("decision"), "deny")
+            self._guard("PostToolUse", dd, "read_file", {"Path": "f0.py"})
+            self.assertEqual(self._guard("PreToolUse", dd, "edit_file", {"Path": "new.py"}).get("decision"), "allow")
+
+    def test_hooks_json_matchers_cover_only_handled_tools(self) -> None:
+        hooks = json.loads((PLUGIN_ROOT / "hooks.json").read_text(encoding="utf-8"))["sp-governor"]
+        self.assertEqual(hooks["PreToolUse"][0]["matcher"], "run_command|edit_file|write_file|swarm")
+        self.assertEqual(hooks["PostToolUse"][0]["matcher"], "run_command|edit_file|write_file|read_file")
+        for event in ("PreToolUse", "PostToolUse"):
+            self.assertNotIn("invoke_subagent", hooks[event][0]["matcher"])
+            self.assertNotIn("run_workflow", hooks[event][0]["matcher"])
+
+    def test_verify_accepts_sec_ids_definitions_and_references(self) -> None:
+        verify = _load_script("sp_verify_sec", "sp-verify.py")
+        for row in ("- **SEC-001** — No innerHTML sinks.", "### SEC-002 Secrets", "| SEC-003 | Rule |"):
+            self.assertIsNotNone(verify.SPEC_DEF_RE.match(row), row)
+        self.assertEqual(verify.SINGLE_ID_RE.search("see SEC-12").group(1), "SEC")
+        self.assertEqual(verify.RANGE_RE.search("SEC-001..003").group(1), "SEC")
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            (repo / "docs").mkdir(parents=True)
+            (repo / "docs" / "SPEC.md").write_text("# Spec\n\n- **SEC-001** — No eval sinks. **Acceptance:** lint rule passes.\n", encoding="utf-8")
+            (repo / "docs" / "PLAN.md").write_text("# Plan\n\n## Stage-1 [ ] Harden\nCovers SEC-001.\n", encoding="utf-8")
+            ok = run_script("sp-verify.py", [str(repo)])
+            self.assertEqual(ok.returncode, 0, ok.stdout)
+            self.assertIn("Spec=1", ok.stdout)
+            self.assertIn("BrokenRefs=0", ok.stdout)
+            (repo / "docs" / "PLAN.md").write_text("# Plan\n\n## Stage-1 [ ] Harden\nCovers SEC-001 and SEC-099.\n", encoding="utf-8")
+            bad = run_script("sp-verify.py", [str(repo)])
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("undefined Spec ID reference SEC-099", bad.stdout)
+            self.assertNotIn("SEC-001 and", bad.stdout.replace("SEC-099", ""))
+
+    def test_semgrep_rules_structure_and_optional_cli_validation(self) -> None:
+        rules_path = PLUGIN_ROOT / "config" / "semgrep-rules.yml"
+        rules = _semgrep_rule_structure(self, rules_path.read_text(encoding="utf-8"))
+        ids = [r["id"] for r in rules]
+        self.assertEqual(
+            ids,
+            [
+                "sp-ts-empty-catch", "sp-ts-unhandled-void-member-call", "sp-ts-dynamic-eval", "sp-ts-dom-xss-sink",
+                "sp-ts-react-xss", "sp-py-swallowed-except", "sp-py-unsafe-exec", "sp-php-debug-dump", "sp-php-unsafe-exec",
+            ],
+        )
+        for r in rules:
+            keys = r["keys"]
+            self.assertTrue(r["id"].startswith("sp-"), r["id"])
+            self.assertIn(keys.get("severity"), {"ERROR", "WARNING", "INFO"}, r["id"])
+            for req in ("languages", "message"):
+                self.assertIn(req, keys, f"{r['id']} missing {req}")
+            self.assertTrue({"pattern", "patterns", "pattern-either"} & set(keys), f"{r['id']} has no pattern")
+        import shutil
+
+        exe = shutil.which("semgrep")
+        if not exe:
+            return
+        with tempfile.TemporaryDirectory() as home:
+            env = {**os.environ, "HOME": home, "XDG_CONFIG_HOME": home, "SEMGREP_SEND_METRICS": "off", "SEMGREP_ENABLE_VERSION_CHECK": "0"}
+            try:
+                proc = subprocess.run(
+                    [exe, "--validate", "--config", str(rules_path), "--metrics=off"],
+                    capture_output=True, text=True, timeout=25, env=env, check=False,
+                )
+            except subprocess.TimeoutExpired:
+                self.skipTest("semgrep --validate timed out (offline/sandboxed host)")
+            out = proc.stdout + proc.stderr
+            if proc.returncode != 0 and re.search(r"semgrep\.dev|NameResolutionError|ConnectionError", out):
+                self.skipTest("semgrep --validate needs network for rule-lint metadata (offline host)")
+            self.assertEqual(proc.returncode, 0, out[-1500:])
+
+
+class Stage3GuardVerifierHardeningTests(unittest.TestCase):
+    def test_git_checkout_pathspec_dot_blocked_but_branch_switching_allowed(self) -> None:
+        guard = _load_script("sp_guard_s3", "sp-guard.py")
+        for cmd in (
+            "git checkout .",
+            "git checkout HEAD .",
+            "git checkout main .",
+            "git -C repo checkout origin/main .",
+            "git checkout ./",
+            "git checkout -- .",
+            "git checkout -f feat/x",
+            "bash -c 'git checkout HEAD .'",
+            "git status && git checkout .",
+        ):
+            self.assertIsNotNone(guard.detect_destructive_git(cmd), cmd)
+        self.assertEqual(guard.detect_destructive_git("git checkout HEAD ."), "git checkout .")
+        for cmd in (
+            "git checkout feat/x",
+            "git checkout -b feat/x",
+            "git checkout -B feat/x origin/main",
+            "git checkout main",
+            "git checkout --track origin/feat",
+            "git switch feat/x",
+            "git checkout feat/x.y",
+            "ls .",
+        ):
+            self.assertIsNone(guard.detect_destructive_git(cmd), cmd)
+
+    def test_dirty_write_resets_on_new_prompt_but_not_within_turn(self) -> None:
+        guard = _load_script("sp_guard_s3_state", "sp-guard.py")
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "state.json"
+            path.write_text(json.dumps({
+                "consecutiveFailures": 2, "failedTargets": {"file:a.py": 2}, "dirtyWrite": True, "lastUserInput": "fix a",
+            }), encoding="utf-8")
+            same = guard.load_state(path, "fix a")
+            self.assertTrue(same["dirtyWrite"])
+            self.assertEqual(same["consecutiveFailures"], 2)
+            fresh = guard.load_state(path, "unrelated read-only question")
+            self.assertFalse(fresh["dirtyWrite"])
+            self.assertEqual((fresh["consecutiveFailures"], fresh["failedTargets"]), (0, {}))
+
+    def test_guard_fails_open_on_internal_error(self) -> None:
+        guard = _load_script("sp_guard_s3_open", "sp-guard.py")
+        buf = io.StringIO()
+        with mock.patch.object(guard, "_main", side_effect=RuntimeError("boom")), contextlib.redirect_stdout(buf):
+            self.assertEqual(guard.main(), 0)
+        self.assertEqual(json.loads(buf.getvalue()), {"decision": "allow"})
+
+    def test_hooks_json_resolves_scripts_relative_to_plugin_dir(self) -> None:
+        """Antigravity runs hook commands via `sh -c` with cwd = the directory containing hooks.json and exports
+        `PLUGIN_ROOT`/`PLUGIN_DATA` as env vars only (not substituted into `command`; docs/hooks.md, Hook Handler Fields).
+        So a `./scripts/...` relative path is the portable form: no hardcoded user path, no `$PLUGIN_ROOT` expansion needed."""
+        hooks = json.loads((PLUGIN_ROOT / "hooks.json").read_text(encoding="utf-8"))
+        commands: list[tuple[str, dict]] = []
+
+        def walk(node: object) -> None:
+            if isinstance(node, dict):
+                if "command" in node:
+                    commands.append((str(node["command"]), node))
+                for v in node.values():
+                    walk(v)
+            elif isinstance(node, list):
+                for v in node:
+                    walk(v)
+
+        walk(hooks)
+        self.assertGreaterEqual(len(commands), 3)
+        env = {k: v for k, v in os.environ.items() if k not in ("PLUGIN_ROOT", "PLUGIN_DATA")}
+        for cmd, node in commands:
+            self.assertRegex(cmd, r"^python3 -B \./scripts/[\w.-]+\.py$")
+            self.assertNotIn("/Users/", cmd)
+            self.assertTrue((PLUGIN_ROOT / cmd.split()[-1]).is_file(), cmd)
+            self.assertLessEqual(int(node.get("timeout", 30)), 20)
+            proc = subprocess.run(cmd, shell=True, cwd=str(PLUGIN_ROOT), input="", capture_output=True, text=True, timeout=15, env=env, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(json.loads(proc.stdout), {"decision": "allow"})
+
+    def test_spec_html_ssot_validates_broken_refs_in_plan_and_decisions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            (repo / "docs").mkdir(parents=True)
+            (repo / "spec.html").write_text(
+                '<script>window.SPEC = { items: [{ id: "BR-001" }, { id: "UI-002" }, { id: "SEC-003" }] };</script>\n'
+                "<p>Range BR-010..BR-012 covered.</p>\n",
+                encoding="utf-8",
+            )
+            (repo / "docs" / "PLAN.md").write_text("## Stage-1 [ ] Build BR-001, BR-011 and BR-777\n", encoding="utf-8")
+            (repo / "docs" / "DECISIONS.md").write_text(
+                "| ID | Decision |\n|---|---|\n| ADR-001 | Uses UI-002 and NG-050 |\n", encoding="utf-8"
+            )
+            (repo / "AGENTS.md").write_text("# Agents\nSee BR-999 later.\n", encoding="utf-8")
+            proc = run_script("sp-verify.py", [str(repo)])
+            self.assertEqual(proc.returncode, 1, proc.stdout)
+            self.assertIn("docs/PLAN.md:1 undefined Spec ID reference BR-777", proc.stdout)
+            self.assertIn("docs/DECISIONS.md:3 undefined Spec ID reference NG-050", proc.stdout)
+            self.assertIn("BrokenRefs=2", proc.stdout)
+            self.assertIn("Spec=spec.html(", proc.stdout)
+            self.assertNotIn("reference BR-001", proc.stdout)
+            self.assertNotIn("reference BR-011", proc.stdout)
+
+            (repo / "docs" / "PLAN.md").write_text("## Stage-1 [ ] Build BR-001 and SEC-003\n", encoding="utf-8")
+            (repo / "docs" / "DECISIONS.md").write_text("| ID | Decision |\n|---|---|\n| ADR-001 | Uses UI-002 |\n", encoding="utf-8")
+            ok = run_script("sp-verify.py", [str(repo)])
+            self.assertEqual(ok.returncode, 0, ok.stdout)
+            self.assertIn("BrokenRefs=0", ok.stdout)
+
+    def test_sec_definitions_require_acceptance_like_br_and_inv(self) -> None:
+        verify = _load_script("sp_verify_s3_sec", "sp-verify.py")
+        lines = [
+            (1, "- **`SEC-001` — No eval on user input.**"),
+            (2, "- **`SEC-002` — Escape output.** **Acceptance:** lint rule passes."),
+            (3, "- **`UI-001` — Layout.**"),
+            (4, "- **`SEC-003` — RETIRED: old rule.**"),
+        ]
+        _, errors = verify.parse_specs([("docs/SPEC.md", lines)])
+        self.assertEqual(errors, ["docs/SPEC.md:1 SEC-001 missing Acceptance check"])
+
+    def test_template_literals_do_not_trigger_comment_todo(self) -> None:
+        verify = _load_script("sp_verify_s3_tpl", "sp-verify.py")
+        for line in (
+            "const s = `// TODO later`;",
+            'const s = "// TODO later";',
+            "const s = '// FIXME later';",
+            "const t = `it's // TODO ${x}`;",
+            "const u = `a ${b}` + `// TODO`;",
+            "const open = `// TODO inside a multi-line template",
+        ):
+            self.assertEqual(verify.scan_code_line("src/a.ts", 1, line), [], line)
+        for line in ("const t = `it's ok`; // TODO fix", "foo(); // TODO real", "/* FIXME: real */"):
+            self.assertEqual(len(verify.scan_code_line("src/a.ts", 1, line)), 1, line)
+        self.assertEqual(len(verify.scan_code_line("a.py", 1, "x = 1  # TODO real")), 1)
+        self.assertEqual(len(verify.scan_code_line("a.php", 1, "$x = `ls`; // TODO real")), 1)
+
+    def test_git_diff_mode_checks_loc_only_for_changed_and_untracked_files(self) -> None:
+        verify = _load_script("sp_verify_s3_loc", "sp-verify.py")
+        big = "".join(f"export const v{i} = {i};\n" for i in range(900))
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            (repo / "src").mkdir(parents=True)
+            _git(repo, "init", "-q", "-b", "main")
+            (repo / "src" / "big.ts").write_text(big, encoding="utf-8")
+            (repo / "src" / "small.ts").write_text("export const s = 1;\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "-c", "user.email=t@e.com", "-c", "user.name=T", "commit", "-q", "-m", "init")
+
+            with mock.patch.object(verify, "list_prod_files", side_effect=AssertionError("full-tree walk in git-diff mode")):
+                is_git, mode, issues, warns = verify.check_code_hygiene(repo)
+            self.assertEqual((is_git, mode, issues, warns), (True, "git-diff", [], []))
+
+            full_git, full_mode, _, full_warns = verify.check_code_hygiene(repo, full_scan=True)
+            self.assertTrue(full_mode.startswith("full-scan"))
+            self.assertEqual(len(full_warns), 1)
+            self.assertIn("src/big.ts is 900 LOC", full_warns[0])
+
+            (repo / "src" / "big.ts").write_text(big + "export const extra = 1;\n", encoding="utf-8")
+            (repo / "src" / "new_big.ts").write_text(big, encoding="utf-8")
+            with mock.patch.object(verify, "list_prod_files", side_effect=AssertionError("full-tree walk in git-diff mode")):
+                _, mode, _, warns = verify.check_code_hygiene(repo)
+            self.assertEqual(mode, "git-diff")
+            self.assertEqual(sorted(w.split(" is ")[0] for w in warns), ["src/big.ts", "src/new_big.ts"])
+
+
+class Stage4WaveRunnerParityTests(unittest.TestCase):
+    def test_py_hits_case_insensitive_fallback_without_rg(self) -> None:
+        from _sp_context import build_context_pack
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "src").mkdir()
+            (repo / "src" / "a.ts").write_text("export function loadWidgetData() {}\n", encoding="utf-8")
+            with mock.patch("_sp_context.shutil.which", return_value=None):
+                pack = build_context_pack(repo, "Check `LoadWidgetData` and `MissingThing`.")
+            self.assertIn("`LoadWidgetData` [src 1, tests 0, docs 0] [case-insensitive match only]", pack)
+            self.assertIn("`MissingThing`: 0 hits", pack)
+
+    def test_solution_tsconfig_and_composer_which_in_detect_gate_commands(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "package.json").write_text(json.dumps({"dependencies": {"vue": "3"}, "devDependencies": {"vue-tsc": "2"}}), encoding="utf-8")
+            (repo / "tsconfig.json").write_text(
+                json.dumps({"files": [], "references": [{"path": "./tsconfig.app.json"}, {"path": "./tsconfig.node.json"}]}),
+                encoding="utf-8",
+            )
+            (repo / "tsconfig.app.json").write_text("{}", encoding="utf-8")
+            (repo / "tsconfig.node.json").write_text("{}", encoding="utf-8")
+            (repo / "composer.json").write_text(json.dumps({"scripts": {"analyse": "phpstan"}}), encoding="utf-8")
+            with mock.patch("shutil.which", return_value=None):
+                info = waves.detect_gate_commands(repo)
+            self.assertIn("npx --no-install vue-tsc -p tsconfig.app.json --noEmit", info["full"])
+            self.assertIn("npx --no-install vue-tsc -p tsconfig.node.json --noEmit", info["full"])
+            self.assertNotIn("npx --no-install vue-tsc --noEmit", info["full"])
+            self.assertFalse(any(c.startswith("composer run") for c in info["full"]))
+
+    def test_collect_changed_files_filters_deleted_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_feature_repo(td)
+            (repo / "src").mkdir()
+            (repo / "src" / "keep.ts").write_text("export const k = 1;\n", encoding="utf-8")
+            (repo / "src" / "gone.ts").write_text("export const g = 1;\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "add two")
+            start = waves.git_head_sha(repo)
+            (repo / "src" / "gone.ts").unlink()
+            (repo / "src" / "keep.ts").write_text("export const k = 2;\n", encoding="utf-8")
+            changed = waves.collect_changed_files(repo, ["src/nonexistent.ts", "src/keep.ts"], base_sha=start)
+            self.assertEqual(changed, ["src/keep.ts"])
+
+    def test_continue_and_retry_prompts_inject_stack_guardrails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "src").mkdir()
+            (repo / "src" / "App.vue").write_text("<template/>\n", encoding="utf-8")
+            stage = {"id": "Stage-1", "rawHeading": "## Stage-1 [ ]", "body": "Edit `src/App.vue`."}
+            cont_p = waves.build_continue_prompt(stage, repo, "docs/PLAN.md", "BUDGET: rest", [], plugin_root=PLUGIN_ROOT)
+            retry_p = waves.build_retry_prompt(stage, repo, "docs/PLAN.md", "npm test", "err", plugin_root=PLUGIN_ROOT)
+            self.assertIn("## Stack Guardrails (auto-matched)", cont_p)
+            self.assertIn("## Stack Guardrails (auto-matched)", retry_p)
+            self.assertIn("vue-vite", retry_p)
+
+    def test_runner_budget_continuation_and_retry_model_escalation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_feature_repo(td)
+            calls: list[tuple[str, str]] = []
+            marker = repo / "gate_once.txt"
+            gate_cmd = f"python3 -c \"import pathlib,sys; p=pathlib.Path('{marker}'); p.exists() or (p.write_text('1'), sys.exit(1))\""
+
+            async def agent(prompt, schema=None, role="", type_name="", workspace="", model=""):
+                calls.append((role, model))
+                if role == "Wave Stage-1":
+                    return {"status": "needs_user", "summary": "halfway", "blocker": "BUDGET: wire tests", "changed_files": ["src/a.ts"]}
+                if role == "Continue Stage-1":
+                    (repo / "src").mkdir(exist_ok=True)
+                    (repo / "src" / "a.ts").write_text("export const a = 1;\n", encoding="utf-8")
+                    return {"status": "done", "summary": "finished", "blocker": "", "changed_files": ["src/a.ts"]}
+                if role == "Fix Stage-1":
+                    return {"status": "done", "summary": "fixed", "blocker": "", "changed_files": ["src/a.ts"]}
+                return "ok"
+
+            report, _ = _run_runner(
+                {"repo_root": str(repo), "gate_full": [gate_cmd], "worker_model": "flash", "gate_timeout": 45, "run_final_sync": False},
+                agent,
+            )
+            self.assertIsNone(report["haltedReason"], report)
+            self.assertEqual(report["completed"], ["Stage-1"])
+            self.assertEqual(calls, [("Wave Stage-1", "flash"), ("Continue Stage-1", "flash"), ("Fix Stage-1", "pro")])
+            self.assertEqual(report["continuations"], 1)
+            self.assertEqual(report["retries"], 1)
+            self.assertGreaterEqual(report["elapsedSec"], 0.0)
+            self.assertTrue(any(t["cmd"] == gate_cmd and t["passed"] is False for t in report["gateTimings"]))
+            self.assertTrue(any(t["cmd"] == gate_cmd and t["passed"] is True for t in report["gateTimings"]))
+
+    def test_runner_halts_on_stage_too_large_and_runner_locked(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            big_plan = "# Plan\n\n## Stage-1 [ ] Big\nTarget files:\n" + "".join(f"- src/f{i}.ts\n" for i in range(7))
+            repo = _init_feature_repo(td, plan=big_plan)
+            report, _ = _run_runner({"repo_root": str(repo), "gate_full": ["python3 -c 'print(1)'"], "run_final_sync": False}, _make_agent(repo, [], []))
+            self.assertEqual(report["haltedReason"], "Stage-1_stage_too_large")
+
+            ok, _ = waves.acquire_run_lock(repo)
+            self.assertTrue(ok)
+            try:
+                locked_report, _ = _run_runner({"repo_root": str(repo)}, _make_agent(repo, [], []))
+                self.assertEqual(locked_report["haltedReason"], "runner_locked")
+            finally:
+                waves.release_run_lock(repo)
+
+
+    def test_gate_unterminated_quote_and_phpstan_env_retry(self) -> None:
+        import _sp_common as common
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            bad = waves.run_deterministic_gate(repo, PLUGIN_ROOT, ['python3 -c "unterminated'])
+            self.assertFalse(bad["passed"])
+            self.assertEqual(bad["failedCmd"], 'python3 -c "unterminated')
+            self.assertEqual(bad["results"][-1]["exitCode"], -2)
+
+            self.assertTrue(common.needs_phpstan_debug_retry(["FOO=1", "vendor/bin/phpstan", "analyse"], "socket error"))
+            log = repo / "phpstan.log"
+            _logging_exe(
+                repo / "vendor" / "bin" / "phpstan",
+                log,
+                "if '--debug' not in sys.argv:\n"
+                "    sys.stderr.write('stream_socket_server(): Operation not permitted\\n')\n"
+                "    raise SystemExit(255)\n",
+            )
+            ok = waves.run_deterministic_gate(repo, PLUGIN_ROOT, ["FOO=1 vendor/bin/phpstan analyse --no-progress"])
+            self.assertTrue(ok["passed"], ok)
+            lines = log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertNotIn("--debug", lines[0])
+            self.assertIn("--debug", lines[1])
+
+    def test_sp_sync_skill_invokes_run_workflow_on_apply_all(self) -> None:
+        sync_md = (PLUGIN_ROOT / "skills" / "sp-sync" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("run_workflow", sync_md)
+        self.assertIn("sp-wave-runner.py", sync_md)
 
 
 if __name__ == "__main__":

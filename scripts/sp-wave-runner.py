@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Autonomous stateless wave runner for Spec Pipeline v4.1 (executed via `run_workflow`)."""
+"""Autonomous stateless wave runner for Spec Pipeline v4.2 (executed via `run_workflow`)."""
 
 from __future__ import annotations
 
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ if scripts_dir not in sys.path:
     sys.path.insert(0, scripts_dir)
 
 import _sp_waves as waves  # noqa: E402
+from _sp_common import list_prod_files  # noqa: E402
 
 STAGE_RESULT_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -50,6 +52,7 @@ async def run_waves() -> None:
 
 
 async def _run_waves_locked() -> None:
+    run_t0 = time.monotonic()
     phase("Init & Plan Scan")
     raw_repo = args.get("repo_root") or (WORKSPACES[0] if WORKSPACES else ".")
     repo_root = Path(str(raw_repo)).resolve()
@@ -66,14 +69,17 @@ async def _run_waves_locked() -> None:
 
     max_stages = max(1, int(args.get("max_stages", 12)))
     max_retries = max(0, int(args.get("max_retries", 1)))
+    gate_timeout = max(10, int(args.get("gate_timeout", 120)))
     auto_commit_mode = str(args.get("auto_commit") or "auto").strip().lower()
     run_final_sync = bool(args.get("run_final_sync", True))
     worker_type = str(args.get("worker_type") or "sp-wave-worker").strip() or "sp-wave-worker"
     worker_model = _resolve_model(args.get("worker_model"), "flash")
+    retry_model = _resolve_model(args.get("retry_model"), "pro" if worker_model == "flash" else worker_model)
     sync_model = _resolve_model(args.get("sync_model"), "flash")
     max_files = max(1, int(args.get("max_files", 6)))
     allow_oversize = bool(args.get("allow_oversize", False))
     max_continuations = max(0, int(args.get("max_continuations", 1)))
+    allow_no_gate = bool(args.get("allow_no_gate", False))
 
     stages = waves.parse_plan_stages(plan_path, only_stages)[:max_stages]
     if not stages:
@@ -102,9 +108,29 @@ async def _run_waves_locked() -> None:
     if gate_info["skippedE2e"]:
         log(f"Deferred E2E to /sp-ship: {', '.join(gate_info['skippedE2e'])}")
 
+    if not gate_cmds and not allow_no_gate:
+        prod_files = list_prod_files(repo_root)
+        if prod_files:
+            halted_detail = (
+                f"No gate command detected but the repo has {len(prod_files)} production code file(s) "
+                f"(e.g. {', '.join(rel for rel, _ in prod_files[:3])}); a stage would be auto-checked [x] with zero code checks. "
+                "Add a `Gate-Full:` line to AGENTS.md, add package.json/composer.json scripts, pass `gate_full=[...]`, "
+                "or pass `allow_no_gate=True` to accept sp-verify.py only."
+            )
+            log(f"HALT: {halted_detail}")
+            print(json.dumps({
+                "completed": [], "haltedReason": "no_gate_configured", "haltedDetail": halted_detail,
+                "changedFiles": [], "commits": [], "skippedE2e": gate_info["skippedE2e"],
+                "finalSyncRan": False, "finalSyncSkipped": "", "finalSyncSummary": "",
+            }, ensure_ascii=False, indent=2))
+            return
+
     completed: list[str] = []
     commits: list[dict[str, Any]] = []
     changed_all: list[str] = []
+    gate_timings: list[dict[str, Any]] = []
+    retries_count = 0
+    continuations_count = 0
     halted_reason: str | None = None
     halted_detail: str = ""
 
@@ -121,7 +147,7 @@ async def _run_waves_locked() -> None:
             log(f"HALT {sid}: {halted_detail}")
             break
         phase(sid)
-        prompt = waves.build_stage_prompt(stage, repo_root, plan_rel, fast_cmds, gate_cmds)
+        prompt = waves.build_stage_prompt(stage, repo_root, plan_rel, fast_cmds, gate_cmds, plugin_root=plugin_root)
         res = await agent(
             prompt,
             schema=STAGE_RESULT_SCHEMA,
@@ -138,12 +164,16 @@ async def _run_waves_locked() -> None:
             and cont < max_continuations
         ):
             cont += 1
+            continuations_count += 1
+            waves.heartbeat_run_lock(repo_root)
             log(f"CONTINUE {sid} (#{cont}): budget exhausted, one continuation worker")
             for f in res.get("changed_files") or []:
                 if f not in changed_all:
                     changed_all.append(f)
             res = await agent(
-                waves.build_continue_prompt(stage, repo_root, plan_rel, str(res.get("blocker")), fast_cmds),
+                waves.build_continue_prompt(
+                    stage, repo_root, plan_rel, str(res.get("blocker")), fast_cmds, plugin_root=plugin_root
+                ),
                 schema=STAGE_RESULT_SCHEMA,
                 role=f"Continue {sid}",
                 type_name=worker_type,
@@ -161,13 +191,17 @@ async def _run_waves_locked() -> None:
             log(f"HALT {sid}: status={res.get('status')} detail={halted_detail}")
             break
 
-        gate_res = waves.run_deterministic_gate(repo_root, plugin_root, gate_cmds)
+        gate_res = waves.run_deterministic_gate(repo_root, plugin_root, gate_cmds, timeout_sec=gate_timeout)
+        for r in gate_res.get("results") or []:
+            gate_timings.append({"stage": sid, "cmd": r["cmd"], "elapsedSec": r.get("elapsedSec", 0.0), "passed": r["passed"]})
         attempt = 0
         while not gate_res["passed"] and attempt < max_retries:
             attempt += 1
-            log(f"RETRY {sid} (#{attempt}): failedCmd={gate_res['failedCmd']}")
+            retries_count += 1
+            waves.heartbeat_run_lock(repo_root)
+            log(f"RETRY {sid} (#{attempt}, model={retry_model}): failedCmd={gate_res['failedCmd']}")
             retry_prompt = waves.build_retry_prompt(
-                stage, repo_root, plan_rel, gate_res["failedCmd"], gate_res["errorTail"]
+                stage, repo_root, plan_rel, gate_res["failedCmd"], gate_res["errorTail"], plugin_root=plugin_root
             )
             fix_res = await agent(
                 retry_prompt,
@@ -175,7 +209,7 @@ async def _run_waves_locked() -> None:
                 role=f"Fix {sid}",
                 type_name=worker_type,
                 workspace="inherit",
-                model=worker_model,
+                model=retry_model,
             )
             for f in fix_res.get("changed_files") or []:
                 if f not in changed_all:
@@ -184,7 +218,9 @@ async def _run_waves_locked() -> None:
                 halted_reason = f"{sid}_retry_{fix_res.get('status', 'failed')}"
                 halted_detail = str(fix_res.get("blocker") or fix_res.get("summary") or "retry stopped")
                 break
-            gate_res = waves.run_deterministic_gate(repo_root, plugin_root, gate_cmds)
+            gate_res = waves.run_deterministic_gate(repo_root, plugin_root, gate_cmds, timeout_sec=gate_timeout)
+            for r in gate_res.get("results") or []:
+                gate_timings.append({"stage": sid, "cmd": r["cmd"], "elapsedSec": r.get("elapsedSec", 0.0), "passed": r["passed"]})
 
         if halted_reason:
             log(f"HALT {sid}: {halted_detail}")
@@ -212,6 +248,7 @@ async def _run_waves_locked() -> None:
     final_sync_ran = False
     final_sync_skipped = ""
     if halted_reason is None and run_final_sync:
+        waves.heartbeat_run_lock(repo_root)
         scoped_changed = waves.collect_changed_files(repo_root, changed_all, base_sha=start_sha)
         changed_lines = waves.count_changed_lines(repo_root, start_sha, scoped_changed)
         if not args.get("force_final_sync") and len(scoped_changed) <= 2 and changed_lines < 80:
@@ -241,7 +278,11 @@ async def _run_waves_locked() -> None:
         "skippedE2e": gate_info["skippedE2e"],
         "finalSyncRan": final_sync_ran,
         "finalSyncSkipped": final_sync_skipped,
-        "finalSyncSummary": final_sync_report[:2500] if final_sync_report else "",
+        "finalSyncSummary": final_sync_report[:4200] if final_sync_report else "",
+        "elapsedSec": round(time.monotonic() - run_t0, 3),
+        "retries": retries_count,
+        "continuations": continuations_count,
+        "gateTimings": gate_timings,
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))
 

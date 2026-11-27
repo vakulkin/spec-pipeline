@@ -1,6 +1,6 @@
-# Spec Pipeline v4.1 — Contract-First Harness
+# Spec Pipeline v4.2 — Contract-First Harness
 
-Token-disciplined Antigravity plugin: `9` commands, `8` verticals ([verticals.md](references/verticals.md)), `/sp-sync` (`Spec`/`UI`/`Code` + `T-Ref`) via read-only `sp-cold-eyes`, wave runner (`scripts/sp-wave-runner.py` via `run_workflow`) with fresh `sp-wave-worker` per stage, compact [rules/AGENTS.md](rules/AGENTS.md), and `12` zero-dep Python scripts.
+Token-disciplined Antigravity plugin: `9` commands, `8` verticals ([verticals.md](references/verticals.md), `<= 2.2 KB`), `/sp-sync` (`Spec`/`UI`/`Code` + `T-Ref`) via read-only `sp-cold-eyes`, wave runner (`scripts/sp-wave-runner.py` via `run_workflow`) with fresh `sp-wave-worker` per stage, compact [rules/AGENTS.md](rules/AGENTS.md) (`<= 1.8 KB`), and `11` zero-dep Python scripts.
 
 ## Commands
 
@@ -20,13 +20,13 @@ Token-disciplined Antigravity plugin: `9` commands, `8` verticals ([verticals.md
 
 Run via **`/sp-build all`** or **`apply all`** (after `/sp-sync` or `/sp-refactor`):
 1. **Fresh Worker (`<= 25` turns):** Parses `[ ]` stages in `docs/PLAN.md`; runs [agents/sp-wave-worker.md](agents/sp-wave-worker.md) with fast targeted tests only.
-2. **External Gate & Auto-`[x]`:** Runs `sp-verify.py` + `Gate-Full` (deferring E2E to `/sp-ship`), the runner alone marks `[x]` after the gate passes, retries once on failure, halts on repeat failure or `BLOCKER`.
-3. **WIP Commits & Final Sync:** Commits `wip(<Stage>)` off `main`/`master` (no `git push`), then runs read-only `sp-cold-eyes` (`sync_model="flash"`, `worker_model="flash"` defaults) on changed files since the run started; the final sync is skipped for tiny deltas (`<=2 files, <80 lines`; `force_final_sync` overrides).
+2. **External Gate & Auto-`[x]`:** Runs `sp-verify.py` + `Gate-Full` (`gate_timeout=120`s default, deferring E2E to `/sp-ship`), marks `[x]` only after the gate passes, retries once with `retry_model` (`"pro"` when `worker_model="flash"`, else `worker_model`), and halts on repeat failure or `BLOCKER`.
+3. **WIP Commits & Final Sync:** Commits `wip(<Stage>)` off `main`/`master` (no `git push`), then runs read-only `sp-cold-eyes` (`sync_model="flash"`, `worker_model="flash"` defaults) on existing changed files since the run started; the final sync is skipped for tiny deltas (`<=2 files, <80 lines`; `force_final_sync` overrides).
 
 Flags: `--model flash|pro|inherit`, `--no-commit` (disable WIP commits), `--no-sync` (skip final `/sp-sync`).
 
 ## Scripts & Self-Checks
 
-- **Modules (`12`):** `_sp_common.py`, `_sp_audit_tools.py`, `_sp_context.py`, `_sp_repomap.py`, `_sp_symbols.py`, `_sp_waves.py`, `sp-audit-prep.py`, `sp-context.py`, `sp-guard.py`, `sp-repomap.py`, `sp-verify.py`, `sp-wave-runner.py`.
+- **Modules (`11`):** `_sp_common.py`, `_sp_audit_tools.py`, `_sp_context.py`, `_sp_repomap.py`, `_sp_symbols.py`, `_sp_waves.py`, `sp-audit-prep.py`, `sp-context.py`, `sp-guard.py`, `sp-verify.py`, `sp-wave-runner.py`.
 - **Self-Check:** `python3 -B -m unittest discover -s tests -p "test_*.py" -v` and `python3 -B scripts/sp-verify.py . --strict-budgets --full-scan`.
-- **One-shot `/sp-sync` pre-check:** `python3 -B scripts/sp-audit-prep.py digest <repo_root> --lens <lens>` (verify, dead-code, outline, crosscut, anchors in one bounded report).
+- **One-shot `/sp-sync` pre-check:** `python3 -B scripts/sp-audit-prep.py digest <repo_root> --lens <lens>` (verify, dead-code, outline, crosscut, optional anchors in one bounded report).

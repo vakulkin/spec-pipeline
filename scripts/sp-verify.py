@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic Spec Pipeline v4.0 repository memory, contract, cohesion & diff-hygiene verifier."""
+"""Deterministic Spec Pipeline v4.2 repository memory, contract, cohesion & diff-hygiene verifier."""
 
 from __future__ import annotations
 
@@ -35,9 +35,9 @@ from _sp_common import (  # noqa: E402
 )
 
 SPEC_DEF_RE = re.compile(
-    r"^(?:\s*[-*]\s+\*\*`?((?:BR|UI|DB|API|INV|NG)-\d{1,3})`?(?:\s*[—:-]|\*\*)"
-    r"|#{1,6}\s+`?((?:BR|UI|DB|API|INV|NG)-\d{1,3})`?\b"
-    r"|\|\s*`?((?:BR|UI|DB|API|INV|NG)-\d{1,3})`?\s*\|)"
+    r"^(?:\s*[-*]\s+\*\*`?((?:BR|UI|DB|API|INV|NG|SEC)-\d{1,3})`?(?:\s*[—:-]|\*\*)"
+    r"|#{1,6}\s+`?((?:BR|UI|DB|API|INV|NG|SEC)-\d{1,3})`?\b"
+    r"|\|\s*`?((?:BR|UI|DB|API|INV|NG|SEC)-\d{1,3})`?\s*\|)"
 )
 ADR_DEF_RE = re.compile(
     r"^(?:\|\s*`?(ADR-\d{1,3})`?\s*\|"
@@ -48,14 +48,17 @@ HEADING_RE = re.compile(r"^#{1,6}\s+")
 RETIRED_MARKER_RE = re.compile(r"(?:\[RETIRED\]|\*\*RETIRED\*\*|\bRETIRED\s*:)")
 PLACEHOLDER_RE = re.compile(r"\bTBD\b|\bTODO\s*:|\bFIXME\s*:|\[(?:TODO|TBD|FIXME)\]")
 RANGE_RE = re.compile(
-    r"\b(BR|UI|DB|API|INV|NG|ADR)-(\d{1,3})\s*\.\.\s*(?:(BR|UI|DB|API|INV|NG|ADR)-)?(\d{1,3})\b"
+    r"\b(BR|UI|DB|API|INV|NG|SEC|ADR)-(\d{1,3})\s*\.\.\s*(?:(BR|UI|DB|API|INV|NG|SEC|ADR)-)?(\d{1,3})\b"
 )
-SINGLE_ID_RE = re.compile(r"\b(BR|UI|DB|API|INV|NG|ADR)-(\d{1,3})\b")
+SINGLE_ID_RE = re.compile(r"\b(BR|UI|DB|API|INV|NG|SEC|ADR)-(\d{1,3})\b")
+HTML_REF_FILES = ("docs/PLAN.md", "docs/DECISIONS.md")  # files whose Spec-ID citations are checked against spec.html
 
 CONFLICT_RE = re.compile(r"^(?:<<<<<<<|=======|>>>>>>>|\|\|\|\|\|\|\|)(?:\s|$)")
 PHP_DUMP_RE = re.compile(r"\b(?:var_dump|dd)\s*\(")
 JS_DEBUGGER_RE = re.compile(r"\bdebugger\s*;")
 COMMENT_TODO_RE = re.compile(r"(?://|#|/\*)\s*(?:TODO|FIXME)\b")
+JS_LIKE_EXTS = (".js", ".jsx", ".ts", ".tsx", ".vue", ".svelte")
+JS_STRING_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`')  # left-to-right: first opener wins
 HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 VALIDATOR_TOOL_RE = re.compile(
     r"\b(?:phpstan|psalm|phan|phpcs|php-cs-fixer|eslint|tsc|vue-tsc|typescript|knip|biome|"
@@ -93,7 +96,7 @@ def parse_specs(spec_sources: list[tuple[str, list[tuple[int, str]]]]) -> tuple[
             defs_with_idx.append((pos, lineno, spec_id, raw))
 
         for i, (pos, lineno, spec_id, raw) in enumerate(defs_with_idx):
-            if not (spec_id.startswith("BR-") or spec_id.startswith("INV-")) or RETIRED_MARKER_RE.search(raw):
+            if not spec_id.startswith(("BR-", "INV-", "SEC-")) or RETIRED_MARKER_RE.search(raw):
                 continue
             end_pos = defs_with_idx[i + 1][0] if i + 1 < len(defs_with_idx) else len(active_lines)
             block_lines = []
@@ -156,9 +159,17 @@ def scan_code_line(rel_path: str, lineno: int, text: str) -> list[str]:
         hits.append(f"{rel_path}:{lineno} debug dump (var_dump/dd)")
     if rel_path.endswith((".js", ".jsx", ".ts", ".tsx", ".vue", ".svelte")) and JS_DEBUGGER_RE.search(text):
         hits.append(f"{rel_path}:{lineno} debug dump (debugger)")
-    if COMMENT_TODO_RE.search(QUOTED_STR_RE.sub('""', text)):
+    if COMMENT_TODO_RE.search(_strip_string_literals(rel_path, text)):
         hits.append(f"{rel_path}:{lineno} comment TODO/FIXME marker")
     return hits
+
+
+def _strip_string_literals(rel_path: str, text: str) -> str:
+    """Blank `"..."`/`'...'` (plus JS/TS backtick templates, incl. an unterminated one) so quoted `// TODO` is not a comment."""
+    if not rel_path.endswith(JS_LIKE_EXTS):
+        return QUOTED_STR_RE.sub('""', text)
+    out = JS_STRING_RE.sub('""', text)
+    return out.split("`", 1)[0] if "`" in out else out
 
 
 def _scan_unified_diff(diff_text: str) -> list[str]:
@@ -218,21 +229,19 @@ def check_code_hygiene(repo_root: Path, full_scan: bool = False) -> tuple[bool, 
 
     issues: list[str] = []
     god_warnings: list[str] = []
-    prod_files = list_prod_files(repo_root, is_git=is_git)
-    for rel, fpath in prod_files:
-        text, read_err = safe_read_text(fpath)
-        if text is None:
-            if read_err:
-                god_warnings.append(f"Skipped {rel}: {read_err}")
-            continue
-        lines = text.splitlines()
-        if len(lines) > GOD_FILE_LOC_WARN:
-            god_warnings.append(f"{rel} is {len(lines)} LOC (> {GOD_FILE_LOC_WARN} LOC cohesion threshold)")
-        if full_scan or not is_git:
+    if full_scan or not is_git:
+        prod_files = list_prod_files(repo_root, is_git=is_git)
+        for rel, fpath in prod_files:
+            text, read_err = safe_read_text(fpath)
+            if text is None:
+                if read_err:
+                    god_warnings.append(f"Skipped {rel}: {read_err}")
+                continue
+            lines = text.splitlines()
+            if len(lines) > GOD_FILE_LOC_WARN:
+                god_warnings.append(f"{rel} is {len(lines)} LOC (> {GOD_FILE_LOC_WARN} LOC cohesion threshold)")
             for idx, line in enumerate(lines, start=1):
                 issues.extend(scan_code_line(rel, idx, line))
-
-    if full_scan or not is_git:
         return is_git, f"full-scan ({len(prod_files)} prod files)", issues, god_warnings
 
     try:
@@ -256,6 +265,7 @@ def check_code_hygiene(repo_root: Path, full_scan: bool = False) -> tuple[bool, 
         ]
     )
     seen_hits: set[str] = set()
+    loc_checked: set[str] = set()  # git-diff mode reads only changed + untracked prod files (6s Stop-hook budget)
     for cmd in diff_cmds:
         try:
             diff_proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
@@ -281,10 +291,36 @@ def check_code_hygiene(repo_root: Path, full_scan: bool = False) -> tuple[bool, 
                     continue
                 text, _ = safe_read_text(fpath)
                 if text is not None:
-                    for idx, line in enumerate(text.splitlines(), start=1):
+                    loc_checked.add(raw_rel)
+                    lines = text.splitlines()
+                    if len(lines) > GOD_FILE_LOC_WARN:
+                        god_warnings.append(f"{raw_rel} is {len(lines)} LOC (> {GOD_FILE_LOC_WARN} LOC cohesion threshold)")
+                    for idx, line in enumerate(lines, start=1):
                         issues.extend(scan_code_line(raw_rel, idx, line))
     except (OSError, subprocess.TimeoutExpired):
         pass
+
+    name_cmds = (
+        [base_git + ["diff", "HEAD", "--name-only", "--diff-filter=d", "--no-ext-diff", "--", "."]]
+        if has_head
+        else [
+            base_git + ["diff", "--cached", "--name-only", "--diff-filter=d", "--no-ext-diff", "--", "."],
+            base_git + ["diff", "--name-only", "--diff-filter=d", "--no-ext-diff", "--", "."],
+        ]
+    )
+    for cmd in name_cmds:
+        try:
+            names = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        for rel in (names.stdout.splitlines() if names.returncode == 0 else []):
+            rel = rel.strip()
+            if not rel or rel in loc_checked or not is_prod_code_path(rel) or not (repo_root / rel).is_file():
+                continue
+            loc_checked.add(rel)
+            text, _ = safe_read_text(repo_root / rel)
+            if text is not None and len(text.splitlines()) > GOD_FILE_LOC_WARN:
+                god_warnings.append(f"{rel} is {len(text.splitlines())} LOC (> {GOD_FILE_LOC_WARN} LOC cohesion threshold)")
 
     return True, "git-diff", issues, god_warnings
 
@@ -415,6 +451,14 @@ def verify_repository(raw_input: Path, strict_budgets: bool, full_scan: bool = F
         defined_adrs, adr_errs = parse_adrs(file_active_lines["docs/DECISIONS.md"])
         failures.extend(adr_errs)
 
+    html_specs: set[str] = set()  # spec.html as active SSOT: contract IDs it defines (ranges expanded, ADRs excluded)
+    if not has_md_spec and has_html_spec:
+        html_text, _ = safe_read_text(repo_root / "spec.html")
+        if html_text:
+            html_lines = list(enumerate(html_text.splitlines(), start=1))
+            html_specs = {i for _, i in extract_cited_ids(html_lines) if not i.startswith("ADR-")}
+    check_specs = has_md_spec or bool(html_specs)
+    known_specs = defined_specs if has_md_spec else html_specs
     missing_refs = 0
     for rel_path, active in file_active_lines.items():
         for lineno, ref_id in extract_cited_ids(active):
@@ -422,7 +466,7 @@ def verify_repository(raw_input: Path, strict_budgets: bool, full_scan: bool = F
                 if has_decisions and ref_id not in defined_adrs:
                     failures.append(f"{rel_path}:{lineno} undefined ADR reference {ref_id}")
                     missing_refs += 1
-            elif has_md_spec and ref_id not in defined_specs:
+            elif check_specs and ref_id not in known_specs and (has_md_spec or rel_path in HTML_REF_FILES):
                 failures.append(f"{rel_path}:{lineno} undefined Spec ID reference {ref_id}")
                 missing_refs += 1
 
@@ -434,7 +478,7 @@ def verify_repository(raw_input: Path, strict_budgets: bool, full_scan: bool = F
 
     verdict = "PASS" if not failures else "FAIL"
     spec_mode = "sharded-md" if is_sharded else ("single-md" if has_md_spec else ("html-ssot (spec.html)" if has_html_spec else "none"))
-    spec_label = f"{len(defined_specs)}" if has_md_spec else ("spec.html" if has_html_spec else "0")
+    spec_label = f"{len(defined_specs)}" if has_md_spec else (f"spec.html({len(html_specs)})" if has_html_spec else "0")
 
     lines_out = [
         f"sp-verify: {verdict} ({repo_root.name}, spec={spec_mode})",
@@ -450,7 +494,7 @@ def verify_repository(raw_input: Path, strict_budgets: bool, full_scan: bool = F
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Verify Spec Pipeline v4.0 repo memory, cohesion & hygiene.")
+    parser = argparse.ArgumentParser(description="Verify Spec Pipeline v4.2 repo memory, cohesion & hygiene.")
     parser.add_argument("repo_root", nargs="?", default=".", help="Target repository root or subpath")
     parser.add_argument("--strict-budgets", action="store_true", help="Fail on deprecated docs/PROGRESS.md in addition to all memory budget caps")
     parser.add_argument("--full-scan", action="store_true", help="Scan all production files for code hygiene even on a clean git tree")

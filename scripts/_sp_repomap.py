@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Language-agnostic Repo Map: ranked compact table of source files + their most-referenced symbols.
 
-Symbols come from universal-ctags (JS/TS, PHP, Python, Go, Ruby, Java, Rust, ...) with a regex fallback for
-files ctags cannot parse (Vue/Svelte SFCs, templates). Files are ranked by how many other files reference their
+Symbols come from universal-ctags (JS/TS, PHP, Python, Go, Ruby, Java, Rust, ...) with the shared regex fallback
+(`_sp_symbols.top_level_names`) for files ctags cannot parse (Vue/Svelte SFCs, templates). Files are ranked by how many other files reference their
 symbols (PageRank-lite) with a boost for focus files (the stage's named files and Context Pack hits).
 """
 
@@ -13,7 +13,7 @@ import re
 from pathlib import Path
 
 from _sp_common import list_repo_files
-from _sp_symbols import load_tags
+from _sp_symbols import load_tags, top_level_names
 
 SRC_EXTS = (
     ".ts", ".tsx", ".js", ".jsx", ".mjs", ".vue", ".svelte", ".py", ".php", ".phtml", ".go", ".rb", ".java", ".kt", ".rs", ".cs",
@@ -23,9 +23,6 @@ TEST_NAME_RE = re.compile(r"\.(test|spec)\.[a-z]+$|(^|/)test_[^/]+\.py$|_test\.(
 SHOW_KINDS = {"class", "function", "interface", "type", "enum", "trait", "struct", "constant", "func", "alias", "typedef"}
 TOP_SCOPES = {"namespace", "module", "package"}
 TOKEN_RE = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]{3,}")
-TOP_RE = re.compile(
-    r"^(?:export\s+(?:default\s+)?(?:async\s+)?(?:function\*?|class|interface|type|enum|const|let)|(?:async\s+)?(?:function\*?|class|interface|enum|def|fn|func|struct|trait))\s+\$?([A-Za-z_][A-Za-z0-9_]*)"
-)
 GENERIC_FILE_SHARE = 0.25
 MAX_FILE_BYTES = 300_000
 
@@ -38,17 +35,6 @@ def _source_files(repo: Path, repo_files: list[str] | None = None) -> list[str]:
         if f.endswith(SRC_EXTS) and not (parts & SKIP_DIRS) and not TEST_NAME_RE.search(f):
             out.append(f)
     return out
-
-
-def _regex_symbols(text: str, exported_only: bool = False) -> list[str]:
-    names: list[str] = []
-    for line in text.splitlines():
-        if exported_only and not line.startswith("export"):
-            continue
-        m = TOP_RE.match(line)  # column 0 only: top-level definitions
-        if m and m.group(1) not in names:
-            names.append(m.group(1))
-    return names
 
 
 def build_repomap(
@@ -88,7 +74,7 @@ def build_repomap(
             symbols.setdefault(f, []).append((t["name"], 0))
     for f in file_set - tagged:
         sfc = f.endswith((".vue", ".svelte"))
-        names = _regex_symbols(texts[f], exported_only=sfc)
+        names = top_level_names(f, texts[f], exported_only=sfc)
         stem = Path(f).stem
         if sfc and stem not in names:
             names.insert(0, stem)

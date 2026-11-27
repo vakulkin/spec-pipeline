@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from _sp_common import KNIP_CONFIG_NAMES, safe_read_text, strip_jsonc
+from _sp_common import KNIP_CONFIG_NAMES, has_files_with_ext, needs_phpstan_debug_retry, resolve_ts_configs, safe_read_text
 
 DEFAULT_IGNORES = (
     "**/node_modules/**",
@@ -295,49 +295,24 @@ def run_external_scanners(
     return out
 
 
-def _resolve_ts_configs(repo_root: Path) -> list[Path]:
-    """Detect real TS project configs, expanding solution-style `files: []` + `references`."""
-    root_cfg = repo_root / "tsconfig.json"
-    if not root_cfg.is_file():
-        return []
-    text, _ = safe_read_text(root_cfg)
-    if text is None:
-        return []
-    cleaned = strip_jsonc(text.lstrip("\ufeff"))
-    try:
-        data = json.loads(cleaned)
-    except ValueError:
-        return [root_cfg]
-    if not isinstance(data, dict):
-        return []
-    if data.get("files") == [] and isinstance(data.get("references"), list):
-        resolved: list[Path] = []
-        for ref in data["references"]:
-            if isinstance(ref, dict) and isinstance(ref.get("path"), str):
-                cand = (repo_root / ref["path"]).resolve()
-                if cand.is_dir():
-                    cand = cand / "tsconfig.json"
-                if cand.is_file():
-                    resolved.append(cand)
-        return resolved
-    return [root_cfg]
-
-
 PHP_ANALYZER_RE = re.compile(r"phpstan|psalm|analy[sz]e|phpcs")
+PHP_MUTATING_TOKENS = {"fix", "fixer", "cbf", "phpcbf"}
+
+
+def _is_mutating_php_script(key: str, body: str) -> bool:
+    """Fixer scripts (`fix`, `cbf`, `phpcbf`) rewrite files; allow them only when the body is a `--dry-run`."""
+    if "--dry-run" in body:
+        return False
+    return bool(PHP_MUTATING_TOKENS & set(re.split(r"[^a-z0-9]+", f"{key} {body}".lower())))
 
 
 def _php_dead_code_cmds(repo_root: Path) -> list[tuple[str, list[str]]]:
-    """Detect PHP static analyzers: composer scripts first, then local vendor/bin binaries."""
+    """Detect PHP static analyzers: all read-only composer scripts first, then local vendor/bin binaries."""
     composer_json = repo_root / "composer.json"
-    has_php = composer_json.is_file() or any(repo_root.glob("*.php"))
-    if not has_php:
-        for sub_dir in ("src", "app", "includes"):
-            d = repo_root / sub_dir
-            if d.is_dir() and next(d.rglob("*.php"), None) is not None:
-                has_php = True
-                break
+    has_php = composer_json.is_file() or has_files_with_ext(repo_root, (".php",))
     if not has_php:
         return []
+    scripted: list[tuple[str, list[str]]] = []
     if composer_json.is_file() and shutil.which("composer"):
         text, _ = safe_read_text(composer_json)
         try:
@@ -347,15 +322,28 @@ def _php_dead_code_cmds(repo_root: Path) -> list[tuple[str, list[str]]]:
         c_scripts = loaded.get("scripts") if isinstance(loaded, dict) else None
         if isinstance(c_scripts, dict):
             for key, val in c_scripts.items():
-                body = " ".join(val) if isinstance(val, list) else str(val)
-                if PHP_ANALYZER_RE.search(str(key).lower()) or PHP_ANALYZER_RE.search(body.lower()):
-                    return [(f"composer:{key}", ["composer", "run-script", str(key), "--no-interaction"])]
+                body = " ".join(str(v) for v in val) if isinstance(val, list) else str(val)
+                if not (PHP_ANALYZER_RE.search(str(key).lower()) or PHP_ANALYZER_RE.search(body.lower())):
+                    continue
+                if _is_mutating_php_script(str(key), body):
+                    continue
+                scripted.append((f"composer:{key}", ["composer", "run-script", str(key), "--no-interaction"]))
+    if scripted:
+        return scripted
     found: list[tuple[str, list[str]]] = []
     for name, extra in (("phpstan", ["analyse", "--no-progress"]), ("psalm", ["--no-progress"]), ("phpcs", [])):
         exe = repo_root / "vendor" / "bin" / name
         if exe.is_file():
             found.append((name, [str(exe), *extra]))
     return found
+
+
+def _run_analyzer(name: str, argv: list[str], repo_root: Path) -> subprocess.CompletedProcess[str]:
+    """Run one analyzer; retry phpstan once with `--debug` on sandbox worker/socket failures."""
+    proc = subprocess.run(argv, cwd=str(repo_root), capture_output=True, text=True, timeout=45, check=False)
+    if proc.returncode != 0 and needs_phpstan_debug_retry(argv, proc.stdout + "\n" + proc.stderr, name):
+        proc = subprocess.run([*argv, "--debug"], cwd=str(repo_root), capture_output=True, text=True, timeout=45, check=False)
+    return proc
 
 
 def run_dead_code(repo_root: Path, as_json: bool, require_verified: bool = False) -> int:
@@ -383,7 +371,7 @@ def run_dead_code(repo_root: Path, as_json: bool, require_verified: bool = False
     if has_knip and shutil.which("npx"):
         cmds.append(("knip", ["npx", "--no-install", "knip"]))
 
-    ts_configs = _resolve_ts_configs(repo_root)
+    ts_configs = resolve_ts_configs(repo_root)
     if ts_configs and shutil.which("npx"):
         use_vue_tsc = "vue-tsc" in deps or any("vue-tsc" in str(v) for v in pkg_scripts.values())
         bin_name = "vue-tsc" if use_vue_tsc else "tsc"
@@ -394,7 +382,7 @@ def run_dead_code(repo_root: Path, as_json: bool, require_verified: bool = False
                 ["npx", "--no-install", bin_name, "-p", rel_cfg, "--noEmit", "--noUnusedLocals", "--noUnusedParameters"],
             ))
 
-    has_py = any(repo_root.glob("*.py")) or (repo_root / "scripts").is_dir() or (repo_root / "src").is_dir()
+    has_py = has_files_with_ext(repo_root, (".py",))
     if has_py and shutil.which("ruff"):
         cmds.append(("ruff-unused", ["ruff", "check", "--select", "F401,F841", "."]))
 
@@ -415,7 +403,7 @@ def run_dead_code(repo_root: Path, as_json: bool, require_verified: bool = False
     any_failed = False
     for name, argv in cmds:
         try:
-            proc = subprocess.run(argv, cwd=str(repo_root), capture_output=True, text=True, timeout=45, check=False)
+            proc = _run_analyzer(name, argv, repo_root)
             out = (proc.stdout + "\n" + proc.stderr).strip()
             ok = proc.returncode == 0
             if not ok:
