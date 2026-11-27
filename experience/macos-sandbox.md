@@ -1,0 +1,7 @@
+# Stack Card: macOS Sandbox & Offline Checks
+
+- **Network-Free Browser Audits**: Run headless Chromium with `--headless --no-sandbox --disable-gpu --host-resolver-rules="MAP * ~NOTFOUND" --user-data-dir=<tmp>` and `--dump-dom` so local pages render inside sandbox with zero external DNS calls and safe `zsh` quoting.
+- **Playwright `webServer` Cadence**: Playwright local dev/preview `webServer` port binding times out after 90s inside macOS sandbox; skip Playwright on intermediate waves and run browser E2E once in the final wave or `/sp-ship` (elevating only that single E2E command if sandbox port binding blocks).
+- **Staging External Edits**: When modifying global plugin files outside the workspace, build and test inside `<artifactDir>/scratch/` first, then sync in one consolidated copy instead of per-file unsandboxed prompts.
+- **Missing Binary & Shell Traps**: Check for `rg` (prefer `rg -n` when installed, fall back to `grep -En` or short Python scripts in `scratch/`). Run `semgrep` strictly offline and sandbox-safe (`HOME=/tmp/sp-sg SEMGREP_SEND_METRICS=off semgrep scan --config <local_rules> --metrics=off` so it never writes `~/.semgrep`). Avoid nested single quotes inside inline `python3 -c` and prefer literal command prefixes for clean approvals.
+- **Isolation Rule**: Put static validators (`node_modules`, `phpstan`, configs) in `<artifactDir>/scratch/validators/` for zero-dep repos so workspace roots remain clean.

@@ -1,0 +1,13 @@
+{
+  "schema": "spec-pipeline-guard-policy-v3",
+  "limits": {
+    "maxConsecutiveToolFailures": 2,
+    "allowSwarmByDefault": false,
+    "swarmOptInTokens": [
+      "/teamwork",
+      "/swarm",
+      "swarm-ok"
+    ],
+    "requireStopVerifyOnWrite": true
+  }
+}

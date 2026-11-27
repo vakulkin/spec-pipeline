@@ -1,0 +1,418 @@
+#!/usr/bin/env python3
+"""Deterministic Spec Pipeline v4.0 Safety Governor (PreToolUse / PostToolUse / Stop)."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Iterator
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from _sp_common import atomic_write_text  # noqa: E402
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover (non-POSIX fallback)
+    fcntl = None  # type: ignore[assignment]
+
+PLUGIN_ROOT = Path(os.environ.get("PLUGIN_ROOT") or SCRIPT_DIR.parent).resolve()
+DEFAULT_POLICY_PATH = PLUGIN_ROOT / "config" / "guard-policy.json"
+
+SHELL_SEPARATORS = {"&&", "||", ";", "|", "&", "\n"}
+COMMAND_WRAPPERS = {"env", "command", "builtin", "nohup", "time", "sudo"}
+GIT_GLOBAL_OPTS_WITH_ARG = {"-c", "-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
+GIT_GLOBAL_FLAGS = {
+    "-p", "-P", "--paginate", "--no-pager", "--bare",
+    "--no-replace-objects", "--literal-pathspecs", "--glob-pathspecs",
+    "--noglob-pathspecs", "--icase-pathspecs", "--no-optional-locks",
+}
+NEGATION_PREFIX_RE = re.compile(
+    r"(?:^|[\s,.;:(\[])(?:never|don'?t|do\s+not|avoid|without|no|not|не|нельзя|никогда|запрещено)"
+    r"(?:\s+[^\s,.;:!?\n]+){0,3}\s+$",
+    re.IGNORECASE,
+)
+STOP_TOTAL_BUDGET_SEC = 17.0
+
+
+def data_dir() -> Path:
+    raw = os.environ.get("PLUGIN_DATA", "").strip()
+    return Path(raw) if raw else (Path.home() / ".gemini" / "antigravity" / "sp-data")
+
+
+def load_policy() -> dict[str, Any]:
+    """Load guard limits merged with optional $PLUGIN_DATA/guard-policy.json."""
+    limits: dict[str, Any] = {
+        "maxConsecutiveToolFailures": 2,
+        "allowSwarmByDefault": False,
+        "swarmOptInTokens": ["/teamwork", "/swarm", "swarm-ok"],
+        "requireStopVerifyOnWrite": True,
+    }
+    for cfg_path in (DEFAULT_POLICY_PATH, data_dir() / "guard-policy.json"):
+        if not cfg_path.is_file():
+            continue
+        try:
+            loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(loaded, dict) or not isinstance(loaded.get("limits"), dict):
+            continue
+        raw_lim = loaded["limits"]
+        if isinstance(raw_lim.get("maxConsecutiveToolFailures"), int) and raw_lim["maxConsecutiveToolFailures"] >= 1:
+            limits["maxConsecutiveToolFailures"] = raw_lim["maxConsecutiveToolFailures"]
+        if isinstance(raw_lim.get("allowSwarmByDefault"), bool):
+            limits["allowSwarmByDefault"] = raw_lim["allowSwarmByDefault"]
+        if isinstance(raw_lim.get("requireStopVerifyOnWrite"), bool):
+            limits["requireStopVerifyOnWrite"] = raw_lim["requireStopVerifyOnWrite"]
+        if isinstance((raw_toks := raw_lim.get("swarmOptInTokens")), list):
+            clean_toks = [str(t).strip().lower() for t in raw_toks if isinstance(t, str) and len(t.strip()) >= 2]
+            if clean_toks:
+                limits["swarmOptInTokens"] = clean_toks
+    return {"limits": limits}
+
+
+def state_file_for(conversation_id: str) -> Path:
+    safe = re.sub(r"[^a-zA-Z0-9_.-]+", "_", conversation_id or "default")[:80] or "default"
+    return data_dir() / "guard" / f"{safe}.json"
+
+
+@contextlib.contextmanager
+def state_lock(path: Path) -> Iterator[None]:
+    """Acquire an advisory flock around per-conversation state read/write."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(path.with_suffix(".lock"), "a+", encoding="utf-8")
+    try:
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        if fcntl is not None:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        fh.close()
+
+
+def load_state(path: Path, last_user_input: str) -> dict[str, Any]:
+    st: dict[str, Any] = {
+        "consecutiveFailures": 0,
+        "failedTargets": {},
+        "dirtyWrite": False,
+        "lastUserInput": last_user_input,
+    }
+    if path.is_file() and not path.is_symlink():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                st["consecutiveFailures"] = int(loaded.get("consecutiveFailures") or 0)
+                st["dirtyWrite"] = bool(loaded.get("dirtyWrite", False))
+                st["lastUserInput"] = str(loaded.get("lastUserInput") or "")
+                raw_ft = loaded.get("failedTargets")
+                if isinstance(raw_ft, dict):
+                    st["failedTargets"] = {
+                        str(k): int(v)
+                        for k, v in raw_ft.items()
+                        if isinstance(k, str) and isinstance(v, int) and v > 0
+                    }
+        except (OSError, ValueError, TypeError):
+            pass
+    if st.get("lastUserInput") != last_user_input:
+        st["consecutiveFailures"] = 0
+        st["failedTargets"] = {}
+        st["lastUserInput"] = last_user_input
+    return st
+
+
+def save_state(path: Path, state: dict[str, Any]) -> None:
+    if not path.is_symlink():
+        atomic_write_text(path, json.dumps(state, ensure_ascii=False) + "\n")
+
+
+def is_in_workspaces(target_path: str, workspaces: list[str]) -> bool:
+    if not target_path or not workspaces:
+        return False
+    raw_p = Path(target_path)
+    for ws in workspaces:
+        try:
+            wsp = Path(ws).resolve()
+            tp = raw_p.resolve() if raw_p.is_absolute() else (wsp / raw_p).resolve()
+            if tp == wsp or wsp in tp.parents:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _target_key(tool_name: str, args: dict[str, Any]) -> str:
+    if tool_name in ("edit_file", "write_file"):
+        raw_p = str(args.get("Path") or "").strip()
+        norm_p = os.path.normpath(raw_p) if raw_p else "<empty>"
+        return f"{tool_name}:{norm_p}"
+    if tool_name == "run_command":
+        return f"run_command:{' '.join(str(args.get('CommandLine') or '').split())[:80]}"
+    return tool_name
+
+
+def _split_shell_segments(cmd: str) -> list[list[str]]:
+    """Tokenize a shell command into pipeline/statement segments, handling line continuations and quotes."""
+    normalized = re.sub(r"\\\r?\n", " ", cmd)
+    try:
+        lex = shlex.shlex(normalized, posix=True, punctuation_chars=";&|\n")
+        lex.whitespace_split = True
+        tokens = list(lex)
+    except ValueError:
+        raw_parts = re.split(r"(&&|\|\||[;\n|&])", normalized)
+        tokens = []
+        for part in raw_parts:
+            if part in SHELL_SEPARATORS:
+                tokens.append(part)
+            else:
+                tokens.extend(t.strip("\"'") for t in part.split() if t.strip("\"'"))
+
+    segments: list[list[str]] = []
+    cur: list[str] = []
+    for tok in tokens:
+        if tok in SHELL_SEPARATORS or set(tok) <= set(";&|\n"):
+            if cur:
+                segments.append(cur)
+                cur = []
+        else:
+            cur.append(tok)
+    if cur:
+        segments.append(cur)
+    return segments
+
+
+def detect_destructive_git(cmd: str) -> str | None:
+    """Return canonical destructive git label if cmd contains a destructive git invocation."""
+    for seg in _split_shell_segments(cmd):
+        idx = 0
+        while idx < len(seg):
+            word = seg[idx]
+            base = Path(word).name.lower()
+            if "=" in word and not word.startswith("-") and "/" not in word.split("=", 1)[0]:
+                idx += 1
+                continue
+            if base in COMMAND_WRAPPERS:
+                idx += 1
+                while idx < len(seg) and seg[idx].startswith("-"):
+                    idx += 1
+                continue
+            break
+        if idx >= len(seg) or Path(seg[idx]).name.lower() != "git":
+            continue
+        idx += 1
+
+        while idx < len(seg):
+            tok = seg[idx]
+            if tok in GIT_GLOBAL_OPTS_WITH_ARG:
+                idx += 2
+                continue
+            if any(tok.startswith(opt + "=") for opt in GIT_GLOBAL_OPTS_WITH_ARG):
+                idx += 1
+                continue
+            if tok in GIT_GLOBAL_FLAGS or (tok.startswith("-C") and len(tok) > 2):
+                idx += 1
+                continue
+            break
+
+        if idx >= len(seg):
+            continue
+        sub, rest = seg[idx].lower(), seg[idx + 1 :]
+
+        if sub == "reset" and any(t == "--hard" for t in rest):
+            return "git reset --hard"
+        if sub == "clean":
+            for t in rest:
+                if t == "--force" or (t.startswith("-") and not t.startswith("--") and "f" in t[1:]):
+                    return "git clean -f"
+        if sub == "checkout" and ("--" in rest or any(t in ("-f", "--force") for t in rest)):
+            return "git checkout --"
+        if sub == "restore":
+            staged_only = any(t in ("-S", "--staged") for t in rest) and not any(t in ("-W", "--worktree") for t in rest)
+            if not staged_only:
+                return "git restore"
+        if sub == "branch" and any(t == "-D" for t in rest):
+            return "git branch -D"
+        if sub == "push":
+            for t in rest:
+                if t == "--force-with-lease" or t.startswith("--force-with-lease="):
+                    continue
+                if t in ("-f", "--force") or (not t.startswith("-") and t.startswith("+") and len(t) > 1):
+                    return "git push --force"
+    return None
+
+
+def is_affirmative_opt_in(user_text: str, token: str) -> bool:
+    """Return True if token appears in user_text without an immediate negation prefix."""
+    pattern = re.compile(r"(?<![A-Za-z0-9_/-])" + re.escape(token) + r"(?![A-Za-z0-9_/-])", re.IGNORECASE)
+    for m in pattern.finditer(user_text):
+        prefix = user_text[max(0, m.start() - 32) : m.start()]
+        if not NEGATION_PREFIX_RE.search(prefix):
+            return True
+    return False
+
+
+def handle_pre_tool_use(payload: dict[str, Any], policy: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+    tc = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+    tool_name = str(tc.get("name") or "")
+    args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+    last_user = str(payload.get("lastUserInput") or "")
+    limits = policy.get("limits") or {}
+
+    if tool_name == "run_command":
+        label = detect_destructive_git(str(args.get("CommandLine") or ""))
+        if label and not is_affirmative_opt_in(last_user, label):
+            return {
+                "decision": "deny",
+                "reason": f"Blocked destructive git command ({label}) unless explicitly requested in user prompt.",
+            }
+
+    if tool_name == "swarm" and args.get("action") == "add":
+        allow_default = bool(limits.get("allowSwarmByDefault", False))
+        opt_tokens = limits.get("swarmOptInTokens") or []
+        if not allow_default and not any(is_affirmative_opt_in(last_user, tok) for tok in opt_tokens):
+            return {
+                "decision": "deny",
+                "reason": "Blocked quota-heavy native swarm add without /teamwork, /swarm, or swarm-ok opt-in.",
+            }
+
+    max_failures = int(limits.get("maxConsecutiveToolFailures", 2))
+    failures = int(state.get("consecutiveFailures") or 0)
+    if tool_name in ("edit_file", "write_file"):
+        key = _target_key(tool_name, args)
+        ft = state.get("failedTargets") if isinstance(state.get("failedTargets"), dict) else {}
+        target_fails = int(ft.get(key) or 0)
+        if target_fails >= max_failures or failures >= max_failures * 3:
+            return {
+                "decision": "deny",
+                "reason": (
+                    "Stop-loss triggered after repeated failures. "
+                    "Switch to Gate: CLOSED and run a read-only diagnostic check before editing further."
+                ),
+            }
+
+    return {"decision": "allow"}
+
+
+def handle_post_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+    tc = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+    tool_name = str(tc.get("name") or "")
+    args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+    err = str(payload.get("error") or "").strip()
+    workspaces = [str(w) for w in (payload.get("workspacePaths") or []) if w]
+
+    if tool_name in ("run_command", "edit_file", "write_file"):
+        key = _target_key(tool_name, args)
+        ft = dict(state.get("failedTargets") or {})
+        if err:
+            state["consecutiveFailures"] = int(state.get("consecutiveFailures") or 0) + 1
+            ft[key] = int(ft.get(key) or 0) + 1
+        else:
+            state["consecutiveFailures"] = 0
+            ft.pop(key, None)
+            if tool_name in ("edit_file", "write_file") and is_in_workspaces(str(args.get("Path") or ""), workspaces):
+                state["dirtyWrite"] = True
+        state["failedTargets"] = ft
+
+    return {}
+
+
+def _extract_error_lines(proc: subprocess.CompletedProcess[str]) -> str:
+    combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip().splitlines()
+    err_lines = [ln for ln in combined if ln.startswith("ERR:") or ln.startswith("FAIL:")]
+    if err_lines:
+        return "; ".join(err_lines[:4])
+    return combined[-1] if combined else f"exit {proc.returncode}"
+
+
+def handle_stop(payload: dict[str, Any], policy: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+    limits = policy.get("limits") or {}
+    if (
+        payload.get("continuationActive")
+        or payload.get("terminationReason") != "NO_TOOL_CALL"
+        or not state.get("dirtyWrite")
+        or not limits.get("requireStopVerifyOnWrite", True)
+    ):
+        return {"decision": "allow"}
+
+    deadline = time.monotonic() + STOP_TOTAL_BUDGET_SEC
+    issues: list[str] = []
+    verify_py = PLUGIN_ROOT / "scripts" / "sp-verify.py"
+
+    for raw_ws in payload.get("workspacePaths") or []:
+        ws = Path(str(raw_ws))
+        if not ws.is_dir():
+            continue
+        has_mem = any(
+            (ws / p).exists()
+            for p in ("AGENTS.md", "docs/SPEC.md", "docs/DECISIONS.md", "docs/PLAN.md", "docs/specs", "spec.html")
+        )
+        if has_mem and verify_py.is_file():
+            rem = max(1.0, min(6.0, deadline - time.monotonic()))
+            try:
+                proc = subprocess.run(
+                    [sys.executable, "-B", str(verify_py), str(ws)],
+                    capture_output=True, text=True, timeout=rem, check=False,
+                )
+                if proc.returncode != 0:
+                    issues.append(f"sp-verify failed in {ws}: {_extract_error_lines(proc)}")
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                issues.append(f"sp-verify error in {ws}: {exc}")
+
+    if issues:
+        return {"decision": "continue", "reason": "Stop verification gate caught issues:\n" + "\n".join(issues)}
+
+    state["dirtyWrite"] = False
+    return {"decision": "allow"}
+
+
+def main() -> int:
+    raw = sys.stdin.read().strip()
+    if not raw:
+        print(json.dumps({"decision": "allow"}))
+        return 0
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        print(json.dumps({"decision": "allow"}))
+        return 0
+    if not isinstance(payload, dict):
+        print(json.dumps({"decision": "allow"}))
+        return 0
+
+    policy = load_policy()
+    event = str(payload.get("hookEventName") or "")
+    conv_id = str(payload.get("conversationId") or "default")
+    last_user = str(payload.get("lastUserInput") or "")
+    s_path = state_file_for(conv_id)
+
+    with state_lock(s_path):
+        state = load_state(s_path, last_user)
+        if event == "PreToolUse":
+            out = handle_pre_tool_use(payload, policy, state)
+        elif event == "PostToolUse":
+            out = handle_post_tool_use(payload, state)
+            save_state(s_path, state)
+        elif event == "Stop":
+            out = handle_stop(payload, policy, state)
+            save_state(s_path, state)
+        else:
+            out = {}
+
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

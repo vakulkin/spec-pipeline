@@ -1,0 +1,67 @@
+rules:
+  - id: sp-ts-empty-catch
+    languages: [typescript, javascript]
+    severity: WARNING
+    message: "Empty or comment-only catch block may silently swallow an async or domain error."
+    patterns:
+      - pattern-either:
+          - pattern: |
+              try { ... } catch { }
+          - pattern: |
+              try { ... } catch ($E) { }
+
+  - id: sp-ts-unhandled-void-member-call
+    languages: [typescript, javascript]
+    severity: INFO
+    message: "Unawaited cross-module `void obj.method(...)` call — verify rejections are handled internally."
+    pattern: void $OBJ.$METHOD(...)
+
+  - id: sp-ts-dynamic-eval
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: "Dynamic code execution (`eval` / `new Function`) violates strict CSP and security invariants."
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: new Function(...)
+
+  - id: sp-ts-dom-xss-sink
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: "Unsafe DOM HTML injection sink (`innerHTML` / `outerHTML` / `document.write`)."
+    pattern-either:
+      - pattern: $EL.innerHTML = $VAL
+      - pattern: $EL.outerHTML = $VAL
+      - pattern: document.write(...)
+
+  - id: sp-py-swallowed-except
+    languages: [python]
+    severity: WARNING
+    message: "Broad exception handler with bare `pass` may silently swallow failures."
+    pattern-either:
+      - pattern: |
+          try:
+              ...
+          except:
+              pass
+      - pattern: |
+          try:
+              ...
+          except Exception:
+              pass
+
+  - id: sp-py-unsafe-exec
+    languages: [python]
+    severity: ERROR
+    message: "Unsafe dynamic execution (`eval`/`exec`/`shell=True`)."
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: exec(...)
+      - pattern: subprocess.$FN(..., shell=True, ...)
+
+  - id: sp-php-debug-dump
+    languages: [php]
+    severity: ERROR
+    message: "Debug dump helper (`var_dump`/`dd`) left in production code."
+    pattern-either:
+      - pattern: var_dump(...)
+      - pattern: dd(...)

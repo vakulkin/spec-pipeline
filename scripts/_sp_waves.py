@@ -1,0 +1,655 @@
+#!/usr/bin/env python3
+"""Deterministic plan parsing, gate auto-detection, git checkpoints & prompt builders for sp-wave-runner."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+from _sp_common import atomic_write_text, list_repo_files, safe_read_text, strip_fenced_blocks
+from _sp_context import PATH_RE, SKIP_PARTS, TEST_RE, build_context_pack
+from _sp_repomap import build_repomap
+from _sp_symbols import CTAGS_EXCLUDES, load_tags
+
+LOCK_STALE_SEC = 45 * 60
+STAGE_FILE_RE = PATH_RE
+BUDGET_PREFIX = "BUDGET:"
+
+
+def lock_path(repo_root: Path) -> Path:
+    key = hashlib.sha1(str(repo_root.resolve()).encode("utf-8")).hexdigest()[:16]
+    return Path(tempfile.gettempdir()) / f"sp-wave-{key}.lock"
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def acquire_run_lock(repo_root: Path) -> tuple[bool, str]:
+    """Exclusive per-repo runner lock; stale = dead pid or no heartbeat for LOCK_STALE_SEC. Returns (ok, detail).
+
+    The pid alone cannot prove ownership (a workflow host may run several scripts in one process),
+    so a live lock with a fresh heartbeat is always honoured, even for the current pid.
+    """
+    path = lock_path(repo_root)
+    payload = json.dumps({"pid": os.getpid(), "ts": time.time(), "repo": str(repo_root)})
+    for _ in range(2):
+        try:
+            fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            return True, str(path)
+        except FileExistsError:
+            try:
+                info = json.loads(path.read_text(encoding="utf-8"))
+                age = time.time() - float(info.get("ts", 0))
+                pid = int(info.get("pid", 0))
+            except (OSError, ValueError):
+                info, age, pid = {}, LOCK_STALE_SEC + 1, 0
+            if pid and _pid_alive(pid) and age < LOCK_STALE_SEC:
+                return False, f"another wave runner is active (pid={pid}, heartbeat {int(age)}s ago)"
+            try:
+                path.unlink()
+            except OSError:
+                return False, "cannot replace stale lock"
+    return False, "lock contention"
+
+
+def heartbeat_run_lock(repo_root: Path) -> None:
+    """Refresh the lock timestamp (call per stage / agent) so long runs are never considered stale."""
+    try:
+        path = lock_path(repo_root)
+        info = json.loads(path.read_text(encoding="utf-8"))
+        if int(info.get("pid", 0)) == os.getpid():
+            info["ts"] = time.time()
+            path.write_text(json.dumps(info), encoding="utf-8")
+    except (OSError, ValueError):
+        pass
+
+
+def release_run_lock(repo_root: Path) -> None:
+    try:
+        info = json.loads(lock_path(repo_root).read_text(encoding="utf-8"))
+        if int(info.get("pid", 0)) == os.getpid():
+            lock_path(repo_root).unlink()
+    except (OSError, ValueError):
+        pass
+
+
+def count_stage_files(body: str) -> list[str]:
+    """Distinct production files a stage touches; docs, manifests, tests and bookkeeping files are not counted."""
+    block = _target_files_block(body)
+    seen: list[str] = []
+    for src in ([block] if block and STAGE_FILE_RE.search(block) else [body]):
+        for m in STAGE_FILE_RE.finditer(src):
+            p = m.group(1)
+            if p in seen or _is_uncounted_path(p):
+                continue
+            seen.append(p)
+    return seen
+
+
+def _target_files_block(body: str) -> str:
+    """`Target files...:` line plus following lines until a blank line, heading, or sibling bullet/labeled line."""
+    lines = body.splitlines()
+    for i, ln in enumerate(lines):
+        m = TARGET_FILES_RE.match(ln)
+        if not m:
+            continue
+        base = len(ln) - len(ln.lstrip())
+        is_bullet = bool(BULLET_RE.match(ln))
+        out = [m.group(1)]
+        for nxt in lines[i + 1 :]:
+            if not nxt.strip() or nxt.lstrip().startswith("#"):
+                break
+            if len(nxt) - len(nxt.lstrip()) <= base and ((is_bullet and BULLET_RE.match(nxt)) or LABEL_RE.match(nxt)):
+                break
+            out.append(nxt)
+        return "\n".join(out)
+    return ""
+
+
+def _is_uncounted_path(p: str) -> bool:
+    if p in ("AGENTS.md", "PLAN.md", "spec.html") or p.startswith("docs/"):
+        return True
+    if "/" not in p and (p in ROOT_MANIFESTS or (p.startswith("tsconfig") and p.endswith(".json"))):
+        return True
+    return bool(TEST_RE.search(p))
+
+TARGET_FILES_RE = re.compile(r"(?i)^\s*(?:[-*]\s*)?\**Target files.*?:\**\s*(.*)$")
+BULLET_RE = re.compile(r"^\s*[-*+]\s")
+LABEL_RE = re.compile(r"^\s*(?:[-*+]\s*)?\**[A-Za-z][A-Za-z &/()-]{0,60}\**\s*:")
+ROOT_MANIFESTS = {"package.json", "composer.json", "pyproject.toml"}
+REPOMAP_MIN_FILES = 4
+
+PROTECTED_BRANCHES = {"main", "master", "HEAD", ""}
+E2E_SKIP_RE = re.compile(r"\b(?:playwright|cypress|wdio)\b", re.IGNORECASE)
+STAGE_HEADING_RE = re.compile(r"^##\s+((?:Stage|Wave|Move)[-\s]?\d+)\b(.*)$", re.IGNORECASE)
+CHECK_RE = re.compile(r"`?\[([ xX])\]`?")
+GATE_FAST_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?(?:\*\*)?Gate-Fast(?:\*\*)?\s*:?\s*(?:\*\*)?\s*(.+)$")
+GATE_FULL_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?(?:\*\*)?Gate-Full(?:\*\*)?\s*:?\s*(?:\*\*)?\s*(.+)$")
+BACKTICK_CMD_RE = re.compile(r"`([^`]+)`")
+KNIP_CONFIG_NAMES = ("knip.json", "knip.jsonc", "knip.ts", "knip.js", "knip.config.ts", "knip.config.js")
+
+
+def _norm_stage_id(raw_id: str) -> str:
+    collapsed = re.sub(r"\s+", "-", raw_id.strip())
+    parts = collapsed.split("-", 1)
+    if len(parts) == 2:
+        return f"{parts[0].capitalize()}-{parts[1]}"
+    return collapsed.capitalize()
+
+
+def parse_plan_stages(plan_path: Path, only_stages: list[str] | None = None) -> list[dict[str, Any]]:
+    """Parse unchecked ## Stage-N / Wave-N / Move-N sections from PLAN.md in order."""
+    text, _ = safe_read_text(plan_path)
+    if text is None:
+        return []
+    lines = text.splitlines()
+    active = strip_fenced_blocks(lines)
+
+    headings: list[tuple[int, str, str, bool]] = []
+    for lineno, line in active:
+        hm = STAGE_HEADING_RE.match(line)
+        if not hm:
+            continue
+        cm = CHECK_RE.search(line)
+        if not cm:
+            continue
+        stage_id = _norm_stage_id(hm.group(1))
+        checked = cm.group(1).lower() == "x"
+        headings.append((lineno, stage_id, line.strip(), checked))
+
+    want_set: set[str] | None = None
+    if only_stages:
+        want_set = {_norm_stage_id(s).lower() for s in only_stages if str(s).strip()}
+
+    stages: list[dict[str, Any]] = []
+    for idx, (lineno, stage_id, raw_heading, checked) in enumerate(headings):
+        if checked:
+            continue
+        if want_set is not None and stage_id.lower() not in want_set:
+            continue
+        next_lineno = headings[idx + 1][0] - 1 if idx + 1 < len(headings) else len(lines)
+        body_slice = "\n".join(lines[lineno:next_lineno]).strip()[:3500]
+        stages.append({
+            "id": stage_id,
+            "line": lineno,
+            "rawHeading": raw_heading,
+            "checked": checked,
+            "body": body_slice,
+        })
+    return stages
+
+
+def verify_stage_marked_done(plan_path: Path, stage_id: str) -> bool:
+    """Return True if stage_id heading in plan_path is marked [x]/[X]."""
+    text, _ = safe_read_text(plan_path)
+    if text is None:
+        return False
+    target = _norm_stage_id(stage_id).lower()
+    for _, line in strip_fenced_blocks(text.splitlines()):
+        hm = STAGE_HEADING_RE.match(line)
+        if not hm:
+            continue
+        if _norm_stage_id(hm.group(1)).lower() == target:
+            cm = CHECK_RE.search(line)
+            return bool(cm and cm.group(1).lower() == "x")
+    return False
+
+
+def mark_stage_done(plan_path: Path, stage_id: str) -> bool:
+    """Deterministically mark stage_id heading as [x] outside fenced code blocks."""
+    text, _ = safe_read_text(plan_path)
+    if text is None:
+        return False
+    lines = text.splitlines()
+    active_idx = {lineno - 1 for lineno, _ in strip_fenced_blocks(lines)}
+    target = _norm_stage_id(stage_id).lower()
+    for idx, line in enumerate(lines):
+        if idx not in active_idx:
+            continue
+        hm = STAGE_HEADING_RE.match(line)
+        if not hm or _norm_stage_id(hm.group(1)).lower() != target:
+            continue
+        cm = CHECK_RE.search(line)
+        if not cm:
+            return False
+        if cm.group(1).lower() == "x":
+            return True
+        lines[idx] = line[: cm.start(1)] + "x" + line[cm.end(1) :]
+        out = "\n".join(lines) + ("\n" if text.endswith("\n") else "")
+        atomic_write_text(plan_path, out)
+        return True
+    return False
+
+
+def collect_changed_files(
+    repo_root: Path,
+    reported: list[str] | None = None,
+    limit: int = 60,
+) -> list[str]:
+    """Collect deduplicated changed and untracked first-party paths for scoped final audit."""
+    root_prefix = str(repo_root.resolve()).replace("\\", "/").rstrip("/") + "/"
+    raw_items: list[str] = list(reported or [])
+
+    git_info = inspect_git_state(repo_root)
+    if git_info["isGit"]:
+        try:
+            has_head = subprocess.run(
+                ["git", "-C", str(repo_root), "rev-parse", "--verify", "HEAD"],
+                capture_output=True, text=True, timeout=5, check=False,
+            ).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            has_head = False
+        diff_argv = (
+            ["git", "-c", "core.quotePath=false", "-C", str(repo_root), "diff", "--name-only", "HEAD"]
+            if has_head
+            else ["git", "-c", "core.quotePath=false", "-C", str(repo_root), "diff", "--name-only"]
+        )
+        for argv in (
+            diff_argv,
+            ["git", "-c", "core.quotePath=false", "-C", str(repo_root), "ls-files", "--others", "--exclude-standard"],
+        ):
+            try:
+                proc = subprocess.run(argv, capture_output=True, text=True, timeout=5, check=False)
+                if proc.returncode == 0:
+                    raw_items.extend(proc.stdout.splitlines())
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        norm = str(item).strip().replace("\\", "/")
+        if norm.startswith(root_prefix):
+            norm = norm[len(root_prefix) :]
+        norm = norm.lstrip("./")
+        if not norm or norm == "docs/PLAN.md":
+            continue
+        if norm.startswith("node_modules/") or "/node_modules/" in norm:
+            continue
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+            if len(out) >= max(1, limit):
+                break
+    return out
+
+
+def _filter_e2e(cmds: list[str]) -> tuple[list[str], list[str]]:
+    keep: list[str] = []
+    skipped: list[str] = []
+    for cmd in cmds:
+        c = cmd.strip()
+        if not c:
+            continue
+        (skipped if E2E_SKIP_RE.search(c) else keep).append(c)
+    return keep, skipped
+
+
+def detect_gate_commands(repo_root: Path) -> dict[str, Any]:
+    """Detect deterministic sandbox-safe gate commands from AGENTS.md or repo manifests."""
+    fast: list[str] = []
+    full: list[str] = []
+    skipped_e2e: list[str] = []
+    source = "none"
+
+    agents_path = repo_root / "AGENTS.md"
+    if agents_path.is_file():
+        agents_text, _ = safe_read_text(agents_path)
+        if agents_text:
+            for _, line in strip_fenced_blocks(agents_text.splitlines()):
+                if (m_fast := GATE_FAST_RE.match(line)):
+                    fast.extend(BACKTICK_CMD_RE.findall(m_fast.group(1)))
+                if (m_full := GATE_FULL_RE.match(line)):
+                    full.extend(BACKTICK_CMD_RE.findall(m_full.group(1)))
+            if full:
+                full, skipped_e2e = _filter_e2e(full)
+                fast, _ = _filter_e2e(fast)
+                return {"source": "agents", "fast": fast, "full": full, "skippedE2e": skipped_e2e}
+
+    pkg_path = repo_root / "package.json"
+    if pkg_path.is_file():
+        pkg_text, _ = safe_read_text(pkg_path)
+        pkg: dict[str, Any] = {}
+        if pkg_text:
+            try:
+                loaded = json.loads(pkg_text)
+                if isinstance(loaded, dict):
+                    pkg = loaded
+            except ValueError:
+                pkg = {}
+        scripts = pkg.get("scripts") if isinstance(pkg.get("scripts"), dict) else {}
+        deps: dict[str, Any] = {}
+        for k in ("dependencies", "devDependencies"):
+            if isinstance(pkg.get(k), dict):
+                deps.update(pkg[k])
+
+        if "typecheck" in scripts:
+            full.append("npm run typecheck")
+        elif "check" in scripts:
+            full.append("npm run check")
+        elif (repo_root / "tsconfig.json").is_file():
+            use_vue = "vue-tsc" in deps or any("vue-tsc" in str(v) for v in scripts.values())
+            full.append(f"npx --no-install {'vue-tsc' if use_vue else 'tsc'} --noEmit")
+
+        if "lint" in scripts:
+            full.append("npm run lint")
+
+        if "knip" in scripts:
+            full.append("npm run knip")
+        elif any((repo_root / k).is_file() for k in KNIP_CONFIG_NAMES):
+            full.append("npx --no-install knip")
+
+        if "test" in scripts:
+            raw_test = str(scripts["test"])
+            if "no test specified" not in raw_test.lower():
+                if E2E_SKIP_RE.search(raw_test):
+                    skipped_e2e.append("npm run test")
+                else:
+                    full.append("npm run test")
+                    if not fast:
+                        fast.append("npm run test")
+
+        if "build" in scripts:
+            raw_build = str(scripts["build"])
+            if not E2E_SKIP_RE.search(raw_build):
+                full.append("npm run build")
+
+        for k, v in scripts.items():
+            if k not in ("test", "build") and ("e2e" in k.lower() or E2E_SKIP_RE.search(str(v))):
+                cand = f"npm run {k}"
+                if cand not in skipped_e2e:
+                    skipped_e2e.append(cand)
+        if full or skipped_e2e:
+            source = "auto"
+
+    composer_path = repo_root / "composer.json"
+    if not pkg_path.is_file() and composer_path.is_file():
+        ctext, _ = safe_read_text(composer_path)
+        cscripts: dict[str, Any] = {}
+        try:
+            cjson = json.loads(ctext or "{}")
+            if isinstance(cjson, dict) and isinstance(cjson.get("scripts"), dict):
+                cscripts = cjson["scripts"]
+        except ValueError:
+            cscripts = {}
+        for name in ("typecheck", "analyse", "analyze", "phpstan", "psalm", "stan", "lint", "cs", "cs-check"):
+            if name in cscripts:
+                full.append(f"composer run {name}")
+        if not any(c.startswith("composer run") for c in full):
+            for tool, cmd in (("phpstan", "vendor/bin/phpstan analyse --no-progress"), ("psalm", "vendor/bin/psalm --no-progress")):
+                if (repo_root / "vendor" / "bin" / tool).is_file():
+                    full.append(cmd)
+                    break
+        if "test" in cscripts:
+            full.append("composer run test")
+            fast.append("composer run test")
+        elif (repo_root / "vendor" / "bin" / "phpunit").is_file():
+            full.append("vendor/bin/phpunit")
+            fast.append("vendor/bin/phpunit")
+        if full:
+            source = "auto"
+
+    if not pkg_path.is_file() and not composer_path.is_file() and (
+        (repo_root / "pyproject.toml").is_file() or (repo_root / "tests").is_dir()
+    ):
+        has_py = any(repo_root.glob("*.py")) or (repo_root / "src").is_dir() or (repo_root / "scripts").is_dir()
+        if has_py and shutil.which("ruff"):
+            full.append("ruff check .")
+        if (repo_root / "mypy.ini").is_file() and shutil.which("mypy"):
+            full.append("mypy .")
+        tests_dir = repo_root / "tests"
+        if tests_dir.is_dir() and any(tests_dir.glob("test_*.py")):
+            if shutil.which("pytest") and ((repo_root / "pyproject.toml").is_file() or (repo_root / "pytest.ini").is_file()):
+                full.append("pytest -q")
+            else:
+                full.append('python3 -B -m unittest discover -s tests -p "test_*.py"')
+        if full:
+            source = "auto"
+
+    if (repo_root / "go.mod").is_file() and shutil.which("go"):
+        full.extend(["go vet ./...", "go test ./..."])
+        source = "auto"
+
+    fast, _ = _filter_e2e(fast)
+    full, more_e2e = _filter_e2e(full)
+    for item in more_e2e:
+        if item not in skipped_e2e:
+            skipped_e2e.append(item)
+    return {"source": source, "fast": fast, "full": full, "skippedE2e": skipped_e2e}
+
+
+def run_deterministic_gate(
+    repo_root: Path,
+    plugin_root: Path,
+    gate_cmds: list[str],
+    timeout_sec: int = 120,
+) -> dict[str, Any]:
+    """Execute sp-verify.py + deterministic gate commands, stopping cleanly on first failure."""
+    results: list[dict[str, Any]] = []
+    verify_py = plugin_root / "scripts" / "sp-verify.py"
+
+    if verify_py.is_file():
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-B", str(verify_py), str(repo_root)],
+                capture_output=True, text=True, timeout=min(30, timeout_sec), check=False,
+            )
+            results.append({"cmd": "sp-verify.py", "exitCode": proc.returncode, "passed": proc.returncode == 0})
+            if proc.returncode != 0:
+                tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-3000:]
+                return {"passed": False, "failedCmd": "sp-verify.py", "results": results, "errorTail": tail}
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            results.append({"cmd": "sp-verify.py", "exitCode": -1, "passed": False})
+            return {"passed": False, "failedCmd": "sp-verify.py", "results": results, "errorTail": str(exc)[-3000:]}
+
+    for cmd in gate_cmds:
+        if E2E_SKIP_RE.search(cmd):
+            continue
+        try:
+            proc = subprocess.run(
+                cmd, shell=True, cwd=str(repo_root),
+                capture_output=True, text=True, timeout=timeout_sec, check=False,
+            )
+            results.append({"cmd": cmd, "exitCode": proc.returncode, "passed": proc.returncode == 0})
+            if proc.returncode != 0:
+                tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-3000:]
+                return {"passed": False, "failedCmd": cmd, "results": results, "errorTail": tail}
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            results.append({"cmd": cmd, "exitCode": -1, "passed": False})
+            return {"passed": False, "failedCmd": cmd, "results": results, "errorTail": str(exc)[-3000:]}
+
+    return {"passed": True, "failedCmd": None, "results": results, "errorTail": ""}
+
+
+def inspect_git_state(repo_root: Path) -> dict[str, Any]:
+    """Inspect git branch and working tree cleanliness without modifying state."""
+    try:
+        inside = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--is-inside-work-tree"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        if inside.returncode != 0 or inside.stdout.strip() != "true":
+            return {"isGit": False, "branch": "", "dirtyCount": 0, "dirtyPaths": [], "isProtected": True}
+        br = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        branch = br.stdout.strip() if br.returncode == 0 else ""
+        st = subprocess.run(
+            ["git", "-c", "core.quotePath=false", "-C", str(repo_root), "status", "--porcelain", "-uall"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        lines = [ln for ln in st.stdout.splitlines() if ln.strip()] if st.returncode == 0 else []
+        paths = [ln[3:].split(" -> ")[-1].strip().strip('"') for ln in lines]
+        return {"isGit": True, "branch": branch, "dirtyCount": len(lines), "dirtyPaths": paths, "isProtected": branch in PROTECTED_BRANCHES}
+    except (OSError, subprocess.TimeoutExpired):
+        return {"isGit": False, "branch": "", "dirtyCount": 0, "dirtyPaths": [], "isProtected": True}
+
+
+def unrelated_dirty_paths(git_info: dict[str, Any], plan_rel: str) -> list[str]:
+    """Pre-existing dirty paths other than the plan file (which /sp-plan, /sp-sync, /sp-refactor legitimately write)."""
+    plan = plan_rel.replace("\\", "/").lstrip("./")
+    return [p for p in git_info.get("dirtyPaths", []) if p.replace("\\", "/").lstrip("./") != plan]
+
+
+def maybe_wip_commit(
+    repo_root: Path,
+    stage_id: str,
+    summary: str,
+    auto_commit_mode: str = "auto",
+) -> dict[str, Any]:
+    """Create a local checkpoint commit ONLY on non-main/master branches (never runs git push)."""
+    if auto_commit_mode == "off":
+        return {"status": "skipped", "reason": "auto_commit=off"}
+    git_info = inspect_git_state(repo_root)
+    if not git_info["isGit"]:
+        return {"status": "skipped", "reason": "not a git repo"}
+    branch = git_info["branch"]
+    if git_info["isProtected"]:
+        return {"status": "skipped", "reason": f"protected branch '{branch}' (no auto-commit on main/master)"}
+    if git_info["dirtyCount"] == 0:
+        return {"status": "skipped", "reason": "no changes to commit"}
+
+    clean_summary = " ".join(summary.splitlines()).strip()[:72] or "complete wave"
+    msg = f"wip({stage_id}): {clean_summary}"
+    try:
+        add_p = subprocess.run(["git", "-C", str(repo_root), "add", "-A"], capture_output=True, text=True, timeout=10, check=False)
+        if add_p.returncode != 0:
+            return {"status": "error", "reason": (add_p.stderr or add_p.stdout).strip()[:300]}
+        ci_p = subprocess.run(["git", "-C", str(repo_root), "commit", "-m", msg], capture_output=True, text=True, timeout=15, check=False)
+        if ci_p.returncode != 0:
+            return {"status": "error", "reason": (ci_p.stderr or ci_p.stdout).strip()[:300]}
+        sha_p = subprocess.run(["git", "-C", str(repo_root), "rev-parse", "--short", "HEAD"], capture_output=True, text=True, timeout=5, check=False)
+        return {"status": "committed", "branch": branch, "sha": sha_p.stdout.strip()}
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"status": "error", "reason": str(exc)[:300]}
+
+
+def run_final_prescan(repo_root: Path, plugin_root: Path) -> str:
+    """Gather deterministic pre-scan digest for the final read-only /sp-sync pass."""
+    sections: list[str] = []
+    cmds = [
+        ("sp-verify", [sys.executable, "-B", str(plugin_root / "scripts" / "sp-verify.py"), str(repo_root), "--strict-budgets", "--full-scan"]),
+        ("outline", [sys.executable, "-B", str(plugin_root / "scripts" / "sp-audit-prep.py"), "outline", str(repo_root)]),
+        ("crosscut", [sys.executable, "-B", str(plugin_root / "scripts" / "sp-audit-prep.py"), "crosscut", str(repo_root), "--lens", "all"]),
+        ("dead-code", [sys.executable, "-B", str(plugin_root / "scripts" / "sp-audit-prep.py"), "dead-code", str(repo_root)]),
+        ("git-status", ["git", "-C", str(repo_root), "status", "--short"]),
+    ]
+    for label, argv in cmds:
+        try:
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=45, check=False)
+            out = (proc.stdout or proc.stderr or "").strip()
+            if label == "git-status" and proc.returncode != 0:
+                continue
+            sections.append(f"=== {label} (exit={proc.returncode}) ===\n{out[:1400]}")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            sections.append(f"=== {label} (error) ===\n{exc}")
+    return "\n\n".join(sections)[:6000]
+
+
+def build_stage_prompt(
+    stage: dict[str, Any],
+    repo_root: Path,
+    plan_rel: str,
+    fast_cmds: list[str],
+    full_cmds: list[str],
+) -> str:
+    fast_note = "; ".join(fast_cmds) if fast_cmds else "targeted unit tests for modified files"
+    full_note = "; ".join(full_cmds) if full_cmds else "external gate"
+    repo_files = list_repo_files(repo_root, skip_dirs=SKIP_PARTS)
+    tag_files = [f for f in repo_files if not (set(f.split("/")[:-1]) & set(CTAGS_EXCLUDES))]
+    tags = load_tags(repo_root, files=tag_files)
+    pack = build_context_pack(repo_root, stage["body"], tags=tags, repo_files=repo_files)
+    pack_lines = "\n".join(ln for ln in pack.splitlines() if not ln.startswith("## Context Pack"))
+    needs_map = (
+        not pack
+        or "0 hits" in pack_lines
+        or "unconfirmed" in pack_lines
+        or len(count_stage_files(stage["body"])) >= REPOMAP_MIN_FILES
+    )
+    repomap = ""
+    if needs_map:
+        focus = list(dict.fromkeys(m.group(1) for m in PATH_RE.finditer(stage["body"] + "\n" + pack)))
+        repomap = build_repomap(repo_root, focus, budget=1500, tags=tags, repo_files=repo_files)
+    pack_block = "".join(f"\n\n{b}" for b in (pack, repomap) if b)
+    return (
+        f"Execute ONLY `{stage['id']}` in `{repo_root}`.\n"
+        f"Fast tests only: {fast_note}. Forbidden here (runner runs them after `finish`): full `Gate-Full` ({full_note}), `sp-verify.py`, E2E.\n\n"
+        f"## Stage Spec ({stage['rawHeading']})\n{stage['body']}{pack_block}"
+    )
+
+
+def build_continue_prompt(
+    stage: dict[str, Any],
+    repo_root: Path,
+    plan_rel: str,
+    remaining: str,
+    fast_cmds: list[str],
+) -> str:
+    fast_note = "; ".join(fast_cmds) if fast_cmds else "targeted unit tests for modified files"
+    pack = build_context_pack(repo_root, remaining + "\n" + stage["body"], budget=2000)
+    pack_block = f"\n\n{pack}" if pack else ""
+    return (
+        f"Continue `{stage['id']}` in `{repo_root}` (`Gate: OPEN`, <=15 model turns). A previous worker ran out of budget; its edits are on disk.\n"
+        f"First run `git status --short` and `git diff --stat`, then finish ONLY the remaining work. Do not redo finished edits.\n"
+        f"Remaining: {remaining[:1500]}\n"
+        f"Gate: run ONLY targeted fast tests ({fast_note}); never full Gate-Full or `sp-verify.py`. Do NOT edit `{plan_rel}`; return `needs_user` on a true BLOCKER.\n\n"
+        f"## Stage Spec ({stage['rawHeading']})\n{stage['body']}{pack_block}"
+    )
+
+
+def build_retry_prompt(
+    stage: dict[str, Any],
+    repo_root: Path,
+    plan_rel: str,
+    failed_cmd: str | None,
+    error_tail: str,
+) -> str:
+    return (
+        f"Fix deterministic verification failure after `{stage['id']}` in `{repo_root}` (<=10 turns, batch reads/edits).\n"
+        f"Failed check: `{failed_cmd or 'gate'}`. Do NOT edit `{plan_rel}`.\n"
+        f"Error tail:\n```\n{error_tail}\n```\n"
+        f"Fix the root cause cleanly, verify with the targeted failing command/test only, and report via `finish`."
+    )
+
+
+def build_final_sync_prompt(
+    repo_root: Path,
+    plugin_root: Path,
+    prescan: str,
+    changed_files: list[str] | None = None,
+) -> str:
+    scoped = collect_changed_files(repo_root, changed_files)
+    scoped_block = (
+        "\n".join(f"- `{p}`" for p in scoped)
+        if scoped
+        else "(no tracked changed files detected; audit only files flagged in pre-scan)"
+    )
+    return (
+        f"Run a strict read-only scoped `/sp-sync all` audit in `{repo_root}` after automated wave execution (<=10 turns, 0 re-reads).\n"
+        f"Read `~/.gemini/config/plugins/spec-pipeline/references/verticals.md` (`{plugin_root}/references/verticals.md` resolved without shell) "
+        f"and inspect ONLY the changed files below plus directly affected SSOT spec anchors/tests via batched parallel 300-600L `read_file` calls.\n"
+        f"NEVER scan the entire repository and NEVER read `node_modules/*`.\n\n"
+        f"Changed files ({len(scoped)}):\n{scoped_block}\n\n"
+        f"Pre-scan results:\n{prescan}\n\n"
+        f"Return <=4 KB via `finish`: dense table of any confirmed P0/P1/P2 drifts with verbatim `file:line`, `Observed Risks`, "
+        f"or clean `Checked: N files, 0 drifts` + note that repo is ready for `/sp-ship` (including final browser E2E)."
+    )

@@ -1,0 +1,23 @@
+{
+  "schema": "spec-pipeline-experience-v1",
+  "cards": [
+    {
+      "id": "macos-sandbox",
+      "file": "experience/macos-sandbox.md",
+      "triggers": ["sandbox", "chromium", "headless", "zsh", "mac", "bypass", "playwright"],
+      "summary": "Offline Chromium flags, rg fallback, quoting, scratch-first staging, and Playwright webServer cadence under macOS sandbox."
+    },
+    {
+      "id": "sqlite-wasm-opfs",
+      "file": "experience/sqlite-wasm-opfs.md",
+      "triggers": ["sqlite", "opfs", "wasm", "trigger", "fts", "pragma"],
+      "summary": "OPFS SAHPool vs Incognito fallback, deterministic SQLite UDFs, trusted_schema=0, and trigger checks."
+    },
+    {
+      "id": "php-static",
+      "file": "experience/php-static.md",
+      "triggers": ["php", "wordpress", "wp", "phpstan", "phpcs", "composer", "symfony", "laravel"],
+      "summary": "PHPStan override parity (PHP2439), sandbox --debug --no-progress flag, unused-symbol PHPCS checks, and WordPress runtime guards."
+    }
+  ]
+}

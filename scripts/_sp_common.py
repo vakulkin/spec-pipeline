@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+"""Shared deterministic utilities, SSoT constants, atomic IO, and CommonMark parsers."""
+
+from __future__ import annotations
+
+import fnmatch
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+# SSoT Memory & Cohesion Budgets
+SINGLE_SPEC_CAP = 28672
+SHARD_INDEX_CAP = 6144
+SHARD_FILE_CAP = 16384
+GOD_FILE_LOC_WARN = 800
+MAX_FILE_READ_BYTES = 5 * 1024 * 1024
+
+STATIC_BUDGETS: dict[str, int] = {
+    "AGENTS.md": 8192,
+    "docs/DECISIONS.md": 8192,
+    "docs/PLAN.md": 10240,
+}
+
+CODE_EXTS = (
+    ".php", ".js", ".jsx", ".ts", ".tsx", ".py",
+    ".go", ".rb", ".vue", ".svelte", ".css", ".scss",
+)
+SCAN_EXTS = CODE_EXTS + (".html", ".sql", ".sh")
+
+BASE_SKIP_DIRS = {
+    "vendor", "node_modules", "docs", "dist", "build",
+    ".git", ".hg", ".svn", "venv", ".venv",
+    "target", "coverage", "playwright-report", "test-results",
+    "__pycache__", "out",
+}
+SKIP_CODE_DIRS = BASE_SKIP_DIRS | {"tests", "test", "__tests__"}
+WALK_SKIP_DIRS = BASE_SKIP_DIRS
+
+FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+QUOTED_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    """Write UTF-8 text atomically via sibling temp file and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def safe_read_text(path: Path, max_bytes: int = MAX_FILE_READ_BYTES) -> tuple[str | None, str | None]:
+    """Read UTF-8 text safely with a size cap, returning (content, error_message)."""
+    try:
+        st = path.stat()
+    except OSError as exc:
+        return None, f"cannot stat {path}: {exc}"
+    if st.st_size > max_bytes:
+        return None, f"{path.name} exceeds {max_bytes} byte read cap ({st.st_size} bytes)"
+    try:
+        return path.read_text(encoding="utf-8", errors="replace"), None
+    except OSError as exc:
+        return None, f"cannot read {path}: {exc}"
+
+
+def resolve_repo_root(raw_path: Path) -> Path:
+    """Resolve repository root consistently across all scripts (git or non-git)."""
+    target = raw_path if raw_path.is_dir() else raw_path.parent
+    if not target.is_dir():
+        return target
+    resolved = target.resolve()
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(resolved), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return resolved
+
+    if proc.returncode == 0 and proc.stdout.strip():
+        git_root = Path(proc.stdout.strip()).resolve()
+        has_target = any((resolved / m).exists() for m in ("AGENTS.md", "docs", "spec.html"))
+        has_git = any((git_root / m).exists() for m in ("AGENTS.md", "docs", "spec.html"))
+        if has_git or not has_target:
+            return git_root
+    return resolved
+
+
+def is_prod_code_path(rel_path: str) -> bool:
+    """Return True if rel_path is first-party production code subject to hygiene and crosscut scans."""
+    rel = rel_path.replace("\\", "/").lstrip("./")
+    if not any(rel.endswith(ext) for ext in CODE_EXTS):
+        return False
+    if rel.endswith(".min.js") or rel.endswith(".min.css"):
+        return False
+    parts = rel.split("/")
+    return not any(p in SKIP_CODE_DIRS or p.startswith(".") for p in parts[:-1])
+
+
+def list_prod_files(repo_root: Path, prefix: str = "", is_git: bool | None = None) -> list[tuple[str, Path]]:
+    """List first-party production files respecting .gitignore when inside a git worktree."""
+    norm_prefix = prefix.strip().replace("\\", "/").lstrip("./")
+    candidates: list[tuple[str, Path]] = []
+    used_git = False
+
+    if is_git is not False:
+        try:
+            proc = subprocess.run(
+                [
+                    "git", "-c", "core.quotePath=false", "-C", str(repo_root),
+                    "ls-files", "--cached", "--others", "--exclude-standard", "-z",
+                ],
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0:
+                used_git = True
+                for rel in sorted(set(proc.stdout.decode("utf-8", errors="replace").split("\0"))):
+                    if not rel or not is_prod_code_path(rel):
+                        continue
+                    if norm_prefix and not rel.startswith(norm_prefix):
+                        continue
+                    fp = repo_root / rel
+                    if fp.is_file():
+                        candidates.append((rel, fp))
+        except (OSError, subprocess.TimeoutExpired):
+            used_git = False
+
+    if not used_git:
+        for root, dirnames, filenames in os.walk(repo_root):
+            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_CODE_DIRS and not d.startswith("."))
+            for fname in sorted(filenames):
+                fp = Path(root) / fname
+                rel = str(fp.relative_to(repo_root)).replace("\\", "/")
+                if not is_prod_code_path(rel):
+                    continue
+                if norm_prefix and not rel.startswith(norm_prefix):
+                    continue
+                candidates.append((rel, fp))
+    return candidates
+
+
+LOCKFILE_NAMES = {"package-lock.json", "composer.lock", "pnpm-lock.yaml", "yarn.lock"}
+ARTIFACT_PATTERNS = ("*.lock", "*.min.js", "*.min.css", "*.map", "*.pyc", "*.sqlite*")
+
+
+def _keep_repo_path(rel: str, skip_dirs: set[str]) -> bool:
+    parts = rel.split("/")
+    dirs = parts[:-1]
+    if any(p in skip_dirs or p.startswith(".") for p in dirs):
+        return False
+    parent = "/".join(dirs) + "/"
+    if any("/" in d and (parent.startswith(f"{d}/") or f"/{d}/" in f"/{parent}") for d in skip_dirs):
+        return False
+    name = parts[-1]
+    return name not in LOCKFILE_NAMES and not any(fnmatch.fnmatch(name, pat) for pat in ARTIFACT_PATTERNS)
+
+
+def list_repo_files(repo_root: Path, skip_dirs: set[str] | None = None, is_git: bool | None = None) -> list[str]:
+    """Sorted POSIX relative file paths: git (.gitignore-aware) -> `rg --files` -> os.walk, always defense-in-depth filtered."""
+    skips = set(BASE_SKIP_DIRS if skip_dirs is None else skip_dirs)
+    raw: list[str] | None = None
+    if is_git is not False:
+        try:
+            proc = subprocess.run(
+                ["git", "-c", "core.quotePath=false", "-C", str(repo_root), "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+                capture_output=True, timeout=15, check=False,
+            )
+            if proc.returncode == 0:
+                raw = proc.stdout.decode("utf-8", errors="replace").split("\0")
+        except (OSError, subprocess.TimeoutExpired):
+            raw = None
+    if raw is None and shutil.which("rg"):
+        try:
+            proc = subprocess.run(
+                ["rg", "--files", "--sort", "path"], cwd=str(repo_root), capture_output=True, text=True, timeout=15, check=False
+            )
+            if proc.returncode in (0, 1):
+                raw = proc.stdout.splitlines()
+        except (OSError, subprocess.TimeoutExpired):
+            raw = None
+    if raw is None:
+        raw = []
+        for root, dirnames, filenames in os.walk(repo_root):
+            dirnames[:] = sorted(d for d in dirnames if d not in skips and not d.startswith("."))
+            raw.extend((Path(root) / f).relative_to(repo_root).as_posix() for f in filenames)
+    out = {r.replace("\\", "/").removeprefix("./") for r in raw if r}
+    return sorted(r for r in out if _keep_repo_path(r, skips) and (Path(repo_root) / r).is_file())
+
+
+def strip_fenced_blocks(lines: list[str]) -> list[tuple[int, str]]:
+    """Return (1-based lineno, line) pairs excluding CommonMark backtick/tilde fenced blocks."""
+    out: list[tuple[int, str]] = []
+    open_char: str | None = None
+    open_len = 0
+    for idx, line in enumerate(lines, start=1):
+        m = FENCE_OPEN_RE.match(line)
+        if open_char is None:
+            if m:
+                fence, info = m.group(1), m.group(2)
+                if fence[0] == "`" and "`" in info:
+                    out.append((idx, line))
+                else:
+                    open_char = fence[0]
+                    open_len = len(fence)
+            else:
+                out.append((idx, line))
+        else:
+            if m and m.group(1)[0] == open_char and len(m.group(1)) >= open_len and not m.group(2).strip():
+                open_char = None
+                open_len = 0
+    return out
+
+
+def strip_inline_code(line: str, replacement: str = " ") -> str:
+    """Replace CommonMark single- and multi-backtick code spans safely in O(L) time."""
+    out: list[str] = []
+    n = len(line)
+    i = 0
+    while i < n:
+        if line[i] != "`":
+            out.append(line[i])
+            i += 1
+            continue
+        j = i
+        while j < n and line[j] == "`":
+            j += 1
+        ticks = j - i
+        k = j
+        found = -1
+        while k < n:
+            if line[k] == "`":
+                m = k
+                while m < n and line[m] == "`":
+                    m += 1
+                if (m - k) == ticks:
+                    found = m
+                    break
+                k = m
+            else:
+                k += 1
+        if found != -1:
+            out.append(replacement)
+            i = found
+        else:
+            out.append(line[i:j])
+            i = j
+    return "".join(out)
+
+
+def _ends_with_unescaped_pipe(s: str) -> bool:
+    if not s.endswith("|"):
+        return False
+    bs = 0
+    idx = len(s) - 2
+    while idx >= 0 and s[idx] == "\\":
+        bs += 1
+        idx -= 1
+    return (bs % 2) == 0
+
+
+def split_md_row(line: str) -> list[str]:
+    """Split a Markdown table row into cell texts, preserving multi-backtick spans and escaped pipes."""
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if _ends_with_unescaped_pipe(s):
+        s = s[:-1]
+
+    cells: list[str] = []
+    buf: list[str] = []
+    n = len(s)
+    i = 0
+    code_ticks = 0
+    while i < n:
+        ch = s[i]
+        if code_ticks == 0 and ch == "\\" and i + 1 < n and s[i + 1] in ("|", "\\"):
+            buf.append(s[i : i + 2])
+            i += 2
+            continue
+        if ch == "`":
+            j = i
+            while j < n and s[j] == "`":
+                j += 1
+            run = j - i
+            if code_ticks == 0:
+                code_ticks = run
+            elif run == code_ticks:
+                code_ticks = 0
+            buf.append(s[i:j])
+            i = j
+            continue
+        if ch == "|" and code_ticks == 0:
+            cells.append("".join(buf).strip())
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    cells.append("".join(buf).strip())
+    return cells
+
+
+def check_markdown_tables(rel_path: str, active_lines: list[tuple[int, str]]) -> list[str]:
+    """Validate pipe/column counts for contiguous non-fenced Markdown tables."""
+    errors: list[str] = []
+    blocks: list[list[tuple[int, str]]] = []
+    current: list[tuple[int, str]] = []
+    prev_lineno = -1
+
+    def flush() -> None:
+        nonlocal current
+        if len(current) >= 2:
+            blocks.append(current)
+        current = []
+
+    for lineno, raw in active_lines:
+        if current and lineno != prev_lineno + 1:
+            flush()
+        stripped = raw.strip()
+        if stripped.startswith("|"):
+            if _ends_with_unescaped_pipe(stripped):
+                current.append((lineno, stripped))
+                prev_lineno = lineno
+            elif current:
+                errors.append(f"{rel_path}:{lineno} table row missing closing '|'")
+                current.append((lineno, stripped))
+                prev_lineno = lineno
+            else:
+                flush()
+        else:
+            flush()
+    flush()
+
+    for block in blocks:
+        expected = len(split_md_row(block[0][1]))
+        for lineno, row in block[1:]:
+            got = len(split_md_row(row))
+            if got != expected:
+                errors.append(f"{rel_path}:{lineno} table pipe mismatch (expected {expected}, got {got})")
+    return errors
