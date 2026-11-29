@@ -2482,6 +2482,90 @@ class ContextSignalsAndReadWarningTests(unittest.TestCase):
             fresh = guard.load_state(path, "another prompt")
             self.assertEqual(fresh["reads"], {"file:x.py": [[1, 800, 5]]})
 
+    def test_guard_blocks_bulk_test_edits_after_limit(self) -> None:
+        guard = _load_script("sp_guard_bulk_tests", "sp-guard.py")
+        with tempfile.TemporaryDirectory() as td:
+            ws = [td]
+            state: dict = {"consecutiveFailures": 0, "failedTargets": {}, "editedTestFiles": [], "reads": {}}
+            policy = {"limits": {"maxEditedTestFilesPerTurn": 6}}
+
+            def pre(path: str) -> dict:
+                return guard.handle_pre_tool_use(
+                    {"toolCall": {"name": "edit_file", "args": {"Path": path}}, "workspacePaths": ws},
+                    policy,
+                    state,
+                )
+
+            def post(path: str) -> None:
+                guard.handle_post_tool_use(
+                    {"toolCall": {"name": "edit_file", "args": {"Path": path}}, "workspacePaths": ws},
+                    state,
+                )
+
+            for i in range(6):
+                p = str(Path(td) / "tests" / f"t{i}.test.ts")
+                self.assertEqual(pre(p)["decision"], "allow")
+                post(p)
+
+            # Re-editing an already-edited test file is allowed
+            self.assertEqual(pre(str(Path(td) / "tests" / "t0.test.ts"))["decision"], "allow")
+            # Editing a non-test file is allowed
+            self.assertEqual(pre(str(Path(td) / "src" / "app.ts"))["decision"], "allow")
+            # 7th distinct test file is blocked
+            blocked = pre(str(Path(td) / "tests" / "t6.test.ts"))
+            self.assertEqual(blocked["decision"], "deny")
+            self.assertIn("invoke_subagent", blocked["reason"])
+
+    def test_guard_blocks_repeat_full_test_without_targeted_run(self) -> None:
+        guard = _load_script("sp_guard_full_test", "sp-guard.py")
+        self.assertEqual(guard.detect_test_command_kind("npm run test"), "full")
+        self.assertEqual(guard.detect_test_command_kind("npm run test:unit"), "full")
+        self.assertEqual(guard.detect_test_command_kind("npx vitest run"), "full")
+        self.assertEqual(guard.detect_test_command_kind("npx vitest run tests/a.test.ts"), "targeted")
+        self.assertIsNone(guard.detect_test_command_kind("npm run typecheck"))
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = [td]
+            state: dict = {
+                "consecutiveFailures": 0,
+                "failedTargets": {},
+                "fullTestRuns": 0,
+                "dirtySinceTargetedTest": False,
+                "reads": {},
+            }
+            policy = {"limits": {"maxFullTestRunsWithoutTargeted": 1}}
+
+            def pre_cmd(cmd: str) -> dict:
+                return guard.handle_pre_tool_use(
+                    {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}, "workspacePaths": ws},
+                    policy,
+                    state,
+                )
+
+            def post_cmd(cmd: str, err: str = "") -> None:
+                guard.handle_post_tool_use(
+                    {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}, "workspacePaths": ws, "error": err},
+                    state,
+                )
+
+            # First full test run is allowed (even if it fails)
+            self.assertEqual(pre_cmd("npm run test")["decision"], "allow")
+            post_cmd("npm run test", err="Command exited with code 1")
+            # Edit a file
+            guard.handle_post_tool_use(
+                {"toolCall": {"name": "edit_file", "args": {"Path": str(Path(td) / "src" / "a.ts")}}, "workspacePaths": ws},
+                state,
+            )
+            # Second full test run without targeted test is blocked
+            blocked = pre_cmd("npm run test")
+            self.assertEqual(blocked["decision"], "deny")
+            self.assertIn("vitest run", blocked["reason"])
+            # Targeted test clears dirtySinceTargetedTest
+            self.assertEqual(pre_cmd("npx vitest run tests/a.test.ts")["decision"], "allow")
+            post_cmd("npx vitest run tests/a.test.ts")
+            # Final full test run is now allowed
+            self.assertEqual(pre_cmd("npm run test")["decision"], "allow")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -54,6 +54,8 @@ def load_policy() -> dict[str, Any]:
     """Load guard limits merged with optional $PLUGIN_DATA/guard-policy.json."""
     limits: dict[str, Any] = {
         "maxConsecutiveToolFailures": 2,
+        "maxEditedTestFilesPerTurn": 6,
+        "maxFullTestRunsWithoutTargeted": 1,
         "allowSwarmByDefault": False,
         "swarmOptInTokens": ["/teamwork", "/swarm", "swarm-ok"],
         "requireStopVerifyOnWrite": True,
@@ -70,6 +72,10 @@ def load_policy() -> dict[str, Any]:
         raw_lim = loaded["limits"]
         if isinstance(raw_lim.get("maxConsecutiveToolFailures"), int) and raw_lim["maxConsecutiveToolFailures"] >= 1:
             limits["maxConsecutiveToolFailures"] = raw_lim["maxConsecutiveToolFailures"]
+        if isinstance(raw_lim.get("maxEditedTestFilesPerTurn"), int) and raw_lim["maxEditedTestFilesPerTurn"] >= 0:
+            limits["maxEditedTestFilesPerTurn"] = raw_lim["maxEditedTestFilesPerTurn"]
+        if isinstance(raw_lim.get("maxFullTestRunsWithoutTargeted"), int) and raw_lim["maxFullTestRunsWithoutTargeted"] >= 0:
+            limits["maxFullTestRunsWithoutTargeted"] = raw_lim["maxFullTestRunsWithoutTargeted"]
         if isinstance(raw_lim.get("allowSwarmByDefault"), bool):
             limits["allowSwarmByDefault"] = raw_lim["allowSwarmByDefault"]
         if isinstance(raw_lim.get("requireStopVerifyOnWrite"), bool):
@@ -108,6 +114,9 @@ def load_state(path: Path, last_user_input: str) -> dict[str, Any]:
     st: dict[str, Any] = {
         "consecutiveFailures": 0,
         "failedTargets": {},
+        "editedTestFiles": [],
+        "fullTestRuns": 0,
+        "dirtySinceTargetedTest": False,
         "dirtyWrite": False,
         "lastUserInput": last_user_input,
         "reads": {},
@@ -121,7 +130,12 @@ def load_state(path: Path, last_user_input: str) -> dict[str, Any]:
                     st["reads"] = {str(k): v for k, v in raw_reads.items() if isinstance(v, list)}
                 st["consecutiveFailures"] = int(loaded.get("consecutiveFailures") or 0)
                 st["dirtyWrite"] = bool(loaded.get("dirtyWrite", False))
+                st["fullTestRuns"] = int(loaded.get("fullTestRuns") or 0)
+                st["dirtySinceTargetedTest"] = bool(loaded.get("dirtySinceTargetedTest", False))
                 st["lastUserInput"] = str(loaded.get("lastUserInput") or "")
+                raw_et = loaded.get("editedTestFiles")
+                if isinstance(raw_et, list):
+                    st["editedTestFiles"] = [str(x) for x in raw_et if isinstance(x, str)]
                 raw_ft = loaded.get("failedTargets")
                 if isinstance(raw_ft, dict):
                     st["failedTargets"] = {
@@ -134,6 +148,9 @@ def load_state(path: Path, last_user_input: str) -> dict[str, Any]:
     if st.get("lastUserInput") != last_user_input:  # new user prompt: per-turn state (incl. dirtyWrite) starts clean
         st["consecutiveFailures"] = 0
         st["failedTargets"] = {}
+        st["editedTestFiles"] = []
+        st["fullTestRuns"] = 0
+        st["dirtySinceTargetedTest"] = False
         st["dirtyWrite"] = False
         st["lastUserInput"] = last_user_input
     return st
@@ -307,22 +324,71 @@ def _shell_c_script(rest: list[str]) -> str | None:
     return None
 
 
+TEST_FILE_RE = re.compile(
+    r"(?:^|/)(?:tests?|__tests__)/|\.(?:test|spec)\.[a-zA-Z0-9]+$|(?:^|/)test_[^/]+\.py$",
+    re.IGNORECASE,
+)
+TARGETED_TEST_ARG_RE = re.compile(
+    r"\.(?:test|spec)\.[a-zA-Z0-9]+$|(?:^|/)(?:tests?|__tests__)/.+",
+    re.IGNORECASE,
+)
+
+
+def _is_test_file(target_key: str) -> bool:
+    raw = target_key[5:] if target_key.startswith("file:") else target_key
+    return bool(TEST_FILE_RE.search(raw))
+
+
+def _strip_wrappers(seg: list[str]) -> int:
+    idx = 0
+    while idx < len(seg):
+        word = seg[idx]
+        base = Path(word).name.lower()
+        if "=" in word and not word.startswith("-") and "/" not in word.split("=", 1)[0]:
+            idx += 1
+            continue
+        if base in COMMAND_WRAPPERS:
+            idx += 1
+            while idx < len(seg) and seg[idx].startswith("-"):
+                idx += 1
+            continue
+        break
+    return idx
+
+
+def detect_test_command_kind(cmd: str) -> str | None:
+    """Return 'full' for full-suite test runs, 'targeted' for scoped vitest/test runs, or None."""
+    kind: str | None = None
+    for seg in _split_shell_segments(cmd):
+        idx = _strip_wrappers(seg)
+        if idx >= len(seg):
+            continue
+        bin_name = Path(seg[idx]).name.lower()
+        rest = seg[idx + 1 :]
+        if bin_name in ("npm", "pnpm", "yarn", "bun"):
+            sub = [t for t in rest if not t.startswith("-")]
+            if sub[:2] == ["run", "test"] or sub[:1] == ["test"]:
+                if "--" in rest and any(TARGETED_TEST_ARG_RE.search(t) for t in rest[rest.index("--") + 1 :]):
+                    kind = kind or "targeted"
+                else:
+                    return "full"
+            elif sub[:2] in (["run", "test:unit"], ["run", "test:integration"]):
+                return "full"
+        elif bin_name in ("npx", "vitest"):
+            args = rest[1:] if bin_name == "npx" and rest[:1] == ["vitest"] else (rest if bin_name == "vitest" else [])
+            if args or bin_name == "vitest":
+                non_flags = [t for t in args if not t.startswith("-") and t != "run"]
+                if any(TARGETED_TEST_ARG_RE.search(t) for t in non_flags):
+                    kind = kind or "targeted"
+                else:
+                    return "full"
+    return kind
+
+
 def detect_destructive_git(cmd: str, _depth: int = 0) -> str | None:
     """Return canonical destructive git label if cmd (or a `bash -c` sub-script) contains a destructive git invocation."""
     for seg in _split_shell_segments(cmd):
-        idx = 0
-        while idx < len(seg):
-            word = seg[idx]
-            base = Path(word).name.lower()
-            if "=" in word and not word.startswith("-") and "/" not in word.split("=", 1)[0]:
-                idx += 1
-                continue
-            if base in COMMAND_WRAPPERS:
-                idx += 1
-                while idx < len(seg) and seg[idx].startswith("-"):
-                    idx += 1
-                continue
-            break
+        idx = _strip_wrappers(seg)
         if idx < len(seg) and Path(seg[idx]).name.lower() in SHELL_NAMES:
             inner = _shell_c_script(seg[idx + 1 :])
             if inner and _depth < MAX_SHELL_DEPTH and (label := detect_destructive_git(inner, _depth + 1)):
@@ -393,11 +459,26 @@ def handle_pre_tool_use(payload: dict[str, Any], policy: dict[str, Any], state: 
     limits = policy.get("limits") or {}
 
     if tool_name == "run_command":
-        label = detect_destructive_git(str(args.get("CommandLine") or ""))
+        cmd = str(args.get("CommandLine") or "")
+        label = detect_destructive_git(cmd)
         if label and not is_affirmative_opt_in(last_user, label):
             return {
                 "decision": "deny",
                 "reason": f"Blocked destructive git command ({label}) unless explicitly requested in user prompt.",
+            }
+        max_full = int(limits.get("maxFullTestRunsWithoutTargeted", 1))
+        if (
+            max_full > 0
+            and detect_test_command_kind(cmd) == "full"
+            and int(state.get("fullTestRuns") or 0) >= max_full
+            and bool(state.get("dirtySinceTargetedTest", False))
+        ):
+            return {
+                "decision": "deny",
+                "reason": (
+                    "Full test suite already ran this turn. Verify edits with targeted "
+                    "'npx vitest run <file>' first, then run full 'npm run test' once at the final gate."
+                ),
             }
 
     if tool_name == "swarm" and args.get("action") == "add":
@@ -421,6 +502,16 @@ def handle_pre_tool_use(payload: dict[str, Any], policy: dict[str, Any], state: 
                 "reason": (
                     "Stop-loss triggered after repeated failures. "
                     "Switch to Gate: CLOSED and run a read-only diagnostic check before editing further."
+                ),
+            }
+        max_test_files = int(limits.get("maxEditedTestFilesPerTurn", 6))
+        edited_tests = state.get("editedTestFiles") if isinstance(state.get("editedTestFiles"), list) else []
+        if max_test_files > 0 and _is_test_file(key) and key not in edited_tests and len(edited_tests) >= max_test_files:
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"Bulk test edit limit ({max_test_files} test files per turn) reached in main context. "
+                    "Delegate remaining test updates to invoke_subagent (Model='flash') or run_workflow to avoid context bloat."
                 ),
             }
 
@@ -451,6 +542,13 @@ def handle_post_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict
     if tool_name in ("run_command", "edit_file", "write_file"):
         key = _target_key(tool_name, args, workspaces)
         ft = dict(state.get("failedTargets") or {})
+        if tool_name == "run_command":
+            test_kind = detect_test_command_kind(str(args.get("CommandLine") or ""))
+            if test_kind == "full":
+                state["fullTestRuns"] = int(state.get("fullTestRuns") or 0) + 1
+                state["dirtySinceTargetedTest"] = False
+            elif test_kind == "targeted" and not err:
+                state["dirtySinceTargetedTest"] = False
         if err:
             state["consecutiveFailures"] = int(state.get("consecutiveFailures") or 0) + 1
             ft[key] = int(ft.get(key) or 0) + 1
@@ -459,7 +557,13 @@ def handle_post_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict
             ft.pop(key, None)
             if tool_name in ("edit_file", "write_file") and is_in_workspaces(_extract_file_path(args), workspaces):
                 state["dirtyWrite"] = True
+                state["dirtySinceTargetedTest"] = True
                 _forget_reads(state, args, workspaces)
+                if _is_test_file(key):
+                    edited_tests = list(state.get("editedTestFiles") or [])
+                    if key not in edited_tests:
+                        edited_tests.append(key)
+                        state["editedTestFiles"] = edited_tests
         state["failedTargets"] = ft
 
     return {}

@@ -2,6 +2,8 @@
   "schema": "spec-pipeline-guard-policy",
   "limits": {
     "maxConsecutiveToolFailures": 2,
+    "maxEditedTestFilesPerTurn": 6,
+    "maxFullTestRunsWithoutTargeted": 1,
     "allowSwarmByDefault": false,
     "swarmOptInTokens": [
       "/teamwork",
