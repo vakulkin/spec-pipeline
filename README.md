@@ -1,4 +1,4 @@
-# Spec Pipeline v4.2 — Contract-First Harness
+# Spec Pipeline — Contract-First Harness
 
 Token-disciplined Antigravity plugin: `9` commands, `8` verticals ([verticals.md](references/verticals.md), `<= 2.2 KB`), `/sp-sync` (`Spec`/`UI`/`Code` + `T-Ref`) via read-only `sp-cold-eyes`, wave runner (`scripts/sp-wave-runner.py` via `run_workflow`) with fresh `sp-wave-worker` per stage, compact [rules/AGENTS.md](rules/AGENTS.md) (`<= 1.8 KB`), and `11` zero-dep Python scripts.
 

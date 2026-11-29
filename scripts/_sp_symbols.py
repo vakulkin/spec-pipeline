@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Optional external code-intelligence adapter: universal-ctags (definitions for JS/TS, PHP, Python, Go, Ruby, Java, Rust...).
-
-ast-grep was evaluated and intentionally NOT used: an identifier pattern skips property/member/method names, so
-filtering `rg` hits with it silently drops real usages (false negatives).
-"""
+"""Optional external code-intelligence adapter: universal-ctags (definitions for JS/TS, PHP, Python, Go, Ruby, Java, Rust...)."""
 
 from __future__ import annotations
 

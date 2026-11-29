@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Autonomous stateless wave runner for Spec Pipeline v4.2 (executed via `run_workflow`)."""
+"""Autonomous stateless wave runner for Spec Pipeline (executed via `run_workflow`)."""
 
 from __future__ import annotations
 

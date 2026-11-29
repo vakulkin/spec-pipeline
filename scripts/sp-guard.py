@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic Spec Pipeline v4.2 Safety Governor (PreToolUse / PostToolUse / Stop)."""
+"""Deterministic Spec Pipeline Safety Governor (PreToolUse / PostToolUse / Stop)."""
 
 from __future__ import annotations
 
@@ -110,11 +110,15 @@ def load_state(path: Path, last_user_input: str) -> dict[str, Any]:
         "failedTargets": {},
         "dirtyWrite": False,
         "lastUserInput": last_user_input,
+        "reads": {},
     }
     if path.is_file() and not path.is_symlink():
         try:
             loaded = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
+                raw_reads = loaded.get("reads")
+                if isinstance(raw_reads, dict):  # read log survives new prompts: it tracks the whole conversation
+                    st["reads"] = {str(k): v for k, v in raw_reads.items() if isinstance(v, list)}
                 st["consecutiveFailures"] = int(loaded.get("consecutiveFailures") or 0)
                 st["dirtyWrite"] = bool(loaded.get("dirtyWrite", False))
                 st["lastUserInput"] = str(loaded.get("lastUserInput") or "")
@@ -189,6 +193,78 @@ def _target_key(tool_name: str, args: dict[str, Any], workspaces: list[str] | No
     if tool_name == "run_command":
         return f"run_command:{' '.join(str(args.get('CommandLine') or '').split())[:80]}"
     return tool_name
+
+
+READ_LOG_CAP = 300  # max files tracked per conversation (oldest dropped first)
+READ_CHUNK_LINES = 800  # read_file returns at most this many lines when EndLine is omitted
+
+
+def _abs_file(raw_path: str, workspaces: list[str]) -> Path | None:
+    p = Path(raw_path)
+    if p.is_absolute():
+        return p
+    return Path(workspaces[0]) / p if workspaces else None
+
+
+def _read_span(args: dict[str, Any]) -> tuple[int, int] | None:
+    """(start, end) lines one read_file call returns; None when it cannot be modelled (byte-offset continuation)."""
+    if args.get("ByteOffset"):
+        return None
+    try:
+        start = max(1, int(args.get("StartLine") or 1))
+        end = int(args.get("EndLine") or 0)
+    except (TypeError, ValueError):
+        return None
+    return start, (end if end >= start else start + READ_CHUNK_LINES - 1)
+
+
+def _file_mtime(path: Path | None) -> int | None:
+    try:
+        return path.stat().st_mtime_ns if path else None
+    except OSError:
+        return None
+
+
+def _already_read(state: dict[str, Any], args: dict[str, Any], workspaces: list[str]) -> str | None:
+    """Warning text when the same unchanged line range of a file was already read in this conversation."""
+    span = _read_span(args)
+    raw_p = _extract_file_path(args)
+    if span is None or not raw_p:
+        return None
+    mtime = _file_mtime(_abs_file(raw_p, workspaces))
+    if mtime is None:
+        return None
+    for start, end, seen_mtime in (state.get("reads") or {}).get(_target_key("read_file", args, workspaces), []):
+        if seen_mtime == mtime and start <= span[0] and end >= span[1]:
+            return (
+                f"Already read in this conversation (lines {start}-{end}, file unchanged since). "
+                "Reuse that content instead of re-reading; re-read only if it is no longer in your context."
+            )
+    return None
+
+
+def _record_read(state: dict[str, Any], args: dict[str, Any], workspaces: list[str]) -> None:
+    span = _read_span(args)
+    raw_p = _extract_file_path(args)
+    if span is None or not raw_p:
+        return
+    mtime = _file_mtime(_abs_file(raw_p, workspaces))
+    if mtime is None:
+        return
+    key = _target_key("read_file", args, workspaces)
+    reads = dict(state.get("reads") or {})
+    spans = [s for s in reads.pop(key, []) if len(s) == 3 and s[2] == mtime]
+    spans.append([span[0], span[1], mtime])
+    reads[key] = spans[-20:]  # re-inserted last = most recent; per-file history bounded
+    while len(reads) > READ_LOG_CAP:
+        reads.pop(next(iter(reads)))
+    state["reads"] = reads
+
+
+def _forget_reads(state: dict[str, Any], args: dict[str, Any], workspaces: list[str]) -> None:
+    reads = dict(state.get("reads") or {})
+    if reads.pop(_target_key("read_file", args, workspaces), None) is not None:
+        state["reads"] = reads
 
 
 def _split_shell_segments(cmd: str) -> list[list[str]]:
@@ -348,6 +424,11 @@ def handle_pre_tool_use(payload: dict[str, Any], policy: dict[str, Any], state: 
                 ),
             }
 
+    if tool_name == "read_file":  # advisory only: never blocks, the warning rides on `allow`
+        warning = _already_read(state, args, [str(w) for w in (payload.get("workspacePaths") or []) if w])
+        if warning:
+            return {"decision": "allow", "reason": warning}
+
     return {"decision": "allow"}
 
 
@@ -364,6 +445,7 @@ def handle_post_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict
             ft = dict(state.get("failedTargets") or {})
             ft.pop(_target_key(tool_name, args, workspaces), None)
             state["failedTargets"] = ft
+            _record_read(state, args, workspaces)
         return {}
 
     if tool_name in ("run_command", "edit_file", "write_file"):
@@ -377,6 +459,7 @@ def handle_post_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict
             ft.pop(key, None)
             if tool_name in ("edit_file", "write_file") and is_in_workspaces(_extract_file_path(args), workspaces):
                 state["dirtyWrite"] = True
+                _forget_reads(state, args, workspaces)
         state["failedTargets"] = ft
 
     return {}

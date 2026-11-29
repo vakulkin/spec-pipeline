@@ -5,7 +5,7 @@ description: 7-point pre-release gate, secret/dead-code scan, rollback plan, and
 
 # /sp-ship [scope]
 
-1. **Resolve Scope (`Gate: CLOSED`)**: Run `python3 -B ~/.gemini/config/plugins/spec-pipeline/scripts/sp-verify.py <repo_root> --strict-budgets --full-scan`, `sp-audit-prep.py crosscut <repo_root> --lens sec`, and `sp-audit-prep.py dead-code <repo_root>`. In git repos, inspect `git status --short --branch` and `git diff HEAD` + untracked (`@{upstream}..HEAD` / `HEAD~1..HEAD` fallback if clean).
+1. **Resolve Scope (`Gate: CLOSED`)**: Run `python3 -B ~/.gemini/config/plugins/spec-pipeline/scripts/sp-verify.py <repo_root> --strict-budgets --full-scan`, `python3 -B ~/.gemini/config/plugins/spec-pipeline/scripts/sp-audit-prep.py crosscut <repo_root> --lens sec`, and `python3 -B ~/.gemini/config/plugins/spec-pipeline/scripts/sp-audit-prep.py dead-code <repo_root>`. In git repos, inspect `git status --short --branch` and `git diff HEAD` + untracked (`@{upstream}..HEAD` / `HEAD~1..HEAD` fallback if clean).
 2. **7-Point Release Gate (All 8 Verticals)**:
    1. **Spec / UI / Code Parity & Present-State Docs**: Zero silent drift against SSOT (`docs/SPEC.md`, `docs/specs/*.md`, `spec.html`, `docs/DECISIONS.md`); `AGENTS.md`, `README.md`, and Spec docs describe current state affirmatively.
    2. **Backward Compatibility & Rollout Safety (`DAT`/`DOM`)**: Keys, caches, schemas, migrations, payloads, and `INV`/SSoT bounds hold.

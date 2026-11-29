@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic Spec Pipeline v4.2 repository memory, contract, cohesion & diff-hygiene verifier."""
+"""Deterministic Spec Pipeline repository memory, contract, cohesion & diff-hygiene verifier."""
 
 from __future__ import annotations
 
@@ -399,10 +399,6 @@ def verify_repository(raw_input: Path, strict_budgets: bool, full_scan: bool = F
             if size > cap:
                 failures.append(f"{rel_path} exceeds budget ({size} > {cap} bytes)")
 
-    if (repo_root / "docs" / "PROGRESS.md").exists():
-        msg = "deprecated docs/PROGRESS.md still present"
-        (failures if strict_budgets else warnings).append(msg)
-
     target_files: list[tuple[str, Path]] = []
     agents_file = repo_root / "AGENTS.md"
     if agents_file.is_file():
@@ -494,9 +490,9 @@ def verify_repository(raw_input: Path, strict_budgets: bool, full_scan: bool = F
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Verify Spec Pipeline v4.2 repo memory, cohesion & hygiene.")
+    parser = argparse.ArgumentParser(description="Verify Spec Pipeline repo memory, cohesion & hygiene.")
     parser.add_argument("repo_root", nargs="?", default=".", help="Target repository root or subpath")
-    parser.add_argument("--strict-budgets", action="store_true", help="Fail on deprecated docs/PROGRESS.md in addition to all memory budget caps")
+    parser.add_argument("--strict-budgets", action="store_true", help="Strict mode used by release and wave gates (memory budget caps always fail)")
     parser.add_argument("--full-scan", action="store_true", help="Scan all production files for code hygiene even on a clean git tree")
     args = parser.parse_args()
     code, lines_out = verify_repository(Path(args.repo_root), args.strict_budgets, full_scan=args.full_scan)

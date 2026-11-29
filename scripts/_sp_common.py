@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import fnmatch
+import functools
 import json
 import os
 import re
@@ -21,6 +22,20 @@ SHARD_INDEX_CAP = 6144
 SHARD_FILE_CAP = 16384
 GOD_FILE_LOC_WARN = 800
 MAX_FILE_READ_BYTES = 5 * 1024 * 1024
+TIMEOUT_FILES_PER_STEP = 400  # repo size at which external-tool timeouts start to grow
+TIMEOUT_MAX_FACTOR = 6.0
+
+
+def scaled_timeout(base_sec: int, repo_root: Path) -> int:
+    """Timeout for external analyzers that grows with repo size: base x clamp(files / 400, 1, 6)."""
+    files = _repo_file_count(str(repo_root))
+    return int(base_sec * min(TIMEOUT_MAX_FACTOR, max(1.0, files / TIMEOUT_FILES_PER_STEP)))
+
+
+@functools.lru_cache(maxsize=8)
+def _repo_file_count(repo_root: str) -> int:
+    return len(list_repo_files(Path(repo_root)))
+
 
 STATIC_BUDGETS: dict[str, int] = {
     "AGENTS.md": 8192,

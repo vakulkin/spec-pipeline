@@ -1,5 +1,5 @@
 {
-  "schema": "spec-pipeline-guard-policy-v3",
+  "schema": "spec-pipeline-guard-policy",
   "limits": {
     "maxConsecutiveToolFailures": 2,
     "allowSwarmByDefault": false,

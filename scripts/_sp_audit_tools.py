@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from _sp_common import KNIP_CONFIG_NAMES, has_files_with_ext, needs_phpstan_debug_retry, resolve_ts_configs, safe_read_text
+from _sp_common import KNIP_CONFIG_NAMES, has_files_with_ext, needs_phpstan_debug_retry, resolve_ts_configs, safe_read_text, scaled_timeout
 
 DEFAULT_IGNORES = (
     "**/node_modules/**",
@@ -88,7 +88,7 @@ def run_jscpd(repo_root: Path, prefix: str = "", only_files: set[str] | None = N
             str(target),
         ]
         try:
-            proc = subprocess.run(cmd, cwd=str(repo_root), capture_output=True, text=True, timeout=25, check=False)
+            proc = subprocess.run(cmd, cwd=str(repo_root), capture_output=True, text=True, timeout=scaled_timeout(25, repo_root), check=False)
         except (OSError, subprocess.TimeoutExpired) as exc:
             return {"tool": "jscpd", "status": "ERROR", "reason": str(exc)}
         report_file = Path(td) / "jscpd-report.json"
@@ -153,7 +153,7 @@ def run_gitleaks(repo_root: Path, prefix: str = "", only_files: set[str] | None 
             "--redact",
         ]
         try:
-            proc = subprocess.run(cmd, cwd=str(repo_root), capture_output=True, text=True, timeout=25, check=False)
+            proc = subprocess.run(cmd, cwd=str(repo_root), capture_output=True, text=True, timeout=scaled_timeout(25, repo_root), check=False)
             if proc.returncode != 0 and not report_file.is_file():
                 cmd = [
                     exe,
@@ -167,7 +167,7 @@ def run_gitleaks(repo_root: Path, prefix: str = "", only_files: set[str] | None 
                     "--no-banner",
                     "--redact",
                 ]
-                proc = subprocess.run(cmd, cwd=str(repo_root), capture_output=True, text=True, timeout=25, check=False)
+                proc = subprocess.run(cmd, cwd=str(repo_root), capture_output=True, text=True, timeout=scaled_timeout(25, repo_root), check=False)
         except (OSError, subprocess.TimeoutExpired) as exc:
             return {"tool": "gitleaks", "status": "ERROR", "reason": str(exc)}
 
@@ -255,7 +255,7 @@ def run_semgrep(repo_root: Path, prefix: str, rules_path: Path, only_files: set[
             cmd += ["--exclude", ex]
         cmd += targets
         try:
-            proc = subprocess.run(cmd, cwd=str(repo_root), env=env, capture_output=True, text=True, timeout=45, check=False)
+            proc = subprocess.run(cmd, cwd=str(repo_root), env=env, capture_output=True, text=True, timeout=scaled_timeout(45, repo_root), check=False)
         except (OSError, subprocess.TimeoutExpired) as exc:
             return {"tool": "semgrep", "status": "ERROR", "reason": str(exc)}
     if not proc.stdout.strip():
@@ -340,9 +340,9 @@ def _php_dead_code_cmds(repo_root: Path) -> list[tuple[str, list[str]]]:
 
 def _run_analyzer(name: str, argv: list[str], repo_root: Path) -> subprocess.CompletedProcess[str]:
     """Run one analyzer; retry phpstan once with `--debug` on sandbox worker/socket failures."""
-    proc = subprocess.run(argv, cwd=str(repo_root), capture_output=True, text=True, timeout=45, check=False)
+    proc = subprocess.run(argv, cwd=str(repo_root), capture_output=True, text=True, timeout=scaled_timeout(45, repo_root), check=False)
     if proc.returncode != 0 and needs_phpstan_debug_retry(argv, proc.stdout + "\n" + proc.stderr, name):
-        proc = subprocess.run([*argv, "--debug"], cwd=str(repo_root), capture_output=True, text=True, timeout=45, check=False)
+        proc = subprocess.run([*argv, "--debug"], cwd=str(repo_root), capture_output=True, text=True, timeout=scaled_timeout(45, repo_root), check=False)
     return proc
 
 

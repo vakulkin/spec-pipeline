@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-dependency regression test suite for Spec Pipeline v4.1 scripts and plugin contracts."""
+"""Zero-dependency regression test suite for Spec Pipeline scripts and plugin contracts."""
 
 from __future__ import annotations
 
@@ -2024,7 +2024,7 @@ class Stage3GuardVerifyAndRulesTests(unittest.TestCase):
 
     def test_hooks_json_matchers_cover_only_handled_tools(self) -> None:
         hooks = json.loads((PLUGIN_ROOT / "hooks.json").read_text(encoding="utf-8"))["sp-governor"]
-        self.assertEqual(hooks["PreToolUse"][0]["matcher"], "run_command|edit_file|write_file|swarm")
+        self.assertEqual(hooks["PreToolUse"][0]["matcher"], "run_command|edit_file|write_file|read_file|swarm")
         self.assertEqual(hooks["PostToolUse"][0]["matcher"], "run_command|edit_file|write_file|read_file")
         for event in ("PreToolUse", "PostToolUse"):
             self.assertNotIn("invoke_subagent", hooks[event][0]["matcher"])
@@ -2387,6 +2387,100 @@ class Stage4WaveRunnerParityTests(unittest.TestCase):
         sync_md = (PLUGIN_ROOT / "skills" / "sp-sync" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("run_workflow", sync_md)
         self.assertIn("sp-wave-runner.py", sync_md)
+
+
+class ContextSignalsAndReadWarningTests(unittest.TestCase):
+    def test_focus_files_and_confidence_levels(self) -> None:
+        from _sp_context import build_context_pack
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "src").mkdir()
+            (repo / "src" / "Bar.vue").write_text("<template/>\n" * 5, encoding="utf-8")
+            (repo / "src" / "other.ts").write_text("export const zzzUnrelated = 1\n", encoding="utf-8")
+            focused = build_context_pack(repo, "it jumps", focus_files=["src/Bar.vue", "/outside/x.ts"], report_confidence=True)
+            self.assertIn("Files focused by the user", focused)
+            self.assertIn("`src/Bar.vue` (5 L)", focused)
+            self.assertNotIn("/outside/x.ts", focused)
+            self.assertIn("Confidence: CONFIDENT.", focused)
+            none = build_context_pack(repo, "qwertyuiop asdfghjkl", report_confidence=True)
+            self.assertIn("Confidence: NONE.", none)
+            self.assertIn("Ask the user for one hint", none)
+            self.assertEqual(build_context_pack(repo, "", report_confidence=True), "")
+
+    def test_plain_word_commonness_is_relative_to_repo_size(self) -> None:
+        from _sp_context import _rank_plain_files
+
+        files = [f"src/f{i}.ts" for i in range(100)]
+        common = {"widget": [(f, 1, "widget") for f in files[:40]]}  # 40% of files: ignored
+        rare = {"widget": [(f, 1, "widget") for f in files[:5]]}  # 5% of files: ranked
+        self.assertEqual(_rank_plain_files(["widget"], common, files), [])
+        self.assertEqual(len(_rank_plain_files(["widget"], rare, files)), 5)
+        tiny = [f"src/f{i}.ts" for i in range(4)]
+        self.assertTrue(_rank_plain_files(["widget"], {"widget": [(f, 1, "widget") for f in tiny[:3]]}, tiny))
+
+    def test_context_cli_no_confidence_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "a.ts").write_text("export const alphaThing = 1\n", encoding="utf-8")
+            with_conf = run_script("sp-context.py", [str(repo), "--no-git", "--text", "`alphaThing`"])
+            without = run_script("sp-context.py", [str(repo), "--no-git", "--no-confidence", "--text", "`alphaThing`"])
+            self.assertIn("Confidence:", with_conf.stdout)
+            self.assertNotIn("Confidence:", without.stdout)
+            self.assertIn("alphaThing", without.stdout)
+
+    def test_non_latin_keywords_are_skipped(self) -> None:
+        from _sp_context import build_context_pack, extract_keywords, extract_plain_words
+
+        self.assertEqual(extract_keywords("Проверь `таблица`, `кнопка` и `FloatingSelectionBar`."), ["FloatingSelectionBar"])
+        self.assertEqual(extract_plain_words("таблица прыгает selection"), ["selection"])
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "a.ts").write_text("// таблица\nexport const selectionBar = 1\n", encoding="utf-8")
+            pack = build_context_pack(repo, "таблица прыгает", extra_keywords=["таблица", "selectionBar"])
+            self.assertNotIn("таблица", pack)
+            self.assertIn("selectionBar", pack)
+
+    def test_word_boundary_match(self) -> None:
+        from _sp_context import _match
+
+        self.assertTrue(_match("useUser", "const a = useUser()"))
+        self.assertFalse(_match("useUser", "const a = useUserStore()"))
+        self.assertTrue(_match("src/a.ts", "import x from 'src/a.ts'"))
+
+    def test_guard_warns_on_unchanged_reread_without_blocking(self) -> None:
+        guard = _load_script("sp_guard_reread", "sp-guard.py")
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "a.txt"
+            f.write_text("x\n" * 2000, encoding="utf-8")
+            ws = [td]
+            state: dict = {"consecutiveFailures": 0, "failedTargets": {}, "dirtyWrite": False, "reads": {}}
+
+            def pre(args: dict) -> dict:
+                return guard.handle_pre_tool_use({"toolCall": {"name": "read_file", "args": args}, "workspacePaths": ws}, {}, state)
+
+            def post(name: str, args: dict) -> None:
+                guard.handle_post_tool_use({"toolCall": {"name": name, "args": args}, "workspacePaths": ws}, state)
+
+            whole = {"Path": str(f)}
+            self.assertEqual(pre(whole), {"decision": "allow"})
+            post("read_file", whole)
+            warned = pre(whole)
+            self.assertEqual(warned["decision"], "allow")
+            self.assertIn("Already read", warned["reason"])
+            self.assertIn("reason", pre({"Path": str(f), "StartLine": 10, "EndLine": 50}))
+            self.assertNotIn("reason", pre({"Path": str(f), "StartLine": 900, "EndLine": 950}))
+            self.assertNotIn("reason", pre({"Path": str(f), "ByteOffset": 100}))
+            post("edit_file", whole)
+            self.assertNotIn("reason", pre(whole))
+
+    def test_guard_read_log_survives_new_prompt(self) -> None:
+        guard = _load_script("sp_guard_reread_state", "sp-guard.py")
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "state.json"
+            path.write_text(json.dumps({"lastUserInput": "a", "reads": {"file:x.py": [[1, 800, 5]]}}), encoding="utf-8")
+            fresh = guard.load_state(path, "another prompt")
+            self.assertEqual(fresh["reads"], {"file:x.py": [[1, 800, 5]]})
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-# Engineering Standards (Spec Pipeline v4.2)
+# Engineering Standards (Spec Pipeline)
 
 1. **Status**: Start `/sp-*` replies with `Mode: /sp-<cmd> · Tier: QUICK|SLICE|FULL|LENS · Gate: CLOSED|OPEN` (add `· Progress: LOCKED k/N` or `· ACTIVE: QXX` only when active). `<repo_root>` = `git -C <dir> rev-parse --show-toplevel` or target dir.
 2. **Tiers & Gates**: `QUICK` (`<=3` files, 0 contract changes) skips `PLAN.md`/ADRs. `SLICE`/`FULL`: vertical stages, `<=800 LOC`/prod file (extract helper first). `CLOSED` = read-only + `<artifactDir>/scratch/`; `/sp-blueprint`, `/sp-plan`, `/sp-build` open at 0 `BLOCKER`s; read-first commands open on `apply`, close on finish.

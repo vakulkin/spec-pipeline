@@ -7,7 +7,7 @@ description: Write/update Contract-Only SSOT spec (docs/SPEC.md, shards, spec.ht
 
 1. **Gate Check**: Resolve `BLOCKER`s via Question Ledger (`Gate: CLOSED`) first, then enter `Gate: OPEN`.
 2. **Write Contract-Only SSOT**:
-   - **Affirmative Current State**: State affirmatively what the system IS and DOES now; purge debate history, diff disclaimers, and deleted-feature echoes (`NG-###` strictly for permanent boundaries).
+   - **Affirmative Current State**: State affirmatively what the system IS and DOES now; purge debate history, diff disclaimers, and deleted-feature echoes (`NG-###` strictly for permanent boundaries; the only exception is one `[RETIRED]` line per deleted ID so IDs are never reused).
    - Plain Contract Style: Active voice with explicit subject, strict modals only (must, must not, can, or If X, Y — never should/might/could/ideally), one canonical term per entity, <= 25 words per claim.
    - Shard `docs/SPEC.md` into index (`<= 6 KB`) + `docs/specs/<domain>.md` (`<= 16 KB` each) if `> 28 KB` (auto-shard at `> 20 KB` / `>= 4` domains).
    - Split rules into atomic claims (`1 line = 1 claim`); assign monotonic IDs (`BR`, `UI`, `DB`, `API`, `INV`, `NG`, `SEC`), mark retired IDs `[RETIRED]`, add testable `Acceptance:` covering applicable verticals + `[UNIT]`/`[INT]`/`[E2E]`, and enforce `1 fact = 1 place` (optional anchors: `// @spec ID`, `data-spec="ID"`).

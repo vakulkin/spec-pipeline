@@ -2,7 +2,7 @@
   "sp-governor": {
     "PreToolUse": [
       {
-        "matcher": "run_command|edit_file|write_file|swarm",
+        "matcher": "run_command|edit_file|write_file|read_file|swarm",
         "hooks": [
           {
             "type": "command",

@@ -5,7 +5,7 @@ description: Extract requirements & forks (R/Q ledgers) or run an 8-vertical edg
 
 # /sp-discover [scope]
 
-1. **Pre-Scan (`Gate: CLOSED`)**: Inspect `[scope]` (`research` if `> 8` files or `> 4k` LOC). Never ask what code or user input already settles.
+1. **Pre-Scan (`Gate: CLOSED`)**: Run `python3 -B ~/.gemini/config/plugins/spec-pipeline/scripts/sp-context.py <repo_root> --no-confidence --focus "<open/attached files>" --text "<scope>"` and `python3 -B ~/.gemini/config/plugins/spec-pipeline/scripts/sp-audit-prep.py outline <repo_root>` first, then inspect `[scope]` (`research` if `> 8` files or `> 4k` LOC). Never ask what code or user input already settles.
 2. **Pick Mode**:
    - **Full Discovery** (new feature, broad audit, raw notes): output **2-Line Context Header** (`Core Goal`, `Launch Platform & Stack`) + compact **Extraction Ledger (`R01..RNN`)** (`ID | Axis / Area | Requirement / Repo Fact | Source | Status`; `<= 12 words/row` for `CLEAR` facts; expand only `NEEDS GRILL`, contradictions, and `NON-GOAL`) covering `Entity`, `Flow`, `Rule / Feature`, and `Non-Goal` (`CLEAR / NEEDS GRILL / NON-GOAL`), flagging `DUPLICATE` / SSoT contradictions early.
    - **Focused 8-Vertical Edge-Case Grill**: read `~/.gemini/config/plugins/spec-pipeline/references/verticals.md` and scan applicable verticals (`DOM`, `UI`, `INT`, `DAT`, `ARC`, `PERF`, `SEC`, `TST`, auto-pruning `N/A`) without speculative scope.

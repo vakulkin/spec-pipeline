@@ -7,6 +7,7 @@ sure it is (definition found / usage only / 0 hits) so agents know when a quick 
 
 from __future__ import annotations
 
+import math
 import re
 import shutil
 import subprocess
@@ -59,13 +60,18 @@ def extract_path_focus(text: str) -> dict[str, list[str]]:
     return out
 
 
+def _is_latin(tok: str) -> bool:
+    """True when token is ASCII-only and contains at least one Latin letter (skips Cyrillic/non-Latin words)."""
+    return tok.isascii() and any("A" <= ch <= "Z" or "a" <= ch <= "z" for ch in tok)
+
+
 def extract_keywords(text: str, limit: int = MAX_KEYWORDS) -> list[str]:
     """Search anchors in priority order: paths, backticked tokens, CamelCase/snake_case, spec IDs."""
     found: list[str] = []
 
     def add(tok: str) -> None:
         tok = tok.strip().strip("`'\"()[],;:")
-        if len(tok) < 4 or tok in STOP or tok in found or " " in tok or tok.startswith("-"):
+        if len(tok) < 4 or tok in STOP or tok in found or " " in tok or tok.startswith("-") or not _is_latin(tok):
             return
         found.append(tok)
 
@@ -79,6 +85,42 @@ def extract_keywords(text: str, limit: int = MAX_KEYWORDS) -> list[str]:
     for m in IDENT_RE.finditer(text):
         add(m.group(1))
     return found[:limit]
+
+
+NL_WORD_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9]{5,}\b")
+NL_STOP = {
+    "should", "would", "could", "because", "though", "through", "about", "after", "before", "where", "which", "there",
+    "their", "other", "another", "something", "nothing", "everything", "doesn", "didn", "wasn", "isn", "working", "works",
+    "still", "maybe", "again", "please", "change", "changes", "changed", "reload", "problem", "issue", "button", "click",
+}
+NL_MIN_KEYWORDS = 2
+NL_MAX_WORDS = 6
+PLAIN_MAX_FILE_SHARE = 0.25  # plain word is "too common" when it appears in > 25% of repo files
+PLAIN_MIN_FILES = 3  # ...but never below this many files (tiny repos)
+PLAIN_TOP_FILES = 5
+
+
+def extract_plain_words(text: str, limit: int = NL_MAX_WORDS) -> list[str]:
+    """Fallback anchors for prose-only text: distinct lowercase words >= 6 chars (identifier-free symptom descriptions)."""
+    found: list[str] = []
+    for m in NL_WORD_RE.finditer(text):
+        w = m.group(0).lower()
+        if w not in NL_STOP and w not in STOP and w not in found:
+            found.append(w)
+    return found[:limit]
+
+
+def _match(needle: str, hay: str) -> bool:
+    """Substring match with identifier word boundaries (`useUser` must not match `useUserStore`)."""
+    start = hay.find(needle)
+    while start != -1:
+        end = start + len(needle)
+        left_ok = not (needle[0].isalnum() or needle[0] == "_") or start == 0 or not (hay[start - 1].isalnum() or hay[start - 1] == "_")
+        right_ok = not (needle[-1].isalnum() or needle[-1] == "_") or end == len(hay) or not (hay[end].isalnum() or hay[end] == "_")
+        if left_ok and right_ok:
+            return True
+        start = hay.find(needle, start + 1)
+    return False
 
 
 Hit = tuple[str, int, str]  # (relative path, line, line text)
@@ -108,7 +150,7 @@ def _rg_batch(repo: Path, kws: list[str], ignore_case: bool = False) -> dict[str
                 continue
             hay = parts[2].lower() if ignore_case else parts[2]
             for kw, needle in needles:
-                if needle in hay and len(out[kw]) < MAX_HIT_LINES:
+                if len(out[kw]) < MAX_HIT_LINES and _match(needle, hay):
                     out[kw].append((parts[0].removeprefix("./"), int(parts[1]), parts[2][:200]))
     return out
 
@@ -129,7 +171,7 @@ def _py_hits(
         for i, ln in enumerate(lines, 1):
             hay = ln.lower() if ignore_case else ln
             for k, needle in needles:
-                if len(out[k]) < MAX_HIT_LINES and needle in hay:
+                if len(out[k]) < MAX_HIT_LINES and _match(needle, hay):
                     out[k].append((rel, i, ln[:200]))
     return out
 
@@ -223,6 +265,58 @@ def _describe(
     return f"- `{kw}` [{counts}{capped}]{ci}: " + "; ".join(parts)
 
 
+def _rank_plain_files(words: list[str], hits_map: dict[str, list[Hit]], repo_files: list[str], top: int = PLAIN_TOP_FILES) -> list[tuple[str, float]]:
+    """IDF-style ranking relative to repo size: rarer words weigh more; words in > share of files are ignored; name match = 2x."""
+    n = max(1, len(repo_files))
+    limit = max(PLAIN_MIN_FILES, PLAIN_MAX_FILE_SHARE * n)
+    scores: dict[str, float] = {}
+    for w in words:
+        by_hits = {h[0] for h in hits_map.get(w, [])}
+        by_name = {f for f in repo_files if w in f.rsplit("/", 1)[-1].lower() and _kind(f) == "src"}
+        df = len(by_hits | by_name)
+        if df == 0 or df > limit:
+            continue
+        idf = math.log(1 + n / df)
+        for f in by_hits:
+            scores[f] = scores.get(f, 0.0) + idf * (1.0 if _kind(f) == "src" else 0.4)
+        for f in by_name:
+            scores[f] = scores.get(f, 0.0) + 2 * idf
+    return sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))[:top]
+
+
+def _git_changed(repo: Path, limit: int = 8) -> list[str]:
+    """Working-tree changes (`git status --porcelain`): modified/untracked first-party files, source before tests/docs."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "status", "--porcelain", "-uall"], capture_output=True, text=True, timeout=5, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if proc.returncode != 0:
+        return []
+    paths: list[str] = []
+    for ln in proc.stdout.splitlines():
+        rel = ln[3:].split(" -> ")[-1].strip().strip('"')
+        if rel and not any(part in SKIP_PARTS for part in rel.split("/")) and (repo / rel).is_file():
+            paths.append(rel)
+    paths.sort(key=lambda p: (_kind(p) != "src", p))
+    return paths[:limit]
+
+
+def _normalize_focus(repo: Path, focus_files: list[str]) -> list[str]:
+    """User-open/attached files -> existing repo-relative paths (absolute inputs outside the repo are dropped)."""
+    out: list[str] = []
+    for raw in focus_files:
+        p = Path(raw)
+        try:
+            rel = p.resolve().relative_to(repo.resolve()).as_posix() if p.is_absolute() else p.as_posix()
+        except ValueError:
+            continue
+        if (repo / rel).is_file() and rel not in out:
+            out.append(rel)
+    return out
+
+
 def build_context_pack(
     repo: Path,
     text: str,
@@ -230,11 +324,19 @@ def build_context_pack(
     budget: int = 3500,
     tags: list[dict] | None = None,
     repo_files: list[str] | None = None,
+    focus_files: list[str] | None = None,
+    git_signals: bool = False,
+    report_confidence: bool = False,
 ) -> str:
-    """Return a ranked pointer map (<= budget chars, whole lines only)."""
+    """Return a ranked pointer map (<= budget chars, whole lines only).
+
+    Signals by strength: user-focused files (open/attached) > explicit keywords > working-tree changes > prose words.
+    With `report_confidence`, the pack ends with `Confidence: CONFIDENT|WEAK|NONE` so callers ask for a hint instead of widening."""
     focus = extract_path_focus(text)
     clean_kws: list[str] = []
     for kw in (extra_keywords or []) + extract_keywords(text):
+        if not _is_latin(kw):
+            continue
         pl = split_path_line(kw)
         if pl:  # never send `path:line` to `rg -F`; keep the range as stage focus instead
             ranges = focus.setdefault(pl[0], [])
@@ -243,7 +345,15 @@ def build_context_pack(
             kw = pl[0]
         clean_kws.append(kw)
     kws = list(dict.fromkeys(clean_kws))[:MAX_KEYWORDS]
-    if not kws:
+    plain: set[str] = set()
+    if len(kws) < NL_MIN_KEYWORDS:  # prose-only symptom: add rare plain words as weak anchors
+        for w in extract_plain_words(text):
+            if w not in kws:
+                kws.append(w)
+                plain.add(w)
+    focused = _normalize_focus(repo, focus_files or [])
+    changed = _git_changed(repo) if git_signals else []
+    if not kws and not focused and not changed:
         return ""
     if repo_files is None:
         repo_files = list_repo_files(repo, skip_dirs=SKIP_PARTS)
@@ -276,11 +386,22 @@ def build_context_pack(
     new_paths = [s.split("`")[1] for s in stage_files if s.endswith("(new file to create)")]
     for kw in search_kws:
         hits, ci = hits_map[kw], kw in ci_kws
+        if kw in plain:
+            continue  # prose words are ranked together below (size-relative IDF), not described one by one
         sf = _stem_file(repo_files, kw)
         if not hits and not sf and kw not in tags_by_name and any(kw in p for p in new_paths):
             continue  # fragment of a path the stage creates: absence is expected, not a gap
         lines.append(_describe(kw, hits, ci, sf, _loc(repo / sf) if sf else 0, tags_by_name.get(kw)))
+    if plain:
+        ranked = _rank_plain_files([w for w in search_kws if w in plain], hits_map, repo_files)
+        if ranked:
+            lines.append("- prose words, files ranked by rarity (name match weighs 2x): " + ", ".join(f"{f}" for f, _ in ranked))
     head = "## Context Pack (deterministic `rg` index; DEF = definition, read that window; usage lines are exact; search only if a pointer is missing or marked unconfirmed)\n"
+    if focused:
+        head += "Files focused by the user (open in editor / attached; read these first, large ones by window):\n"
+        head += "\n".join(f"- `{f}` ({_loc(repo / f)} L)" for f in focused) + "\n"
+    if changed:
+        head += "Working-tree changes (git status): " + ", ".join(f"`{c}`" for c in changed) + "\n"
     if stage_files:
         head += "Files named by stage (read these, large ones by window):\n" + "\n".join(stage_files) + "\n"
     head += "Keyword locations:\n"
@@ -292,4 +413,16 @@ def build_context_pack(
         out.append(ln)
         used += len(ln) + 1
     tail = f"\n(+{omitted} keywords omitted for budget)" if omitted else ""
+    if report_confidence:
+        keyword_files = {h[0] for kw in search_kws if kw not in plain for h in hits_map.get(kw, [])}
+        strong = bool(focused) or any(" 0 hits" not in ln and " only in " not in ln for ln in lines if ln.startswith("- `") and "prose words" not in ln) or bool(changed and keyword_files & set(changed))
+        if strong:
+            level = "CONFIDENT"
+        elif any("prose words" in ln for ln in lines) or changed:
+            level = "WEAK"
+        else:
+            level = "NONE"
+        tail += f"\nConfidence: {level}."
+        if level != "CONFIDENT":
+            tail += " Ask the user for one hint (component, screen or file) instead of widening the search."
     return head + "\n".join(out) + tail
