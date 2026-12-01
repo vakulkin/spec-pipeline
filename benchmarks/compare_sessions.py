@@ -28,10 +28,24 @@ def _parse_args_dict(raw: Any) -> dict[str, Any]:
     return {}
 
 
+WORKER_PROMPT_PATTERNS = (
+    (re.compile(r"^Execute ONLY `([^`]+)`"), "wave:{}"),
+    (re.compile(r"^Continue `([^`]+)`"), "cont:{}"),
+    (re.compile(r"^Fix deterministic verification failure after `([^`]+)`"), "fix:{}"),
+)
+WAVE_WORK_RE = re.compile(r"^(?:wave:(?:Stage|Wave|Move)-|fix:|cont:)", re.IGNORECASE)
+
+
 def _extract_command(raw_content: str) -> str:
     m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", raw_content, re.DOTALL)
     txt = (m.group(1) if m else raw_content).strip()
-    sp = re.search(r"(/sp-[a-z-]+(?:\s+[^\s<]+)?)", txt)
+    for pat, fmt in WORKER_PROMPT_PATTERNS:
+        wm = pat.match(txt)
+        if wm:
+            return fmt.format(wm.group(1))[:24]
+    if txt.startswith("Run a strict read-only scoped `/sp-sync"):
+        return "wave:sync"
+    sp = re.search(r"(/sp-[a-z-]+(?:\s+[^\s<`]+)?)", txt[:80])
     if sp:
         return sp.group(1)[:24]
     cleaned = " ".join(txt.split())
@@ -83,7 +97,7 @@ def parse_transcript(tp: Path, label: str = "") -> dict[str, Any]:
                 nm = str(tc.get("name") or "")
                 args = _parse_args_dict(tc.get("args") or tc.get("arguments"))
                 if nm == "read_file":
-                    fpath = str(args.get("Path") or args.get("path") or "")
+                    fpath = str(args.get("Path") or args.get("path") or "").strip().strip('"')
                     if "node_modules" in fpath:
                         nm_reads += 1
                     key = (fpath, str(args.get("StartLine") or ""), str(args.get("EndLine") or ""))
@@ -111,10 +125,18 @@ def parse_transcript(tp: Path, label: str = "") -> dict[str, Any]:
                 guard_denials += 1
 
     cid = tp.parent.parent.parent.name
+    cmd_out = command or "-"
+    if cmd_out.startswith(("wave:", "fix:", "cont:")):
+        role = "worker"
+    elif prompts == 0:
+        role = "sub"
+    else:
+        role = "main"
     return {
         "label": label or cid[:8],
         "id": cid,
-        "command": command or "-",
+        "command": cmd_out,
+        "role": role,
         "prompts": prompts,
         "turns": turns,
         "uncached_in": uncached_in,
@@ -176,12 +198,12 @@ def print_comparison(rows: list[dict[str, Any]], baseline: dict[str, Any]) -> No
     tot_dup = sum(r["duplicate_reads"] for r in rows)
 
     print(f"# Session Comparison ({len(rows)} sessions vs Baseline v{baseline.get('pluginVersion', '?')})")
-    print("| Session | Command | Prompts | Turns | Uncached In | Cold% | Cache Read | Output | Max Ctx | Denials | Empty Ctx | NM Reads | Dup Reads |")
-    print("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    print("| Session | Command | Role | Prompts | Turns | Uncached In | Cold% | Cache Read | Output | Max Ctx | Denials | Empty Ctx | NM Reads | Dup Reads |")
+    print("| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for r in rows:
         cold_pct = (r["cold_in"] / r["uncached_in"] * 100.0) if r["uncached_in"] else 0.0
         print(
-            f"| {r['label']} | `{r['command']}` | {r['prompts']} | {r['turns']} | {_fmt_k(r['uncached_in'])} | {cold_pct:.0f}% | {_fmt_k(r['cache_read'])} "
+            f"| {r['label']} | `{r['command']}` | {r.get('role', 'main')} | {r['prompts']} | {r['turns']} | {_fmt_k(r['uncached_in'])} | {cold_pct:.0f}% | {_fmt_k(r['cache_read'])} "
             f"| {_fmt_k(r['output'])} | {_fmt_k(r['max_ctx'])} | {r['guard_denials']} "
             f"| {r['sp_context_empty']} | {r['nm_reads']} | {r['duplicate_reads']} |"
         )
@@ -196,6 +218,31 @@ def print_comparison(rows: list[dict[str, Any]], baseline: dict[str, Any]) -> No
     print(f"| Empty Context Packs (sum) | {tot_empty} | {agg.get('spContextEmpty', 0)} | - |")
     print(f"| node_modules Reads (sum) | {tot_nm} | 28 | - |")
     print(f"| Duplicate Reads (sum) | {tot_dup} | - | - |")
+
+    main_rows = [r for r in rows if r.get("role") == "main"]
+    wave_rows = [r for r in rows if WAVE_WORK_RE.match(r.get("command", ""))]
+    sync_rows = [r for r in rows if r.get("command") == "wave:sync"]
+    if main_rows and wave_rows:
+        print("\n## Main vs Autopilot Waves Breakdown")
+        print("| Group | Sessions | Avg Turns | Avg Uncached | Avg Cold% | Avg Cache Read | Avg Max Ctx | Denials |")
+        print("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for gname, grp in (
+            ("Main (`/sp-build*`)", main_rows),
+            ("Autopilot Waves (`wave`/`fix`/`cont`)", wave_rows),
+            ("Post-Wave Sync (`wave:sync`)", sync_rows),
+        ):
+            if not grp:
+                continue
+            gn = len(grp)
+            g_unc = sum(r["uncached_in"] for r in grp)
+            g_cold = (sum(r["cold_in"] for r in grp) / g_unc * 100.0) if g_unc else 0.0
+            print(
+                f"| {gname} | {gn} | {sum(r['turns'] for r in grp) / gn:.1f} "
+                f"| {_fmt_k(g_unc / gn)} | {g_cold:.0f}% "
+                f"| {_fmt_k(sum(r['cache_read'] for r in grp) / gn)} "
+                f"| {_fmt_k(sum(r['max_ctx'] for r in grp) / gn)} "
+                f"| {sum(r['guard_denials'] for r in grp)} |"
+            )
 
 
 def main() -> int:
@@ -224,7 +271,7 @@ def main() -> int:
     elif ns.latest > 0:
         cands = glob.glob(str(brain / "*" / ".system_generated" / "logs" / "transcript.jsonl"))
         cands.sort(key=os.path.getmtime, reverse=True)
-        scan_cap = max(ns.latest * 4, ns.latest) if ns.only_builds else ns.latest
+        scan_cap = max(ns.latest * 6, ns.latest) if ns.only_builds else ns.latest
         tps = [Path(p) for p in cands[:scan_cap]]
 
     if not tps:
@@ -233,7 +280,7 @@ def main() -> int:
 
     rows = [parse_transcript(p) for p in tps]
     if ns.only_builds:
-        rows = [r for r in rows if r["command"].startswith("/sp-build")][: (ns.latest or len(rows))]
+        rows = [r for r in rows if r["command"].startswith(("/sp-build", "wave:", "fix:", "cont:"))][: (ns.latest or len(rows))]
     if not rows:
         print("No matching /sp-build sessions found.")
         return 1

@@ -2730,6 +2730,83 @@ class ContextSignalsAndReadWarningTests(unittest.TestCase):
             self.assertTrue(ok["passed"], ok)
             self.assertIn("--debug", log.read_text(encoding="utf-8").splitlines()[-1])
 
+    def test_v44_e2e_deferral_read_discipline_and_compare_sessions(self) -> None:
+        import importlib.util
+
+        self.assertTrue(waves.is_e2e_stage({"rawHeading": "## Stage-7 [ ] `@real-opfs` E2E", "body": "- `tests/e2e/app.spec.ts` (`[E2E]`)"}))
+        self.assertTrue(waves.is_e2e_stage({"rawHeading": "## Stage-2 [ ] Verify", "body": "Gate-Fast: `npm run test:e2e`"}))
+        self.assertFalse(waves.is_e2e_stage({"rawHeading": "## Stage-1 [ ] Core SQL", "body": "- `tests/integration/core.test.ts` (`[INT]`)"}))
+
+        plan_e2e = (
+            "# Plan\n\n"
+            "## Stage-1 [ ] Core\nTarget files:\n- src/a.ts\n\n"
+            "## Stage-2 [ ] Browser `[E2E]`\nTarget files:\n- tests/e2e/a.spec.ts\nGate-Fast: `npm run test:e2e`\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_feature_repo(td, plan=plan_e2e)
+            (repo / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+            (repo / "package.json").write_text(
+                json.dumps({"scripts": {"typecheck": "echo ok", "test": "echo ok", "test:e2e": "playwright test"}}),
+                encoding="utf-8",
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "pkg")
+
+            async def fake_agent(prompt, schema=None, role="", type_name="", workspace="", model=""):
+                if role.startswith("Wave Stage-1"):
+                    (repo / "src").mkdir(exist_ok=True)
+                    (repo / "src" / "a.ts").write_text("export const a = 1;\n", encoding="utf-8")
+                    return {"status": "done", "summary": "core", "blocker": "", "changed_files": ["src/a.ts"]}
+                if role.startswith("Wave Stage-2"):
+                    (repo / "tests" / "e2e").mkdir(parents=True, exist_ok=True)
+                    (repo / "tests" / "e2e" / "a.spec.ts").write_text("export const e2e = 1;\n", encoding="utf-8")
+                    return {"status": "done", "summary": "e2e", "blocker": "", "changed_files": ["tests/e2e/a.spec.ts"]}
+                return "Checked: 2 files, 0 drifts"
+
+            report, logs = _run_runner({"repo_root": str(repo), "auto_commit": "off"}, fake_agent)
+            self.assertEqual(report["completed"], ["Stage-1"])
+            self.assertEqual(report["unverifiedE2eStages"], ["Stage-2"])
+            self.assertTrue(any("DEFERRED-E2E Stage-2" in ln for ln in logs))
+            self.assertTrue(waves.verify_stage_marked_done(repo / "docs" / "PLAN.md", "Stage-1"))
+            self.assertFalse(waves.verify_stage_marked_done(repo / "docs" / "PLAN.md", "Stage-2"))
+
+            sync_prompt = waves.build_final_sync_prompt(repo, PLUGIN_ROOT, "ok", ["src/a.ts"])
+            self.assertIn("<=20", sync_prompt)
+
+        build_md = (PLUGIN_ROOT / "skills" / "sp-build" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("Post-Runner Handoff", build_md)
+        self.assertIn("unverifiedE2eStages", build_md)
+        worker_md = (PLUGIN_ROOT / "agents" / "sp-wave-worker.md").read_text(encoding="utf-8")
+        self.assertIn("<= 30 read_file calls", worker_md)
+        self.assertIn("Never re-read", worker_md)
+
+        cs_path = PLUGIN_ROOT / "benchmarks" / "compare_sessions.py"
+        spec = importlib.util.spec_from_file_location("compare_sessions", cs_path)
+        cs = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(cs)
+
+        self.assertEqual(
+            cs._extract_command("<USER_REQUEST> Execute ONLY `Stage-3` in `/repo`. Do not run /sp-ship or /sp-verify. </USER_REQUEST>"),
+            "wave:Stage-3",
+        )
+        self.assertEqual(
+            cs._extract_command("<USER_REQUEST> Fix deterministic verification failure after `Stage-5` in `/repo`. </USER_REQUEST>"),
+            "fix:Stage-5",
+        )
+        self.assertEqual(
+            cs._extract_command("<USER_REQUEST> Continue `Stage-2` in `/repo`. </USER_REQUEST>"),
+            "cont:Stage-2",
+        )
+        self.assertEqual(
+            cs._extract_command("<USER_REQUEST> Run a strict read-only scoped `/sp-sync all` audit in `/repo`. Ready for /sp-ship. </USER_REQUEST>"),
+            "wave:sync",
+        )
+        self.assertEqual(
+            cs._extract_command("<USER_REQUEST> /sp-build Stage-4 </USER_REQUEST>"),
+            "/sp-build Stage-4",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

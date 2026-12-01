@@ -163,7 +163,13 @@ REPOMAP_MIN_FILES = 4
 
 PROTECTED_BRANCHES = {"main", "master", "HEAD", ""}
 E2E_SKIP_RE = re.compile(r"\b(?:playwright|cypress|wdio)\b", re.IGNORECASE)
+E2E_STAGE_RE = re.compile(r"(?:\[E2E\]|tests/e2e/|test:e2e|\b(?:playwright|cypress|wdio)\b)", re.IGNORECASE)
 GATE_FAST_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?(?:\*\*)?Gate-Fast(?:\*\*)?\s*:?\s*(?:\*\*)?\s*(.+)$")
+
+
+def is_e2e_stage(stage: dict[str, Any]) -> bool:
+    """True when a stage heading or body explicitly targets browser E2E suites or E2E gates."""
+    return bool(E2E_STAGE_RE.search(f"{stage.get('rawHeading', '')}\n{stage.get('body', '')}"))
 GATE_FULL_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?(?:\*\*)?Gate-Full(?:\*\*)?\s*:?\s*(?:\*\*)?\s*(.+)$")
 BACKTICK_CMD_RE = re.compile(r"`([^`]+)`")
 
@@ -754,10 +760,10 @@ def build_final_sync_prompt(
         else "(no tracked changed files detected; audit only files flagged in pre-scan)"
     )
     return (
-        f"Run a strict read-only scoped `/sp-sync all` audit in `{repo_root}` after automated wave execution (<=10 turns, 0 re-reads).\n"
+        f"Run a strict read-only scoped `/sp-sync all` audit in `{repo_root}` after automated wave execution (<=10 turns, <=20 `read_file` calls total, 0 re-reads).\n"
         f"Read `~/.gemini/config/plugins/spec-pipeline/references/verticals.md` (`{plugin_root}/references/verticals.md` resolved without shell) "
-        f"and inspect ONLY the changed files below plus directly affected SSOT spec anchors/tests via batched parallel 300-600L `read_file` calls.\n"
-        f"NEVER scan the entire repository and never read dependency/build directories or lockfiles.\n\n"
+        f"and inspect ONLY the listed changed files plus directly affected contracts/spec sections via batched parallel 300-600L `read_file` calls.\n"
+        f"NEVER scan the entire repository, read whole reference docs, read unrelated mocks/fixtures, or touch dependency/build directories or lockfiles.\n\n"
         f"Changed files ({len(scoped)}):\n{scoped_block}\n\n"
         f"Pre-scan results:\n{prescan}\n\n"
         f"Return <=4 KB via `finish`: dense table of any confirmed P0/P1/P2 drifts with verbatim `file:line`, `Observed Risks`, "

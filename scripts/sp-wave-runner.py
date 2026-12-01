@@ -126,6 +126,7 @@ async def _run_waves_locked() -> None:
             return
 
     completed: list[str] = []
+    unverified_e2e_stages: list[str] = []
     commits: list[dict[str, Any]] = []
     changed_all: list[str] = []
     gate_timings: list[dict[str, Any]] = []
@@ -231,18 +232,28 @@ async def _run_waves_locked() -> None:
             log(f"HALT {sid}: {halted_detail}")
             break
 
-        waves.mark_stage_done(plan_path, sid)
-        if not waves.verify_stage_marked_done(plan_path, sid):
-            halted_reason = f"{sid}_plan_mark_failed"
-            halted_detail = f"could not mark {sid} as [x] in {plan_rel} after Gate-Full passed"
-            log(f"HALT {sid}: {halted_detail}")
-            break
-        log(f"AUTO-CHECK {sid}: deterministic gate passed; marked [x] in {plan_rel}")
+        if gate_info["skippedE2e"] and waves.is_e2e_stage(stage):
+            unverified_e2e_stages.append(sid)
+            log(
+                f"DEFERRED-E2E {sid}: non-E2E checks passed; left [ ] in {plan_rel} "
+                f"until E2E runs ({', '.join(gate_info['skippedE2e'])})"
+            )
+            commit_res = waves.maybe_wip_commit(repo_root, sid, str(res.get("summary") or ""), auto_commit_mode)
+            commits.append({"stage": sid, **commit_res})
+            log(f"DONE {sid} (E2E pending) | WIP-commit={commit_res['status']} ({commit_res.get('sha') or commit_res.get('reason', '')})")
+        else:
+            waves.mark_stage_done(plan_path, sid)
+            if not waves.verify_stage_marked_done(plan_path, sid):
+                halted_reason = f"{sid}_plan_mark_failed"
+                halted_detail = f"could not mark {sid} as [x] in {plan_rel} after Gate-Full passed"
+                log(f"HALT {sid}: {halted_detail}")
+                break
+            log(f"AUTO-CHECK {sid}: deterministic gate passed; marked [x] in {plan_rel}")
 
-        commit_res = waves.maybe_wip_commit(repo_root, sid, str(res.get("summary") or ""), auto_commit_mode)
-        commits.append({"stage": sid, **commit_res})
-        completed.append(sid)
-        log(f"DONE {sid} | WIP-commit={commit_res['status']} ({commit_res.get('sha') or commit_res.get('reason', '')})")
+            commit_res = waves.maybe_wip_commit(repo_root, sid, str(res.get("summary") or ""), auto_commit_mode)
+            commits.append({"stage": sid, **commit_res})
+            completed.append(sid)
+            log(f"DONE {sid} | WIP-commit={commit_res['status']} ({commit_res.get('sha') or commit_res.get('reason', '')})")
 
     final_sync_report = ""
     final_sync_ran = False
@@ -276,6 +287,7 @@ async def _run_waves_locked() -> None:
         "changedFiles": changed_all,
         "commits": commits,
         "skippedE2e": gate_info["skippedE2e"],
+        "unverifiedE2eStages": unverified_e2e_stages,
         "finalSyncRan": final_sync_ran,
         "finalSyncSkipped": final_sync_skipped,
         "finalSyncSummary": final_sync_report[:4200] if final_sync_report else "",
