@@ -3,13 +3,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
-from _sp_common import list_repo_files
+from _sp_common import atomic_write_text, list_repo_files
 
 # Regex fallback extractor (single source for `sp-audit-prep.py outline` and the Repo Map when ctags is unavailable
 # or cannot parse a file): JS/TS functions/classes/methods/arrow exports, Vue/Svelte tags, Python, PHP, Go, generic.
@@ -124,14 +126,34 @@ def ctags_bin() -> str | None:
     return found
 
 
+def _tags_cache_key(repo: Path, binpath: str, candidates: list[str]) -> str:
+    h = hashlib.sha1(f"{binpath}\0".encode("utf-8"))
+    for rel in candidates:
+        try:
+            st = (repo / rel).stat()
+            h.update(f"{rel}:{st.st_mtime_ns}:{st.st_size}\n".encode("utf-8"))
+        except OSError:
+            h.update(f"{rel}:err\n".encode("utf-8"))
+    return h.hexdigest()
+
+
 def load_tags(repo: Path, timeout: int = 30, files: list[str] | None = None) -> list[dict]:
-    """Definition tags for .gitignore-aware candidate files via universal-ctags; [] when unavailable or no files."""
+    """Definition tags for .gitignore-aware candidate files via universal-ctags; cached by file mtime/size."""
     binpath = ctags_bin()
     if not binpath:
         return []
     candidates = files if files is not None else list_repo_files(repo, skip_dirs=set(CTAGS_EXCLUDES))
     if not candidates:
         return []
+    cache_path = Path(tempfile.gettempdir()) / f"sp-ctags-{hashlib.sha1(str(repo.resolve()).encode('utf-8')).hexdigest()[:12]}.json"
+    cache_key = _tags_cache_key(repo, binpath, candidates)
+    try:
+        if cache_path.is_file():
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(cached, dict) and cached.get("key") == cache_key and isinstance(cached.get("tags"), list):
+                return cached["tags"]
+    except (OSError, ValueError):
+        pass
     argv = [binpath, "-L", "-", "--output-format=json", "--fields=+nKS", f"--languages={CTAGS_LANG_OFF}", "-f", "-"]
     try:
         proc = subprocess.run(
@@ -152,4 +174,8 @@ def load_tags(repo: Path, timeout: int = 30, files: list[str] | None = None) -> 
             tags.append(t)
             if len(tags) >= MAX_TAGS:
                 break
+    try:
+        atomic_write_text(cache_path, json.dumps({"key": cache_key, "tags": tags}, ensure_ascii=False))
+    except OSError:
+        pass
     return tags

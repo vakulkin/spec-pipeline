@@ -13,12 +13,21 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from _sp_common import list_repo_files
+from _sp_common import _keep_repo_path, list_repo_files
+from _sp_repomap import build_repomap
 from _sp_symbols import load_tags
 
 BACKTICK_RE = re.compile(r"`([^`\n]{3,120})`")
 PATH_RE = re.compile(r"(?<![\w/.-])((?:[\w.-]+/)*[\w.-]+\.(?:ts|tsx|vue|js|jsx|mjs|py|go|rb|php|phtml|twig|java|kt|rs|cs|css|scss|sql|md|json|html|sh|yml|yaml|toml))\b")
-IDENT_RE = re.compile(r"\b([A-Z][a-z0-9]+(?:[A-Z][a-z0-9]+)+|[a-z]+(?:[A-Z][a-z0-9]+)+|[a-z0-9]+(?:_[a-z0-9]+)+|(?:BR|UI|DB|API|INV|NG|ADR)-\d{1,4})\b")
+IDENT_RE = re.compile(
+    r"\b([A-Z][a-z0-9]+(?:[A-Z][a-z0-9]+)+|"
+    r"[a-z]+(?:[A-Z][a-z0-9]+)+|"
+    r"[A-Z][A-Z0-9]+(?:_[A-Z0-9]+)+|"
+    r"[a-z0-9]+(?:_[a-z0-9]+)+|"
+    r"[a-z][a-z0-9]+(?:-[a-z0-9]+)+|"
+    r"(?:BR|UI|DB|API|INV|NG|SEC|ADR)-\d{1,4})\b"
+)
+SPEC_ID_FULL_RE = re.compile(r"^(?:BR|UI|DB|API|INV|NG|SEC|ADR)-\d{1,4}$")
 # `path:line` / `path:start-end` (optional trailing `:col`); group 1 = path, 2 = start, 3 = end.
 PATH_LINE_RE = re.compile(PATH_RE.pattern + r":(\d+)(?:-(\d+))?(?::\d+)?(?![\w-])")
 _PATH_LINE_TOKEN_RE = re.compile(r"(.+?):(\d+)(?:-(\d+))?(?::\d+)?")
@@ -82,16 +91,22 @@ def extract_keywords(text: str, limit: int = MAX_KEYWORDS) -> list[str]:
         if " " not in tok and not tok.startswith(("npm", "npx", "git", "python")):
             pl = split_path_line(tok.strip("`'\"()[],;"))
             add(pl[0] if pl else tok)
-    for m in IDENT_RE.finditer(text):
+    ident_text = PATH_RE.sub(" ", text)
+    for m in IDENT_RE.finditer(ident_text):
         add(m.group(1))
     return found[:limit]
 
 
-NL_WORD_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9]{5,}\b")
+NL_WORD_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9]{3,}\b")
 NL_STOP = {
     "should", "would", "could", "because", "though", "through", "about", "after", "before", "where", "which", "there",
     "their", "other", "another", "something", "nothing", "everything", "doesn", "didn", "wasn", "isn", "working", "works",
     "still", "maybe", "again", "please", "change", "changes", "changed", "reload", "problem", "issue", "button", "click",
+    "this", "that", "with", "from", "have", "will", "what", "when", "into", "make", "move", "just", "more", "some", "only",
+    "also", "very", "been", "were", "does", "dont", "cant", "wont", "need", "want", "like", "check", "show", "open", "file",
+    "files", "code", "line", "lines", "test", "tests", "work", "item", "data", "list", "page", "view", "user", "next", "step",
+    "mode", "here", "then", "than", "them", "they", "your", "each", "much", "many", "most", "such", "over", "back", "find",
+    "keep", "same", "look", "used", "uses", "using", "made", "give", "take", "stage",
 }
 NL_MIN_KEYWORDS = 2
 NL_MAX_WORDS = 6
@@ -216,6 +231,13 @@ def _stem_file(repo_files: list[str], kw: str) -> str | None:
     return None
 
 
+def _spec_doc_rank(path: str, line_text: str, kw: str) -> tuple[int, int, str]:
+    is_spec_file = 0 if (path.startswith("docs/specs/") or path in ("docs/SPEC.md", "docs/DECISIONS.md")) else (2 if path == "docs/PLAN.md" else 1)
+    k = re.escape(kw)
+    is_def_line = 0 if re.search(rf"^(?:\s*[-*]\s+\*\*`?{k}`?|#{1,6}\s+`?{k}`?\b|\|\s*`?{k}`?\s*\|)", line_text) else 1
+    return (is_spec_file, is_def_line, path)
+
+
 def _describe(
     kw: str,
     hits: list[Hit],
@@ -259,9 +281,17 @@ def _describe(
     top = sorted(src_files.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:3]
     if top:
         parts.append("used in " + ", ".join(f"{f}:{','.join(str(x) for x in ns[:3])}" for f, ns in top))
+    is_spec_id = bool(SPEC_ID_FULL_RE.fullmatch(kw))
     if not by_kind["src"] and not stem_file and not def_loc:
-        other = (by_kind["tests"] or by_kind["docs"])[0]
-        parts.append(f"only in {_kind(other[0])}: {other[0]}:{other[1]}")
+        if is_spec_id and by_kind["docs"]:
+            best = min(by_kind["docs"], key=lambda h: (_spec_doc_rank(h[0], h[2], kw), h[1]))
+            label = "ADR-DEF" if kw.startswith("ADR-") else "SPEC-DEF"
+            parts.append(f"{label} {best[0]}:{max(1, best[1] - 2)}-{best[1] + 25}")
+            if by_kind["tests"]:
+                parts.append(f"tests: {by_kind['tests'][0][0]}:{by_kind['tests'][0][1]}")
+        else:
+            other = (by_kind["tests"] or by_kind["docs"])[0]
+            parts.append(f"only in {_kind(other[0])}: {other[0]}:{other[1]}")
     return f"- `{kw}` [{counts}{capped}]{ci}: " + "; ".join(parts)
 
 
@@ -297,7 +327,7 @@ def _git_changed(repo: Path, limit: int = 8) -> list[str]:
     paths: list[str] = []
     for ln in proc.stdout.splitlines():
         rel = ln[3:].split(" -> ")[-1].strip().strip('"')
-        if rel and not any(part in SKIP_PARTS for part in rel.split("/")) and (repo / rel).is_file():
+        if rel and rel != "docs/PLAN.md" and _keep_repo_path(rel, SKIP_PARTS) and (repo / rel).is_file():
             paths.append(rel)
     paths.sort(key=lambda p: (_kind(p) != "src", p))
     return paths[:limit]
@@ -327,6 +357,7 @@ def build_context_pack(
     focus_files: list[str] | None = None,
     git_signals: bool = False,
     report_confidence: bool = False,
+    fallback_repomap: bool = False,
 ) -> str:
     """Return a ranked pointer map (<= budget chars, whole lines only).
 
@@ -353,14 +384,27 @@ def build_context_pack(
                 plain.add(w)
     focused = _normalize_focus(repo, focus_files or [])
     changed = _git_changed(repo) if git_signals else []
-    if not kws and not focused and not changed:
+    if not kws and not focused and not changed and not fallback_repomap:
         return ""
     if repo_files is None:
         repo_files = list_repo_files(repo, skip_dirs=SKIP_PARTS)
+    loaded_tags = tags if tags is not None else load_tags(repo)
+    if not kws and not focused and not changed:
+        repomap = build_repomap(repo, focus_paths=[], budget=min(1200, budget), tags=loaded_tags, repo_files=repo_files)
+        if not repomap:
+            return ""
+        head = "## Context Pack (no exact keyword anchors; compact Repo Map fallback)\n"
+        conf = (
+            "\nConfidence: NONE. Ask the user for one hint (component, screen or file) instead of widening the search."
+            " (Compact Repo Map appended below; up to 1 scoped rg on a candidate is allowed before asking.)"
+            if report_confidence
+            else ""
+        )
+        return f"{head}{repomap}{conf}"
     use_rg = shutil.which("rg") is not None
     py_map = {} if use_rg else _py_hits(repo, kws, repo_files)
     tags_by_name: dict[str, list[dict]] = {}
-    for t in (tags if tags is not None else load_tags(repo)):
+    for t in loaded_tags:
         if t["name"] in kws:
             tags_by_name.setdefault(t["name"], []).append(t)
     lines: list[str] = []
@@ -413,9 +457,14 @@ def build_context_pack(
         out.append(ln)
         used += len(ln) + 1
     tail = f"\n(+{omitted} keywords omitted for budget)" if omitted else ""
+    keyword_files = {h[0] for kw in search_kws if kw not in plain for h in hits_map.get(kw, [])}
+    strong = bool(focused) or any(" 0 hits" not in ln and " only in " not in ln for ln in lines if ln.startswith("- `") and "prose words" not in ln) or bool(changed and keyword_files & set(changed))
+    repomap_block = ""
+    if fallback_repomap and not strong:
+        repomap = build_repomap(repo, focus_paths=focused or changed, budget=1200, tags=loaded_tags, repo_files=repo_files)
+        if repomap:
+            repomap_block = f"\n\n{repomap}"
     if report_confidence:
-        keyword_files = {h[0] for kw in search_kws if kw not in plain for h in hits_map.get(kw, [])}
-        strong = bool(focused) or any(" 0 hits" not in ln and " only in " not in ln for ln in lines if ln.startswith("- `") and "prose words" not in ln) or bool(changed and keyword_files & set(changed))
         if strong:
             level = "CONFIDENT"
         elif any("prose words" in ln for ln in lines) or changed:
@@ -425,4 +474,6 @@ def build_context_pack(
         tail += f"\nConfidence: {level}."
         if level != "CONFIDENT":
             tail += " Ask the user for one hint (component, screen or file) instead of widening the search."
-    return head + "\n".join(out) + tail
+            if repomap_block:
+                tail += " (Compact Repo Map appended below; up to 1 scoped rg on a candidate is allowed before asking.)"
+    return head + "\n".join(out) + tail + repomap_block

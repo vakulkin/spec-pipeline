@@ -2566,6 +2566,159 @@ class ContextSignalsAndReadWarningTests(unittest.TestCase):
             # Final full test run is now allowed
             self.assertEqual(pre_cmd("npm run test")["decision"], "allow")
 
+    def test_guard_polyglot_targeted_tests_and_sp_verify_reset(self) -> None:
+        guard = _load_script("sp_guard_polyglot_tests", "sp-guard.py")
+        for cmd in (
+            "pnpm vitest run tests/a.test.ts",
+            "pnpm exec vitest run tests/a.test.ts",
+            "yarn vitest run tests/a.spec.ts",
+            "bun test tests/a.test.ts",
+            "pytest tests/test_a.py",
+            "vendor/bin/phpunit tests/FooTest.php",
+            "go test ./pkg/foo",
+        ):
+            self.assertEqual(guard.detect_test_command_kind(cmd), "targeted", cmd)
+        for cmd in ("pnpm vitest run", "pytest", "phpunit", "go test ./...", 'python3 -B -m unittest discover -s tests -p "test_*.py"'):
+            self.assertEqual(guard.detect_test_command_kind(cmd), "full", cmd)
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = [td]
+            state: dict = {
+                "consecutiveFailures": 0,
+                "failedTargets": {},
+                "fullTestRuns": 0,
+                "dirtySinceTargetedTest": False,
+                "dirtyWrite": False,
+                "reads": {},
+            }
+            policy = {"limits": {"maxFullTestRunsWithoutTargeted": 1}}
+            guard.handle_post_tool_use({"toolCall": {"name": "run_command", "args": {"CommandLine": "pnpm run test"}}, "workspacePaths": ws, "error": "exit 1"}, state)
+            guard.handle_post_tool_use({"toolCall": {"name": "edit_file", "args": {"Path": str(Path(td) / "src" / "a.ts")}}, "workspacePaths": ws}, state)
+            self.assertTrue(state["dirtyWrite"])
+            self.assertEqual(guard.handle_pre_tool_use({"toolCall": {"name": "run_command", "args": {"CommandLine": "pnpm run test"}}, "workspacePaths": ws}, policy, state)["decision"], "deny")
+            guard.handle_post_tool_use({"toolCall": {"name": "run_command", "args": {"CommandLine": "pnpm vitest run tests/a.test.ts"}}, "workspacePaths": ws}, state)
+            self.assertEqual(guard.handle_pre_tool_use({"toolCall": {"name": "run_command", "args": {"CommandLine": "pnpm run test"}}, "workspacePaths": ws}, policy, state)["decision"], "allow")
+            guard.handle_post_tool_use({"toolCall": {"name": "run_command", "args": {"CommandLine": "python3 -B scripts/sp-verify.py ."}}, "workspacePaths": ws}, state)
+            self.assertFalse(state["dirtyWrite"])
+
+    def test_context_v43_identifiers_focus_spec_ranking_repomap_and_ctags_cache(self) -> None:
+        import hashlib
+        from _sp_context import _git_changed, build_context_pack, extract_keywords, extract_plain_words
+        import _sp_symbols as syms
+
+        kws = extract_keywords("Stage-1 OPFS_LIMITS BACKUP_TOO_LARGE backup-dag-validator projects-catalog SEC-001")
+        for tok in ("OPFS_LIMITS", "BACKUP_TOO_LARGE", "backup-dag-validator", "projects-catalog", "SEC-001"):
+            self.assertIn(tok, kws)
+        self.assertNotIn("Stage-1", kws)
+
+        plain = extract_plain_words("move this with check opfs wasm modal phase")
+        self.assertEqual(plain, ["opfs", "wasm", "modal", "phase"])
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "src").mkdir()
+            (repo / "docs" / "specs").mkdir(parents=True)
+            (repo / "tests").mkdir()
+            (repo / "src" / "a.ts").write_text("export function alphaAlpha() { return 1 }\n", encoding="utf-8")
+            (repo / "src" / "b.ts").write_text("import { alphaAlpha } from './a'\nexport const betaBeta = alphaAlpha()\n", encoding="utf-8")
+            (repo / "docs" / "PLAN.md").write_text("## Stage-1 [ ] DB-001\n", encoding="utf-8")
+            (repo / "docs" / "specs" / "06-storage.md").write_text("- **DB-001** — Primary storage contract.\n", encoding="utf-8")
+            (repo / "tests" / "db.test.ts").write_text("// DB-001\n", encoding="utf-8")
+            (repo / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+            (repo / "package-lock.json").write_text("{}\n", encoding="utf-8")
+
+            subprocess.run(["git", "init", "-q"], cwd=str(repo), check=True)
+            changed = _git_changed(repo)
+            self.assertNotIn("pnpm-lock.yaml", changed)
+            self.assertNotIn("package-lock.json", changed)
+            self.assertNotIn("docs/PLAN.md", changed)
+            self.assertIn("src/a.ts", changed)
+
+            spec_pack = build_context_pack(repo, "DB-001", git_signals=False)
+            self.assertIn("SPEC-DEF docs/specs/06-storage.md:", spec_pack)
+
+            space_focus = run_script("sp-context.py", [str(repo), "--no-git", "--focus", "src/a.ts src/b.ts", "--text", "alphaAlpha"])
+            comma_focus = run_script("sp-context.py", [str(repo), "--no-git", "--focus", "src/a.ts,src/b.ts", "--text", "alphaAlpha"])
+            self.assertEqual(space_focus.returncode, 0)
+            self.assertIn("`src/a.ts`", space_focus.stdout)
+            self.assertIn("`src/b.ts`", space_focus.stdout)
+            self.assertEqual(space_focus.stdout, comma_focus.stdout)
+
+            prose_fallback = run_script("sp-context.py", [str(repo), "--no-git", "--no-confidence", "--text", "Phase 2A"])
+            self.assertEqual(prose_fallback.returncode, 0)
+            self.assertIn("## Repo Map", prose_fallback.stdout)
+            self.assertIn("src/a.ts", prose_fallback.stdout)
+
+            if syms.ctags_bin():
+                cache_file = Path(tempfile.gettempdir()) / f"sp-ctags-{hashlib.sha1(str(repo.resolve()).encode('utf-8')).hexdigest()[:12]}.json"
+                cache_file.unlink(missing_ok=True)
+                try:
+                    t1 = syms.load_tags(repo, files=["src/a.ts", "src/b.ts"])
+                    self.assertTrue(any(t["name"] == "alphaAlpha" for t in t1))
+                    with mock.patch.object(syms.subprocess, "run", side_effect=AssertionError("ctags should hit cache")) as _:
+                        t2 = syms.load_tags(repo, files=["src/a.ts", "src/b.ts"])
+                    self.assertEqual(t1, t2)
+                    (repo / "src" / "a.ts").write_text("export function alphaAlpha() { return 1 }\nexport function gammaGamma() { return 2 }\n", encoding="utf-8")
+                    t3 = syms.load_tags(repo, files=["src/a.ts", "src/b.ts"])
+                    self.assertTrue(any(t["name"] == "gammaGamma" for t in t3))
+                finally:
+                    cache_file.unlink(missing_ok=True)
+
+    def test_v43_soft_budgets_digest_monoliths_cards_and_chained_phpstan(self) -> None:
+        import _sp_common as common
+        import _sp_waves as waves
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "docs").mkdir()
+            (repo / "src").mkdir()
+            (repo / "AGENTS.md").write_text("# Agents\nGate-Full: `echo ok`\n", encoding="utf-8")
+            (repo / "docs" / "PLAN.md").write_text("## Stage-1 [ ] Do\n" + ("x" * 11000) + "\n", encoding="utf-8")
+            soft = run_script("sp-verify.py", [str(repo)])
+            self.assertEqual(soft.returncode, 0, soft.stdout)
+            self.assertIn("SOFT-OVER", soft.stdout)
+            self.assertIn("WARN:", soft.stdout)
+            strict = run_script("sp-verify.py", [str(repo), "--strict-budgets"])
+            self.assertNotEqual(strict.returncode, 0)
+            self.assertIn("ERR:", strict.stdout)
+            (repo / "docs" / "PLAN.md").write_text("## Stage-1 [ ] Do\n" + ("x" * 14000) + "\n", encoding="utf-8")
+            hard = run_script("sp-verify.py", [str(repo)])
+            self.assertNotEqual(hard.returncode, 0)
+
+            (repo / "docs" / "PLAN.md").write_text("## Stage-1 [ ] Do\n", encoding="utf-8")
+            inv_lines = [f"- **`BR-{i:03d}`**: Rule {i} must hold. **Acceptance:** `[UNIT]` check {i}." for i in range(1, 61)]
+            (repo / "docs" / "SPEC.md").write_text("# Spec\n" + "\n".join(inv_lines) + "\n", encoding="utf-8")
+            (repo / "src" / "giantEngine.ts").write_text(
+                "export function bigStart() {}\n" + "\n".join(f"const line{i} = {i};" for i in range(600)) + "\n",
+                encoding="utf-8",
+            )
+            dg = run_script("sp-audit-prep.py", ["digest", str(repo), "--lens", "arch"])
+            self.assertEqual(dg.returncode, 0, dg.stdout + dg.stderr)
+            self.assertIn("Monolith Symbol Index", dg.stdout)
+            self.assertIn("src/giantEngine.ts", dg.stdout)
+
+            (repo / "package.json").write_text(
+                json.dumps({"dependencies": {"vue": "3.5", "@sqlite.org/sqlite-wasm": "3.54"}, "devDependencies": {"@playwright/test": "1.50"}}),
+                encoding="utf-8",
+            )
+            with mock.patch.object(common.sys, "platform", "darwin"):
+                cards = common.match_experience_cards(repo, PLUGIN_ROOT)
+                self.assertEqual([c["id"] for c in cards], ["vue-vite", "sqlite-wasm-opfs", "macos-sandbox"])
+                pri = common.match_experience_cards(repo, PLUGIN_ROOT, text="playwright sandbox", max_cards=1)
+                self.assertEqual([c["id"] for c in pri], ["macos-sandbox"])
+
+            log = repo / "phpstan.log"
+            _logging_exe(
+                repo / "vendor" / "bin" / "phpstan",
+                log,
+                "if '--debug' not in sys.argv:\n"
+                "    sys.stderr.write('stream_socket_server(): Operation not permitted\\n')\n"
+                "    raise SystemExit(255)\n",
+            )
+            ok = waves.run_deterministic_gate(repo, PLUGIN_ROOT, ["echo ok && vendor/bin/phpstan analyse --no-progress"])
+            self.assertTrue(ok["passed"], ok)
+            self.assertIn("--debug", log.read_text(encoding="utf-8").splitlines()[-1])
+
 
 if __name__ == "__main__":
     unittest.main()

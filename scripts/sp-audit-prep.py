@@ -186,7 +186,7 @@ def _detect_optional_tools(repo_root: Path) -> dict[str, bool]:
     return {tool: bool(shutil.which(tool) or (nm_bin / tool).is_file()) for tool in OPTIONAL_TOOLS}
 
 
-def cmd_outline(repo_root: Path, monolith_loc: int, prefix: str, as_json: bool) -> int:
+def cmd_outline(repo_root: Path, monolith_loc: int, prefix: str, as_json: bool, compact: bool = False) -> int:
     present: list[str] = []
     absent: list[str] = []
     for rel in OPTIONAL_MANIFEST_PATHS:
@@ -219,6 +219,26 @@ def cmd_outline(repo_root: Path, monolith_loc: int, prefix: str, as_json: bool) 
     print(f"sp-audit-prep outline ({repo_root.name}, monolith>{monolith_loc} LOC)")
     print(f"Manifest Present: {', '.join(present) or 'none'}")
     print(f"Manifest Absent:  {', '.join(absent) or 'none'}")
+    tools_ok = [k for k, v in payload["optionalTools"].items() if v]
+    if compact:
+        if monoliths:
+            print(f"\nMonolith Symbol Index ({len(monoliths)} files > {monolith_loc} LOC):")
+            for m in monoliths:
+                sym_list = ", ".join(f"{s['symbol']}:{s['line']}" for s in m["symbols"][:12])
+                more = f" (+{len(m['symbols']) - 12})" if len(m["symbols"]) > 12 else ""
+                print(f"  {m['file']} ({m['loc']} LOC): {sym_list}{more}")
+        print(f"\nDetected Optional CLI Tools: {', '.join(tools_ok) or 'none'}")
+        if spec_outline["sources"]:
+            by_file: dict[str, int] = {}
+            for inv in spec_outline["invariants"]:
+                by_file[inv["file"]] = by_file.get(inv["file"], 0) + 1
+            file_counts = ", ".join(f"{f}:{c}" for f, c in by_file.items()) or "none"
+            print(
+                f"SSOT Summary ({len(spec_outline['sources'])} files): "
+                f"Invariants={len(spec_outline['invariants'])} ({file_counts}); "
+                f"Sections={len(spec_outline['sections'])}; CodeBlocks={len(spec_outline['codeBlocks'])}"
+            )
+        return 0
     if spec_outline["sources"]:
         print(f"\nSSOT Spec Index ({', '.join(spec_outline['sources'])}):")
         if spec_outline["invariants"]:
@@ -236,7 +256,6 @@ def cmd_outline(repo_root: Path, monolith_loc: int, prefix: str, as_json: bool) 
         for m in monoliths:
             sym_list = ", ".join(f"{s['symbol']}:{s['line']}" for s in m["symbols"])
             print(f"  {m['file']} ({m['loc']} LOC): {sym_list}")
-    tools_ok = [k for k, v in payload["optionalTools"].items() if v]
     print(f"\nDetected Optional CLI Tools: {', '.join(tools_ok) or 'none'}")
     return 0
 
@@ -497,7 +516,7 @@ def cmd_digest(repo_root: Path, lens: str, prefix: str) -> int:
     except (OSError, subprocess.TimeoutExpired) as exc:
         results.append(("verify", -1, str(exc)))
     results.append(("dead-code", *_capture(run_dead_code, repo_root, False)))
-    results.append(("outline", *_capture(cmd_outline, repo_root, 500, prefix, False)))
+    results.append(("outline", *_capture(cmd_outline, repo_root, 500, prefix, False, True)))
     results.append(("crosscut", *_capture(cmd_crosscut, repo_root, lens_norm, prefix, False)))
     if lens_norm in ("sync", "all") and (anchor_index := _collect_anchor_index(repo_root)):  # empty index: section omitted
         results.append(("anchors", *_capture(cmd_anchors, repo_root, False, anchor_index)))

@@ -329,7 +329,8 @@ TEST_FILE_RE = re.compile(
     re.IGNORECASE,
 )
 TARGETED_TEST_ARG_RE = re.compile(
-    r"\.(?:test|spec)\.[a-zA-Z0-9]+$|(?:^|/)(?:tests?|__tests__)/.+",
+    r"\.(?:test|spec)\.[a-zA-Z0-9]+$|(?:^|/)(?:tests?|__tests__)/.+|"
+    r"(?:^|/)test_[^/]+\.py$|_test\.(?:py|go|rb)$|Test\.php$|Spec\.rb$|Tests?\.(?:java|kt|cs)$",
     re.IGNORECASE,
 )
 
@@ -356,8 +357,21 @@ def _strip_wrappers(seg: list[str]) -> int:
     return idx
 
 
+def _has_targeted_js_arg(tokens: list[str]) -> bool:
+    non_flags = [t for t in tokens if not t.startswith("-") and t != "run"]
+    return any(TARGETED_TEST_ARG_RE.search(t) for t in non_flags)
+
+
+def _ran_sp_verify(cmd: str) -> bool:
+    for seg in _split_shell_segments(cmd):
+        idx = _strip_wrappers(seg)
+        if any(Path(tok).name == "sp-verify.py" for tok in seg[idx:]):
+            return True
+    return False
+
+
 def detect_test_command_kind(cmd: str) -> str | None:
-    """Return 'full' for full-suite test runs, 'targeted' for scoped vitest/test runs, or None."""
+    """Return 'full' for full-suite test runs, 'targeted' for scoped test runs, or None."""
     kind: str | None = None
     for seg in _split_shell_segments(cmd):
         idx = _strip_wrappers(seg)
@@ -366,22 +380,73 @@ def detect_test_command_kind(cmd: str) -> str | None:
         bin_name = Path(seg[idx]).name.lower()
         rest = seg[idx + 1 :]
         if bin_name in ("npm", "pnpm", "yarn", "bun"):
-            sub = [t for t in rest if not t.startswith("-")]
-            if sub[:2] == ["run", "test"] or sub[:1] == ["test"]:
-                if "--" in rest and any(TARGETED_TEST_ARG_RE.search(t) for t in rest[rest.index("--") + 1 :]):
+            non_flag_idx = [(i, t) for i, t in enumerate(rest) if not t.startswith("-")]
+            sub = [t for _, t in non_flag_idx]
+            rest_after, sub_after = rest, sub
+            if sub and (sub[0] in ("exec", "dlx") or (bin_name == "bun" and sub[0] == "x")):
+                cut = non_flag_idx[0][0] + 1
+                rest_after = rest[cut:]
+                sub_after = sub[1:]
+            if sub_after[:2] == ["run", "test"] or (bin_name != "bun" and sub_after[:1] == ["test"]):
+                if "--" in rest_after and any(TARGETED_TEST_ARG_RE.search(t) for t in rest_after[rest_after.index("--") + 1 :]):
                     kind = kind or "targeted"
                 else:
                     return "full"
-            elif sub[:2] in (["run", "test:unit"], ["run", "test:integration"]):
+            elif bin_name == "bun" and sub_after[:1] == ["test"]:
+                pos = rest_after.index("test")
+                if _has_targeted_js_arg(rest_after[pos + 1 :]):
+                    kind = kind or "targeted"
+                else:
+                    return "full"
+            elif sub_after[:2] in (["run", "test:unit"], ["run", "test:integration"]):
                 return "full"
-        elif bin_name in ("npx", "vitest"):
-            args = rest[1:] if bin_name == "npx" and rest[:1] == ["vitest"] else (rest if bin_name == "vitest" else [])
-            if args or bin_name == "vitest":
-                non_flags = [t for t in args if not t.startswith("-") and t != "run"]
-                if any(TARGETED_TEST_ARG_RE.search(t) for t in non_flags):
+            elif sub_after and sub_after[0] in ("vitest", "jest"):
+                pos = rest_after.index(sub_after[0])
+                if _has_targeted_js_arg(rest_after[pos + 1 :]):
                     kind = kind or "targeted"
                 else:
                     return "full"
+        elif bin_name in ("npx", "bunx", "vitest", "jest"):
+            args: list[str] = []
+            if bin_name in ("npx", "bunx"):
+                non_flag_idx = [(i, t) for i, t in enumerate(rest) if not t.startswith("-")]
+                if non_flag_idx and Path(non_flag_idx[0][1]).name.lower() in ("vitest", "jest"):
+                    args = rest[non_flag_idx[0][0] + 1 :]
+                else:
+                    continue
+            else:
+                args = rest
+            if _has_targeted_js_arg(args):
+                kind = kind or "targeted"
+            else:
+                return "full"
+        elif bin_name == "pytest" or (bin_name in ("python", "python3") and "-m" in rest):
+            py_args: list[str] | None = None
+            if bin_name == "pytest":
+                py_args = rest
+            else:
+                m_idx = rest.index("-m")
+                if m_idx + 1 < len(rest) and rest[m_idx + 1] in ("pytest", "unittest"):
+                    py_args = rest[m_idx + 2 :]
+            if py_args is not None:
+                non_flags = [t for t in py_args if not t.startswith("-")]
+                if any("*" not in t and (TARGETED_TEST_ARG_RE.search(t) or "::" in t or t.endswith(".py")) for t in non_flags):
+                    kind = kind or "targeted"
+                else:
+                    return "full"
+        elif bin_name == "phpunit":
+            non_flags = [t for t in rest if not t.startswith("-")]
+            if any(TARGETED_TEST_ARG_RE.search(t) or t.endswith(".php") for t in non_flags):
+                kind = kind or "targeted"
+            else:
+                return "full"
+        elif bin_name == "go" and rest and rest[0] == "test":
+            go_args = rest[1:]
+            non_flags = [t for t in go_args if not t.startswith("-")]
+            if "-run" in go_args or any(t.startswith("-run=") for t in go_args) or any(t not in ("./...", "...") for t in non_flags):
+                kind = kind or "targeted"
+            else:
+                return "full"
     return kind
 
 
@@ -543,12 +608,15 @@ def handle_post_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict
         key = _target_key(tool_name, args, workspaces)
         ft = dict(state.get("failedTargets") or {})
         if tool_name == "run_command":
-            test_kind = detect_test_command_kind(str(args.get("CommandLine") or ""))
+            cmd_str = str(args.get("CommandLine") or "")
+            test_kind = detect_test_command_kind(cmd_str)
             if test_kind == "full":
                 state["fullTestRuns"] = int(state.get("fullTestRuns") or 0) + 1
                 state["dirtySinceTargetedTest"] = False
             elif test_kind == "targeted" and not err:
                 state["dirtySinceTargetedTest"] = False
+            if not err and _ran_sp_verify(cmd_str):
+                state["dirtyWrite"] = False
         if err:
             state["consecutiveFailures"] = int(state.get("consecutiveFailures") or 0) + 1
             ft[key] = int(ft.get(key) or 0) + 1

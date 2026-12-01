@@ -21,6 +21,7 @@ from _sp_common import (
     KNIP_CONFIG_NAMES,
     STAGE_HEADING_RE,
     _keep_repo_path,
+    _split_safe_segments,
     atomic_write_text,
     format_error_tail,
     has_files_with_ext,
@@ -531,7 +532,8 @@ def run_deterministic_gate(
         t0 = time.monotonic()
         try:
             code, output = _run_safe_command(cmd, repo_root, timeout_sec)
-            if code > 0 and needs_phpstan_debug_retry(shlex.split(cmd), output):
+            segs, seg_err = _split_safe_segments(cmd)
+            if code > 0 and not seg_err and any(needs_phpstan_debug_retry(shlex.split(s), output) for s in segs if s.strip()):
                 code, output = _run_safe_command(f"{cmd} --debug", repo_root, timeout_sec)
             results.append({"cmd": cmd, "exitCode": code, "passed": code == 0, "elapsedSec": round(time.monotonic() - t0, 3)})
             if code != 0:
@@ -603,7 +605,7 @@ def maybe_wip_commit(
     clean_summary = " ".join(summary.splitlines()).strip()[:72] or "complete wave"
     msg = f"wip({stage_id}): {clean_summary}"
     try:
-        add_p = subprocess.run(["git", "-C", str(repo_root), "add", "-A"], capture_output=True, text=True, timeout=10, check=False)
+        add_p = subprocess.run(["git", "-C", str(repo_root), "add", "-A", "--", ".", ":!.env", ":!.env.*", ":!*.tmp"], capture_output=True, text=True, timeout=10, check=False)
         if add_p.returncode != 0:
             return {"status": "error", "reason": (add_p.stderr or add_p.stdout).strip()[:300]}
         ci_p = subprocess.run(["git", "-C", str(repo_root), "commit", "-m", msg], capture_output=True, text=True, timeout=15, check=False)

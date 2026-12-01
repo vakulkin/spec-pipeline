@@ -318,24 +318,31 @@ def match_experience_cards(
     plugin_root: Path,
     text: str = "",
     repo_files: list[str] | None = None,
-    max_cards: int = 2,
-    max_chars: int = 2600,
+    max_cards: int = 3,
+    max_chars: int = 3600,
 ) -> list[dict[str, str]]:
-    """Pick stack-matched `experience/<id>.md` cards (priority order, whole cards only) as {id, file, content}."""
+    """Pick stack-matched `experience/<id>.md` cards (prose-triggered first, then priority order) as {id, file, content}."""
     files = repo_files if repo_files is not None else list_repo_files(repo_root, skip_dirs=SKIP_CODE_DIRS)
     tokens, blob = _package_signals(repo_root)
+    prose_sqlite = bool(_PROSE_SQLITE_RE.search(text))
+    prose_sandbox = sys.platform == "darwin" and bool(_PROSE_SANDBOX_RE.search(text))
     signals = {
         "vue-vite": has_files_with_ext(repo_root, (".vue",), files) or bool(tokens & {"vue", "pinia", "vue-tsc"}),
         "react": has_files_with_ext(repo_root, (".tsx", ".jsx"), files) or bool(tokens & {"react", "react-dom", "next"}),
         "php-static": (repo_root / "composer.json").is_file() or has_files_with_ext(repo_root, (".php",), files),
-        "sqlite-wasm-opfs": bool(re.search(r"sqlite|opfs|sql\.js", blob)) or bool(_PROSE_SQLITE_RE.search(text)),
+        "sqlite-wasm-opfs": bool(re.search(r"sqlite|opfs|sql\.js", blob)) or prose_sqlite,
         "macos-sandbox": sys.platform == "darwin"
-        and (bool(re.search(r"playwright|chromium|sandbox", blob)) or bool(_PROSE_SANDBOX_RE.search(text))),
+        and (bool(re.search(r"playwright|chromium|sandbox", blob)) or prose_sandbox),
     }
+    prose_hits = {
+        *(("sqlite-wasm-opfs",) if prose_sqlite else ()),
+        *(("macos-sandbox",) if prose_sandbox else ()),
+    }
+    ordered = [c for c in EXPERIENCE_CARD_ORDER if c in prose_hits] + [c for c in EXPERIENCE_CARD_ORDER if c not in prose_hits]
     out: list[dict[str, str]] = []
     used = 0
     plugin_res = plugin_root.resolve()
-    for cid in EXPERIENCE_CARD_ORDER:
+    for cid in ordered:
         if len(out) >= max_cards:
             break
         if not signals.get(cid):

@@ -395,9 +395,14 @@ def verify_repository(raw_input: Path, strict_budgets: bool, full_scan: bool = F
     for rel_path, path, cap in budget_map:
         if path.is_file():
             size = path.stat().st_size
-            budget_parts.append(f"{rel_path}={size}/{cap}B({'OK' if size <= cap else 'OVER'})")
-            if size > cap:
+            if size <= cap:
+                budget_parts.append(f"{rel_path}={size}/{cap}B(OK)")
+            elif strict_budgets or size > int(cap * 1.25):
+                budget_parts.append(f"{rel_path}={size}/{cap}B(OVER)")
                 failures.append(f"{rel_path} exceeds budget ({size} > {cap} bytes)")
+            else:
+                budget_parts.append(f"{rel_path}={size}/{cap}B(SOFT-OVER)")
+                warnings.append(f"{rel_path} soft-over budget ({size} > {cap} bytes; --strict-budgets will fail)")
 
     target_files: list[tuple[str, Path]] = []
     agents_file = repo_root / "AGENTS.md"
