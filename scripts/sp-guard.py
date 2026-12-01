@@ -340,6 +340,12 @@ def _is_test_file(target_key: str) -> bool:
     return bool(TEST_FILE_RE.search(raw))
 
 
+def _is_doc_only_path(target_key: str) -> bool:
+    raw = (target_key[5:] if target_key.startswith("file:") else target_key).replace("\\", "/").lstrip("./")
+    low = raw.lower()
+    return low.endswith((".md", ".txt")) or low.startswith("docs/")
+
+
 def _strip_wrappers(seg: list[str]) -> int:
     idx = 0
     while idx < len(seg):
@@ -625,7 +631,8 @@ def handle_post_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict
             ft.pop(key, None)
             if tool_name in ("edit_file", "write_file") and is_in_workspaces(_extract_file_path(args), workspaces):
                 state["dirtyWrite"] = True
-                state["dirtySinceTargetedTest"] = True
+                if not _is_doc_only_path(key):
+                    state["dirtySinceTargetedTest"] = True
                 _forget_reads(state, args, workspaces)
                 if _is_test_file(key):
                     edited_tests = list(state.get("editedTestFiles") or [])

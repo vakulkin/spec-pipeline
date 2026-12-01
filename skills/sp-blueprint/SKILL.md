@@ -12,4 +12,4 @@ description: Write/update Contract-Only SSOT spec (docs/SPEC.md, shards, spec.ht
    - Shard `docs/SPEC.md` into index (`<= 6 KB`) + `docs/specs/<domain>.md` (`<= 16 KB` each) if `> 28 KB` (auto-shard at `> 20 KB` / `>= 4` domains).
    - Split rules into atomic claims (`1 line = 1 claim`); assign monotonic IDs (`BR`, `UI`, `DB`, `API`, `INV`, `NG`, `SEC`), mark retired IDs `[RETIRED]`, add testable `Acceptance:` covering applicable verticals + `[UNIT]`/`[INT]`/`[E2E]`, and enforce `1 fact = 1 place` (optional anchors: `// @spec ID`, `data-spec="ID"`).
 3. **Update `docs/DECISIONS.md` (`<= 8 KB`)**: Append locked `ADR-###` rows (`2–4` lines/ADR).
-4. **Verify**: Run `python3 -B ~/.gemini/config/plugins/spec-pipeline/scripts/sp-verify.py <repo_root> --strict-budgets`, output `Decisions applied` + `Change report`, close to `Gate: CLOSED`.
+4. **Verify**: Run `python3 -B ~/.gemini/config/plugins/spec-pipeline/scripts/sp-verify.py <repo_root> --strict-budgets`, output `Decisions applied` + `Change report`, close to `Gate: CLOSED`. End with `Next: Chat: NEW CHAT`, `Run: /sp-plan [scope]`.

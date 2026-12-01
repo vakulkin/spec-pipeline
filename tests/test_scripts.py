@@ -2601,6 +2601,17 @@ class ContextSignalsAndReadWarningTests(unittest.TestCase):
             guard.handle_post_tool_use({"toolCall": {"name": "run_command", "args": {"CommandLine": "python3 -B scripts/sp-verify.py ."}}, "workspacePaths": ws}, state)
             self.assertFalse(state["dirtyWrite"])
 
+            # Doc-only edits keep dirtyWrite=True for Stop verify, but do NOT trigger dirtySinceTargetedTest
+            state["dirtySinceTargetedTest"] = False
+            guard.handle_post_tool_use({"toolCall": {"name": "edit_file", "args": {"Path": str(Path(td) / "AGENTS.md")}}, "workspacePaths": ws}, state)
+            guard.handle_post_tool_use({"toolCall": {"name": "write_file", "args": {"Path": str(Path(td) / "docs" / "PLAN.md")}}, "workspacePaths": ws}, state)
+            self.assertTrue(state["dirtyWrite"])
+            self.assertFalse(state["dirtySinceTargetedTest"])
+            self.assertEqual(guard.handle_pre_tool_use({"toolCall": {"name": "run_command", "args": {"CommandLine": "pnpm run test"}}, "workspacePaths": ws}, policy, state)["decision"], "allow")
+            guard.handle_post_tool_use({"toolCall": {"name": "edit_file", "args": {"Path": str(Path(td) / "src" / "a.ts")}}, "workspacePaths": ws}, state)
+            self.assertTrue(state["dirtySinceTargetedTest"])
+            self.assertEqual(guard.handle_pre_tool_use({"toolCall": {"name": "run_command", "args": {"CommandLine": "pnpm run test"}}, "workspacePaths": ws}, policy, state)["decision"], "deny")
+
     def test_context_v43_identifiers_focus_spec_ranking_repomap_and_ctags_cache(self) -> None:
         import hashlib
         from _sp_context import _git_changed, build_context_pack, extract_keywords, extract_plain_words
@@ -2673,7 +2684,7 @@ class ContextSignalsAndReadWarningTests(unittest.TestCase):
             (repo / "docs").mkdir()
             (repo / "src").mkdir()
             (repo / "AGENTS.md").write_text("# Agents\nGate-Full: `echo ok`\n", encoding="utf-8")
-            (repo / "docs" / "PLAN.md").write_text("## Stage-1 [ ] Do\n" + ("x" * 11000) + "\n", encoding="utf-8")
+            (repo / "docs" / "PLAN.md").write_text("## Stage-1 [ ] Do\n" + ("x" * 17500) + "\n", encoding="utf-8")
             soft = run_script("sp-verify.py", [str(repo)])
             self.assertEqual(soft.returncode, 0, soft.stdout)
             self.assertIn("SOFT-OVER", soft.stdout)
@@ -2681,7 +2692,7 @@ class ContextSignalsAndReadWarningTests(unittest.TestCase):
             strict = run_script("sp-verify.py", [str(repo), "--strict-budgets"])
             self.assertNotEqual(strict.returncode, 0)
             self.assertIn("ERR:", strict.stdout)
-            (repo / "docs" / "PLAN.md").write_text("## Stage-1 [ ] Do\n" + ("x" * 14000) + "\n", encoding="utf-8")
+            (repo / "docs" / "PLAN.md").write_text("## Stage-1 [ ] Do\n" + ("x" * 21500) + "\n", encoding="utf-8")
             hard = run_script("sp-verify.py", [str(repo)])
             self.assertNotEqual(hard.returncode, 0)
 

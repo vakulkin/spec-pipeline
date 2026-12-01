@@ -30,3 +30,10 @@ Flags: `--model flash|pro|inherit`, `--no-commit` (disable WIP commits), `--no-s
 - **Modules (`11`):** `_sp_common.py`, `_sp_audit_tools.py`, `_sp_context.py`, `_sp_repomap.py`, `_sp_symbols.py`, `_sp_waves.py`, `sp-audit-prep.py`, `sp-context.py`, `sp-guard.py`, `sp-verify.py`, `sp-wave-runner.py`.
 - **Self-Check:** `python3 -B -m unittest discover -s tests -p "test_*.py" -v` and `python3 -B scripts/sp-verify.py . --strict-budgets --full-scan`.
 - **One-shot `/sp-sync` pre-check:** `python3 -B scripts/sp-audit-prep.py digest <repo_root> --lens <lens>` (verify, dead-code, outline, crosscut, optional anchors in one bounded report).
+
+## Chat Cadence (`NEW CHAT` vs `CONTINUE`)
+
+- **`CONTINUE`:** Q&A on `Q01..QNN`, answering `'apply'` / `'apply all'` in the same phase, or a small fix inside the current active stage (`< 120K` context).
+- **`NEW CHAT`:** after `/sp-blueprint`, after `/sp-plan` (never run `/sp-build` on top of planning context), after every completed `/sp-build Stage-N`, after `/sp-ship` compaction, or when context exceeds `~120K` / after heavy E2E debugging.
+- **Autopilot:** prefer `/sp-build all` for 2+ unchecked stages so each stage runs in a fresh worker context without manual chat switching.
+- **Telemetry compare:** `python3 -B benchmarks/compare_sessions.py --latest 5 --only-builds`.

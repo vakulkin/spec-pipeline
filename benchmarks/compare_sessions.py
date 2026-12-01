@@ -28,6 +28,16 @@ def _parse_args_dict(raw: Any) -> dict[str, Any]:
     return {}
 
 
+def _extract_command(raw_content: str) -> str:
+    m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", raw_content, re.DOTALL)
+    txt = (m.group(1) if m else raw_content).strip()
+    sp = re.search(r"(/sp-[a-z-]+(?:\s+[^\s<]+)?)", txt)
+    if sp:
+        return sp.group(1)[:24]
+    cleaned = " ".join(txt.split())
+    return cleaned[:24] or "-"
+
+
 def parse_transcript(tp: Path, label: str = "") -> dict[str, Any]:
     events: list[dict[str, Any]] = []
     with tp.open("r", encoding="utf-8", errors="replace") as fh:
@@ -38,15 +48,20 @@ def parse_transcript(tp: Path, label: str = "") -> dict[str, Any]:
                 except ValueError:
                     continue
 
-    turns = uncached_in = cache_read = output = max_ctx = 0
+    turns = uncached_in = cache_read = output = max_ctx = cold_in = prompts = 0
     model_switches = model_switch_uncached = 0
     sp_context_calls = sp_context_empty = sp_verify_runs = guard_denials = nm_reads = 0
+    command = ""
     prev_model: str | None = None
     seen_reads: set[tuple[str, str, str]] = set()
     duplicate_reads = 0
 
     for i, ev in enumerate(events):
-        if ev.get("type") == "PLANNER_RESPONSE":
+        if ev.get("type") == "USER_INPUT":
+            prompts += 1
+            if not command:
+                command = _extract_command(str(ev.get("content") or ""))
+        elif ev.get("type") == "PLANNER_RESPONSE":
             turns += 1
             it = int(ev.get("input_tokens") or 0)
             ct = int(ev.get("cache_read_tokens") or 0)
@@ -55,6 +70,8 @@ def parse_transcript(tp: Path, label: str = "") -> dict[str, Any]:
             cache_read += ct
             output += ot
             max_ctx = max(max_ctx, it + ct)
+            if it >= 30_000 and ct < 25_000:
+                cold_in += it
             m = str(ev.get("model") or "")
             if prev_model and m and m != prev_model:
                 model_switches += 1
@@ -97,8 +114,11 @@ def parse_transcript(tp: Path, label: str = "") -> dict[str, Any]:
     return {
         "label": label or cid[:8],
         "id": cid,
+        "command": command or "-",
+        "prompts": prompts,
         "turns": turns,
         "uncached_in": uncached_in,
+        "cold_in": cold_in,
         "cache_read": cache_read,
         "output": output,
         "max_ctx": max_ctx,
@@ -156,11 +176,12 @@ def print_comparison(rows: list[dict[str, Any]], baseline: dict[str, Any]) -> No
     tot_dup = sum(r["duplicate_reads"] for r in rows)
 
     print(f"# Session Comparison ({len(rows)} sessions vs Baseline v{baseline.get('pluginVersion', '?')})")
-    print("| Session | Turns | Uncached In | Cache Read | Output | Max Ctx | Denials | Empty Ctx | NM Reads | Dup Reads |")
-    print("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    print("| Session | Command | Prompts | Turns | Uncached In | Cold% | Cache Read | Output | Max Ctx | Denials | Empty Ctx | NM Reads | Dup Reads |")
+    print("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for r in rows:
+        cold_pct = (r["cold_in"] / r["uncached_in"] * 100.0) if r["uncached_in"] else 0.0
         print(
-            f"| {r['label']} | {r['turns']} | {_fmt_k(r['uncached_in'])} | {_fmt_k(r['cache_read'])} "
+            f"| {r['label']} | `{r['command']}` | {r['prompts']} | {r['turns']} | {_fmt_k(r['uncached_in'])} | {cold_pct:.0f}% | {_fmt_k(r['cache_read'])} "
             f"| {_fmt_k(r['output'])} | {_fmt_k(r['max_ctx'])} | {r['guard_denials']} "
             f"| {r['sp_context_empty']} | {r['nm_reads']} | {r['duplicate_reads']} |"
         )
@@ -183,6 +204,7 @@ def main() -> int:
     ap.add_argument("--brain-dir", default=str(DEFAULT_BRAIN))
     ap.add_argument("--ids", default="", help="Comma-separated conversation IDs")
     ap.add_argument("--latest", type=int, default=0, help="Compare the N most recent conversations with transcripts")
+    ap.add_argument("--only-builds", action="store_true", help="Filter sessions to /sp-build* commands")
     ap.add_argument("--save", default="", help="Optional path to save JSON snapshot")
     ap.add_argument("--self-check", action="store_true", help="Print baseline summary without reading brain directory")
     ns = ap.parse_args()
@@ -202,13 +224,19 @@ def main() -> int:
     elif ns.latest > 0:
         cands = glob.glob(str(brain / "*" / ".system_generated" / "logs" / "transcript.jsonl"))
         cands.sort(key=os.path.getmtime, reverse=True)
-        tps = [Path(p) for p in cands[: ns.latest]]
+        scan_cap = max(ns.latest * 4, ns.latest) if ns.only_builds else ns.latest
+        tps = [Path(p) for p in cands[:scan_cap]]
 
     if not tps:
         print("No matching transcripts found.")
         return 1
 
     rows = [parse_transcript(p) for p in tps]
+    if ns.only_builds:
+        rows = [r for r in rows if r["command"].startswith("/sp-build")][: (ns.latest or len(rows))]
+    if not rows:
+        print("No matching /sp-build sessions found.")
+        return 1
     print_comparison(rows, baseline)
     if ns.save:
         Path(ns.save).write_text(json.dumps({"sessions": rows}, indent=2) + "\n", encoding="utf-8")

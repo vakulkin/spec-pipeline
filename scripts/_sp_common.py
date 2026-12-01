@@ -40,7 +40,7 @@ def _repo_file_count(repo_root: str) -> int:
 STATIC_BUDGETS: dict[str, int] = {
     "AGENTS.md": 8192,
     "docs/DECISIONS.md": 8192,
-    "docs/PLAN.md": 10240,
+    "docs/PLAN.md": 16384,
 }
 
 CODE_EXTS = (

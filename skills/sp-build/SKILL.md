@@ -12,4 +12,4 @@ description: Implement a slice, QUICK fix, or autonomous multi-wave autopilot (/
 3. **Single-Wave Build (`80/20`)**:
    - Ensure `AGENTS.md` records project static/dead-code validators.
    - Cap wave at `<= 25` turns (`<= 6` files, `<= 800 LOC`/prod file). Land failing tests first (`Red -> Green`) in `[UNIT]`/`[INT]`/`[E2E]` suites; run fast tests only mid-wave.
-4. **End-of-Wave Verify**: Run `Gate-Full` + `sp-verify.py <repo_root>` once, mark stage `[x]`, refresh `AGENTS.md` (`<= 8 KB`), output `Change report`, close to `Gate: CLOSED`.
+4. **End-of-Wave Verify**: Run `Gate-Full` + `sp-verify.py <repo_root>` once, mark stage `[x]`, refresh `AGENTS.md` (`<= 8 KB`), output `Change report`, close to `Gate: CLOSED`. End with `Next: Chat: NEW CHAT`, `Run: /sp-build Stage-(N+1)` (or `/sp-ship` when all stages are `[x]`).
