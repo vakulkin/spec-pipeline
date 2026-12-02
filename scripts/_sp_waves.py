@@ -162,7 +162,7 @@ ROOT_MANIFESTS = {"package.json", "composer.json", "pyproject.toml"}
 REPOMAP_MIN_FILES = 4
 
 PROTECTED_BRANCHES = {"main", "master", "HEAD", ""}
-E2E_SKIP_RE = re.compile(r"\b(?:playwright|cypress|wdio)\b", re.IGNORECASE)
+E2E_SKIP_RE = re.compile(r"(?:\b(?:playwright|cypress|wdio|e2e)\b|test:e2e|:e2e\b)", re.IGNORECASE)
 E2E_STAGE_RE = re.compile(r"(?:\[E2E\]|tests/e2e/|test:e2e|\b(?:playwright|cypress|wdio)\b)", re.IGNORECASE)
 GATE_FAST_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?(?:\*\*)?Gate-Fast(?:\*\*)?\s*:?\s*(?:\*\*)?\s*(.+)$")
 
@@ -363,7 +363,22 @@ def _filter_e2e(cmds: list[str]) -> tuple[list[str], list[str]]:
         c = cmd.strip()
         if not c:
             continue
-        (skipped if E2E_SKIP_RE.search(c) else keep).append(c)
+        segs, seg_err = _split_safe_segments(c)
+        if seg_err:
+            (skipped if E2E_SKIP_RE.search(c) else keep).append(c)
+            continue
+        non_empty = [s.strip() for s in segs if s.strip()]
+        kept_segs: list[str] = []
+        for seg in non_empty:
+            if E2E_SKIP_RE.search(seg):
+                if seg not in skipped:
+                    skipped.append(seg)
+            elif "sp-verify.py" in seg and len(non_empty) > 1:
+                continue
+            else:
+                kept_segs.append(seg)
+        if kept_segs:
+            keep.append(" && ".join(kept_segs))
     return keep, skipped
 
 

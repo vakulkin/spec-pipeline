@@ -36,4 +36,4 @@ Flags: `--model flash|pro|inherit`, `--no-commit` (disable WIP commits), `--no-s
 - **`CONTINUE`:** Q&A on `Q01..QNN`, answering `'apply'` / `'apply all'` in the same phase, or a small fix inside the current active stage (`< 120K` context).
 - **`NEW CHAT`:** after `/sp-blueprint`, after `/sp-plan` (never run `/sp-build` on top of planning context), after every completed `/sp-build Stage-N`, after `/sp-ship` compaction, or when context exceeds `~120K` / after heavy E2E debugging.
 - **Autopilot:** prefer `/sp-build all` for 2+ unchecked stages so each stage runs in a fresh worker context without manual chat switching.
-- **Telemetry compare:** `python3 -B benchmarks/compare_sessions.py --latest 5 --only-builds`.
+- **Telemetry compare:** `python3 -B benchmarks/compare_sessions.py --latest 10 --only-builds --repo <repo>`.

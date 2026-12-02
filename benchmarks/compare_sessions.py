@@ -34,6 +34,16 @@ WORKER_PROMPT_PATTERNS = (
     (re.compile(r"^Fix deterministic verification failure after `([^`]+)`"), "fix:{}"),
 )
 WAVE_WORK_RE = re.compile(r"^(?:wave:(?:Stage|Wave|Move)-|fix:|cont:)", re.IGNORECASE)
+ABS_PATH_RE = re.compile(r"(/[^\s`\"',:;()<>]+)")
+
+
+def _collect_ws_paths(text: str, out: set[str]) -> None:
+    for m in ABS_PATH_RE.finditer(text):
+        p = m.group(1).rstrip(".")
+        if "/.gemini/" in p or p.startswith(("/usr/", "/bin/", "/opt/", "/dev/", "/System/")):
+            continue
+        if len(p) > 2:
+            out.add(p)
 
 
 def _extract_command(raw_content: str) -> str:
@@ -69,12 +79,15 @@ def parse_transcript(tp: Path, label: str = "") -> dict[str, Any]:
     prev_model: str | None = None
     seen_reads: set[tuple[str, str, str]] = set()
     duplicate_reads = 0
+    workspace_paths: set[str] = set()
 
     for i, ev in enumerate(events):
         if ev.get("type") == "USER_INPUT":
             prompts += 1
+            raw_ui = str(ev.get("content") or "")
             if not command:
-                command = _extract_command(str(ev.get("content") or ""))
+                command = _extract_command(raw_ui)
+            _collect_ws_paths(raw_ui, workspace_paths)
         elif ev.get("type") == "PLANNER_RESPONSE":
             turns += 1
             it = int(ev.get("input_tokens") or 0)
@@ -96,6 +109,10 @@ def parse_transcript(tp: Path, label: str = "") -> dict[str, Any]:
             for tc in ev.get("tool_calls") or []:
                 nm = str(tc.get("name") or "")
                 args = _parse_args_dict(tc.get("args") or tc.get("arguments"))
+                for pk in ("Path", "path", "Cwd", "ScriptPath"):
+                    pv = str(args.get(pk) or "").strip().strip('"')
+                    if pv.startswith("/"):
+                        _collect_ws_paths(pv, workspace_paths)
                 if nm == "read_file":
                     fpath = str(args.get("Path") or args.get("path") or "").strip().strip('"')
                     if "node_modules" in fpath:
@@ -107,6 +124,7 @@ def parse_transcript(tp: Path, label: str = "") -> dict[str, Any]:
                         seen_reads.add(key)
                 elif nm == "run_command":
                     cmd = str(args.get("CommandLine") or "")
+                    _collect_ws_paths(cmd, workspace_paths)
                     if "sp-verify.py" in cmd:
                         sp_verify_runs += 1
                     if "sp-context.py" in cmd:
@@ -137,6 +155,7 @@ def parse_transcript(tp: Path, label: str = "") -> dict[str, Any]:
         "id": cid,
         "command": cmd_out,
         "role": role,
+        "workspace_hint": " ".join(sorted(workspace_paths)[:12]),
         "prompts": prompts,
         "turns": turns,
         "uncached_in": uncached_in,
@@ -245,6 +264,16 @@ def print_comparison(rows: list[dict[str, Any]], baseline: dict[str, Any]) -> No
             )
 
 
+def _matches_repo(hint: str, repo_arg: str) -> bool:
+    q = repo_arg.strip().lower().rstrip("/")
+    if not q or not hint:
+        return False
+    h = hint.lower()
+    if "/" in q:
+        return q in h
+    return any(tok == q or tok.endswith("/" + q) or ("/" + q + "/") in tok for tok in h.split())
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Compare Antigravity transcript metrics against baseline.")
     ap.add_argument("--baseline", default=str(DEFAULT_BASELINE))
@@ -252,6 +281,7 @@ def main() -> int:
     ap.add_argument("--ids", default="", help="Comma-separated conversation IDs")
     ap.add_argument("--latest", type=int, default=0, help="Compare the N most recent conversations with transcripts")
     ap.add_argument("--only-builds", action="store_true", help="Filter sessions to /sp-build* commands")
+    ap.add_argument("--repo", default="", help="Filter sessions whose workspace/file paths contain this repo name or path")
     ap.add_argument("--save", default="", help="Optional path to save JSON snapshot")
     ap.add_argument("--self-check", action="store_true", help="Print baseline summary without reading brain directory")
     ns = ap.parse_args()
@@ -271,7 +301,7 @@ def main() -> int:
     elif ns.latest > 0:
         cands = glob.glob(str(brain / "*" / ".system_generated" / "logs" / "transcript.jsonl"))
         cands.sort(key=os.path.getmtime, reverse=True)
-        scan_cap = max(ns.latest * 6, ns.latest) if ns.only_builds else ns.latest
+        scan_cap = max(ns.latest * 10, 60) if (ns.only_builds or ns.repo) else ns.latest
         tps = [Path(p) for p in cands[:scan_cap]]
 
     if not tps:
@@ -279,10 +309,14 @@ def main() -> int:
         return 1
 
     rows = [parse_transcript(p) for p in tps]
+    if ns.repo:
+        rows = [r for r in rows if _matches_repo(r.get("workspace_hint", ""), ns.repo)]
     if ns.only_builds:
-        rows = [r for r in rows if r["command"].startswith(("/sp-build", "wave:", "fix:", "cont:"))][: (ns.latest or len(rows))]
+        rows = [r for r in rows if r["command"].startswith(("/sp-build", "wave:", "fix:", "cont:"))]
+    if ns.latest > 0:
+        rows = rows[: ns.latest]
     if not rows:
-        print("No matching /sp-build sessions found.")
+        print("No matching sessions found.")
         return 1
     print_comparison(rows, baseline)
     if ns.save:

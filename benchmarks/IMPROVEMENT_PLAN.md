@@ -1,39 +1,26 @@
-# Spec Pipeline Improvement Plan & Benchmark Tracker
+# Spec Pipeline Benchmark Tracker
 
-## Baseline Snapshot (`v4.2.0`, 2026-12-01)
+## Telemetry Progress (`keywords`)
 
-Captured across 8 Phase 2A sessions (`discover+plan`, `Stage-1a` aborted, `Stage-1`..`Stage-6` snapshot):
+| Batch & Mode | Scope | Turns/St | Uncached/St | Cold% | CR/St | Denials | Empty Ctx |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline `v4.2.0` (manual) | Phase 2A (`Stage-1..5`) | 45.8 | 613.0K | ~50% | 5.97M | 2 | 2 |
+| Autopilot (`sp-wave-runner`) | Phase 2B (`Stage-2..7`) | 34.1 | **390.0K** | **14%** | 6.24M | **0** | **0** |
+| Manual fallback (runner halted) | Phase 2C (`Stage-1..6`) | 41.8 | 686.9K | 65% | 5.45M | 1 | 0 |
 
-| Scope | Turns | Uncached Input | Cache Read | Output | Key Waste Signal |
-| :--- | ---: | ---: | ---: | ---: | :--- |
-| Completed Build Avg (`Stage-1..5`) | 45.8 | 613.0K | 5.97M | 66.7K | `Stage-1` 79 turns, `Stage-4` 2 hook denials |
-| `discover+plan` (`453f87a7`) | 54 | 611.1K | 5.23M | 90.9K | 22 turns (`393.8K` uncached) shrinking `PLAN.md` |
-| All 8 Sessions Snapshot | 347 | 4.46M | 43.40M | 489.2K | `sp-context` empty=2, dropped `--focus`=3 |
+## Shipped Harness Improvements
 
-## 4-Stage Fix Roadmap
+1. **`sp-guard.py`**: Polyglot targeted test detection (`pnpm`/`yarn`/`bun`/`pytest`/`phpunit`/`go test`), doc-only edits skip `dirtySinceTargetedTest`, and Stop-hook resets `dirtyWrite` after `sp-verify.py`.
+2. **`_sp_context.py` / `_sp_symbols.py`**: Space/comma `--focus`, `SPEC-DEF`/`ADR-DEF` prioritization, `SCREAMING_SNAKE`/`kebab-case`/`SEC-###` tokens, repo-map fallback, and mtime-invalidated ctags cache.
+3. **`sp-verify.py` / `sp-audit-prep.py` / `_sp_common.py`**: `16 KB` soft `PLAN.md` budget (`--strict-budgets`), Monolith Symbol Index in `digest`, multi-card experience matching, chained PHPStan `--debug` retry.
+4. **Autopilot & Prompt Hygiene**:
+   - `_sp_waves.py`: Strip `&&`-chained `test:e2e` / `:e2e` / `playwright` segments and duplicate `sp-verify.py` from `Gate-Full`; defer `[E2E]` stages to `unverifiedE2eStages` (`/sp-ship`).
+   - `sp-wave-runner.py`: Preserve error tail in `haltedDetail` instead of slicing the passing prefix.
+   - `sp-build` / `sp-wave-worker.md`: Zero-tail handoff (`NEW CHAT` on halt/completion), `<= 30 read_file calls` single-pass reading, sync `WaitMsBeforeAsync=10000` fast tests.
+5. **Telemetry (`compare_sessions.py`)**: Added `Command`, `Role` (`main`/`worker`/`sub`), `Cold%`, `--only-builds`, and `--repo <repo>` workspace filtering.
 
-1. **Stage 1 — Baseline & Harness (`benchmarks/`)**: Freeze `baseline-v4.2.0.json` and `compare_sessions.py`.
-2. **Stage 2 — `sp-guard.py`**: Detect `pnpm`/`yarn`/`bun`/`pytest`/`phpunit`/`go test` targeted runs; reset `dirtyWrite` after a successful `sp-verify.py` shell run so Stop-hook never duplicates verification.
-3. **Stage 3 — `sp-context.py`, `_sp_context.py`, `_sp_symbols.py`, Skills**:
-   - Support space- or comma-separated `--focus` paths.
-   - Extract `SCREAMING_SNAKE_CASE`, `kebab-case`, and `SEC-###` IDs; allow 4+ char domain words in `NL_WORD_RE`.
-   - Prioritize `SPEC-DEF`/`ADR-DEF` doc definitions over test/plan mentions; filter lockfiles in `_git_changed`.
-   - Append compact `build_repomap(..., budget=1200)` fallback on weak/empty results and cache `load_tags`.
-4. **Stage 4 — `sp-verify.py`, `sp-audit-prep.py`, `_sp_common.py`, `_sp_waves.py`**:
-   - Activate `--strict-budgets` vs 25% soft-over warning in non-strict mode.
-   - Reorder `digest` outline so `Monolith Symbol Index` and CLI tools precede compact SSOT counts.
-   - Raise `match_experience_cards` defaults (`max_cards=3, max_chars=3600`) and prioritize prose-triggered cards.
-   - Handle `&&` chains in `needs_phpstan_debug_retry` and guard WIP `git add` against `.env*` / `*.tmp`.
-
-## Target KPIs & Next-Run Comparison
-
-- `0` false `sp-guard` denials on `pnpm`/`yarn`/`bun`/`pytest`/`phpunit`
-- `0` dropped `--focus` files and `0` empty `sp-context` packs
-- `Monolith Symbol Index` always visible inside `sp-audit-prep.py digest`
-- `<= 30` turns/stage and `>= 30%` reduction in uncached waste
-
-Run after the next multi-stage session batch:
+## Next-Run Check
 
 ```bash
-python3 -B benchmarks/compare_sessions.py --latest 5
+python3 -B benchmarks/compare_sessions.py --latest 12 --only-builds --repo <repo>
 ```

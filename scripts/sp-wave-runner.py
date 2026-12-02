@@ -228,7 +228,10 @@ async def _run_waves_locked() -> None:
             break
         if not gate_res["passed"]:
             halted_reason = f"{sid}_gate_failed"
-            halted_detail = f"failedCmd={gate_res['failedCmd']}\n{gate_res['errorTail'][:1000]}"
+            err_tail = str(gate_res.get("errorTail") or "")
+            if len(err_tail) > 1400:
+                err_tail = err_tail[:300] + "\n... (truncated) ...\n" + err_tail[-1050:]
+            halted_detail = f"failedCmd={gate_res['failedCmd']}\n{err_tail}"
             log(f"HALT {sid}: {halted_detail}")
             break
 

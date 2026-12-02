@@ -2807,6 +2807,74 @@ class ContextSignalsAndReadWarningTests(unittest.TestCase):
             "/sp-build Stage-4",
         )
 
+    def test_v45_chained_e2e_filter_halted_tail_and_repo_compare(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_feature_repo(td, plan="# Plan\n\n## Stage-1 [ ] Core\nTarget files:\n- src/a.ts\n")
+            (repo / "AGENTS.md").write_text(
+                "# Agents\n"
+                "Gate-Full: `pnpm run typecheck && pnpm run test && pnpm run test:e2e:opfs && "
+                "python3 -B ~/.gemini/config/plugins/spec-pipeline/scripts/sp-verify.py . --strict-budgets --full-scan`\n",
+                encoding="utf-8",
+            )
+            gate = waves.detect_gate_commands(repo)
+            self.assertEqual(gate["full"], ["pnpm run typecheck && pnpm run test"])
+            self.assertEqual(gate["skippedE2e"], ["pnpm run test:e2e:opfs"])
+
+            (repo / "fail.py").write_text(
+                "import sys\nprint('OK_LINE ' * 450)\nprint('FINAL_ROOT_CAUSE_BOOM')\nsys.exit(1)\n",
+                encoding="utf-8",
+            )
+            (repo / "AGENTS.md").write_text("# Agents\nGate-Full: `python3 fail.py`\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "gate")
+
+            async def ok_agent(prompt, schema=None, role="", type_name="", workspace="", model=""):
+                (repo / "src").mkdir(exist_ok=True)
+                (repo / "src" / "a.ts").write_text("export const a = 1;\n", encoding="utf-8")
+                return {"status": "done", "summary": "ok", "blocker": "", "changed_files": ["src/a.ts"]}
+
+            report, _ = _run_runner({"repo_root": str(repo), "auto_commit": "off", "max_retries": 0}, ok_agent)
+            self.assertEqual(report["haltedReason"], "Stage-1_gate_failed")
+            self.assertIn("FINAL_ROOT_CAUSE_BOOM", report["haltedDetail"])
+
+            brain = Path(td) / "brain"
+            for cid, ws_path in (("aaaa1111", "/work/alpha/src/a.ts"), ("bbbb2222", "/work/beta/src/b.ts")):
+                log_dir = brain / cid / ".system_generated" / "logs"
+                log_dir.mkdir(parents=True)
+                events = [
+                    {"type": "USER_INPUT", "content": "<USER_REQUEST> /sp-build Stage-1 </USER_REQUEST>"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "input_tokens": 12000,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 200,
+                        "model": "gemini-test",
+                        "tool_calls": [{"name": "read_file", "args": {"Path": ws_path}}],
+                    },
+                ]
+                (log_dir / "transcript.jsonl").write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(PLUGIN_ROOT / "benchmarks" / "compare_sessions.py"),
+                    "--brain-dir",
+                    str(brain),
+                    "--latest",
+                    "5",
+                    "--only-builds",
+                    "--repo",
+                    "alpha",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("aaaa1111", proc.stdout)
+            self.assertNotIn("bbbb2222", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
