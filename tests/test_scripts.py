@@ -2875,6 +2875,60 @@ class ContextSignalsAndReadWarningTests(unittest.TestCase):
             self.assertIn("aaaa1111", proc.stdout)
             self.assertNotIn("bbbb2222", proc.stdout)
 
+    def test_v46_worker_bulk_test_exempt_and_cold_metric(self) -> None:
+        import importlib.util
+
+        guard = _load_script("sp_guard_worker_exempt", "sp-guard.py")
+        with tempfile.TemporaryDirectory() as td:
+            ws = [td]
+            policy = {"limits": {"maxEditedTestFilesPerTurn": 6}}
+            edited = [f"file:tests/t{i}.test.ts" for i in range(6)]
+            target = str(Path(td) / "tests" / "t6.test.ts")
+
+            def check(extra_payload: dict) -> dict:
+                state = {"consecutiveFailures": 0, "failedTargets": {}, "editedTestFiles": list(edited), "reads": {}}
+                payload = {
+                    "toolCall": {"name": "edit_file", "args": {"Path": target}},
+                    "workspacePaths": ws,
+                    **extra_payload,
+                }
+                return guard.handle_pre_tool_use(payload, policy, state)
+
+            self.assertEqual(check({"lastUserInput": "/sp-build Stage-7"})["decision"], "deny")
+            for prompt in (
+                "<USER_REQUEST> Execute ONLY `Stage-7` in `/repo`. </USER_REQUEST>",
+                "Continue `Stage-7` in `/repo`.",
+                "Fix deterministic verification failure after `Stage-7` in `/repo`.",
+            ):
+                self.assertEqual(check({"lastUserInput": prompt})["decision"], "allow", prompt)
+            self.assertEqual(check({"lastUserInput": "/sp-build Stage-7", "isSubagent": True})["decision"], "allow")
+            self.assertEqual(check({"lastUserInput": "/sp-build Stage-7", "agentName": "sp-wave-worker"})["decision"], "allow")
+
+            worker_md = (PLUGIN_ROOT / "agents" / "sp-wave-worker.md").read_text(encoding="utf-8")
+            self.assertIn("absolute paths", worker_md)
+            plan_md = (PLUGIN_ROOT / "skills" / "sp-plan" / "SKILL.md").read_text(encoding="utf-8")
+            self.assertIn("<= 8` affected test files", plan_md)
+
+            cs_path = PLUGIN_ROOT / "benchmarks" / "compare_sessions.py"
+            spec = importlib.util.spec_from_file_location("compare_sessions_v46", cs_path)
+            cs = importlib.util.module_from_spec(spec)
+            assert spec and spec.loader
+            spec.loader.exec_module(cs)
+
+            tp = Path(td) / "transcript.jsonl"
+            events = [
+                {"type": "USER_INPUT", "content": "<USER_REQUEST> Execute ONLY `Stage-1` in `/repo`. </USER_REQUEST>"},
+                {"type": "PLANNER_RESPONSE", "input_tokens": 12000, "cache_read_tokens": 0, "output_tokens": 100, "model": "m1"},
+                {"type": "PLANNER_RESPONSE", "input_tokens": 48000, "cache_read_tokens": 12000, "output_tokens": 100, "model": "m1"},
+                {"type": "PLANNER_RESPONSE", "input_tokens": 20000, "cache_read_tokens": 60000, "output_tokens": 100, "model": "m1"},
+                {"type": "PLANNER_RESPONSE", "input_tokens": 90000, "cache_read_tokens": 10000, "output_tokens": 100, "model": "m1"},
+                {"type": "PLANNER_RESPONSE", "input_tokens": 105000, "cache_read_tokens": 0, "output_tokens": 100, "model": "m2"},
+            ]
+            tp.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+            parsed = cs.parse_transcript(tp)
+            self.assertEqual(parsed["cold_in"], 195000)
+            self.assertEqual(parsed["model_switches"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

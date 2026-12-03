@@ -346,6 +346,21 @@ def _is_doc_only_path(target_key: str) -> bool:
     return low.endswith((".md", ".txt")) or low.startswith("docs/")
 
 
+WAVE_WORKER_PROMPT_RE = re.compile(
+    r"^(?:<USER_REQUEST>\s*)?(?:Execute ONLY|Continue|Fix deterministic verification failure after)\s+`[^`]+`\s+in\s+`"
+)
+
+
+def _is_subagent_or_wave_worker(payload: dict[str, Any], last_user: str) -> bool:
+    """True inside sp-wave-worker or an explicit subagent (no invoke_subagent delegation out of main context)."""
+    if payload.get("isSubagent") is True:
+        return True
+    for key in ("agentName", "subagentName", "subagentType", "agentType"):
+        if str(payload.get(key) or "").strip() == "sp-wave-worker":
+            return True
+    return bool(WAVE_WORKER_PROMPT_RE.search(last_user.lstrip()))
+
+
 def _strip_wrappers(seg: list[str]) -> int:
     idx = 0
     while idx < len(seg):
@@ -577,7 +592,13 @@ def handle_pre_tool_use(payload: dict[str, Any], policy: dict[str, Any], state: 
             }
         max_test_files = int(limits.get("maxEditedTestFilesPerTurn", 6))
         edited_tests = state.get("editedTestFiles") if isinstance(state.get("editedTestFiles"), list) else []
-        if max_test_files > 0 and _is_test_file(key) and key not in edited_tests and len(edited_tests) >= max_test_files:
+        if (
+            max_test_files > 0
+            and not _is_subagent_or_wave_worker(payload, last_user)
+            and _is_test_file(key)
+            and key not in edited_tests
+            and len(edited_tests) >= max_test_files
+        ):
             return {
                 "decision": "deny",
                 "reason": (

@@ -72,7 +72,7 @@ def parse_transcript(tp: Path, label: str = "") -> dict[str, Any]:
                 except ValueError:
                     continue
 
-    turns = uncached_in = cache_read = output = max_ctx = cold_in = prompts = 0
+    turns = uncached_in = cache_read = output = max_ctx = cold_in = prompts = prev_ctx = 0
     model_switches = model_switch_uncached = 0
     sp_context_calls = sp_context_empty = sp_verify_runs = guard_denials = nm_reads = 0
     command = ""
@@ -96,15 +96,21 @@ def parse_transcript(tp: Path, label: str = "") -> dict[str, Any]:
             uncached_in += it
             cache_read += ct
             output += ot
-            max_ctx = max(max_ctx, it + ct)
-            if it >= 30_000 and ct < 25_000:
-                cold_in += it
+            ctx = it + ct
+            max_ctx = max(max_ctx, ctx)
             m = str(ev.get("model") or "")
-            if prev_model and m and m != prev_model:
+            switched = bool(prev_model and m and m != prev_model)
+            if switched:
                 model_switches += 1
                 model_switch_uncached += it
+            if turns > 1 and it >= 30_000 and (
+                (switched and ct < prev_ctx * 0.5)
+                or (prev_ctx >= 30_000 and ct < prev_ctx * 0.5)
+            ):
+                cold_in += it
             if m:
                 prev_model = m
+            prev_ctx = ctx
 
             for tc in ev.get("tool_calls") or []:
                 nm = str(tc.get("name") or "")
