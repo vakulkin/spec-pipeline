@@ -3,6 +3,7 @@ name: sp-build
 description: Implement a slice, QUICK fix, or autonomous multi-wave autopilot (/sp-build all).
 ---
 
+
 # /sp-build [stage|all|scope]
 
 1. **Pre-Flight**: Run `git status --short`; read `AGENTS.md`, active `docs/PLAN.md` stage, and scoped Spec/ADR IDs; build a pointer map via `python3 -B ~/.gemini/config/plugins/spec-pipeline/scripts/sp-context.py <repo_root> --no-confidence --focus "<open/attached files>" --text "<stage files/keywords>"` and read only its windows. Halt (`Gate: CLOSED`) on `BLOCKER`s/conflicts; else enter `Gate: OPEN`.
