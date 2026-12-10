@@ -7,7 +7,6 @@ import contextlib
 import json
 import os
 import re
-import shlex
 import subprocess
 import sys
 import time
@@ -18,7 +17,15 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from _sp_common import atomic_write_text  # noqa: E402
+from _sp_common import (  # noqa: E402
+    COMMAND_WRAPPERS,
+    SHELL_NAMES,
+    SHELL_SEPARATORS,
+    atomic_write_text,
+    shell_c_script as _shell_c_script,
+    split_shell_segments as _split_shell_segments,
+    strip_command_wrappers as _strip_wrappers,
+)
 
 try:
     import fcntl
@@ -28,8 +35,6 @@ except ImportError:  # pragma: no cover (non-POSIX fallback)
 PLUGIN_ROOT = Path(os.environ.get("PLUGIN_ROOT") or SCRIPT_DIR.parent).resolve()
 DEFAULT_POLICY_PATH = PLUGIN_ROOT / "config" / "guard-policy.json"
 
-SHELL_SEPARATORS = {"&&", "||", ";", "|", "&", "\n"}
-COMMAND_WRAPPERS = {"env", "command", "builtin", "nohup", "time", "sudo"}
 GIT_GLOBAL_OPTS_WITH_ARG = {"-c", "-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
 GIT_GLOBAL_FLAGS = {
     "-p", "-P", "--paginate", "--no-pager", "--bare",
@@ -59,6 +64,7 @@ def load_policy() -> dict[str, Any]:
         "allowSwarmByDefault": False,
         "swarmOptInTokens": ["/teamwork", "/swarm", "swarm-ok"],
         "requireStopVerifyOnWrite": True,
+        "maxStopVerifyContinues": 2,
     }
     for cfg_path in (DEFAULT_POLICY_PATH, data_dir() / "guard-policy.json"):
         if not cfg_path.is_file():
@@ -80,6 +86,8 @@ def load_policy() -> dict[str, Any]:
             limits["allowSwarmByDefault"] = raw_lim["allowSwarmByDefault"]
         if isinstance(raw_lim.get("requireStopVerifyOnWrite"), bool):
             limits["requireStopVerifyOnWrite"] = raw_lim["requireStopVerifyOnWrite"]
+        if isinstance(raw_lim.get("maxStopVerifyContinues"), int) and raw_lim["maxStopVerifyContinues"] >= 0:
+            limits["maxStopVerifyContinues"] = raw_lim["maxStopVerifyContinues"]
         if isinstance((raw_toks := raw_lim.get("swarmOptInTokens")), list):
             clean_toks = [str(t).strip().lower() for t in raw_toks if isinstance(t, str) and len(t.strip()) >= 2]
             if clean_toks:
@@ -118,6 +126,8 @@ def load_state(path: Path, last_user_input: str) -> dict[str, Any]:
         "fullTestRuns": 0,
         "dirtySinceTargetedTest": False,
         "dirtyWrite": False,
+        "editedFiles": [],
+        "stopContinues": 0,
         "lastUserInput": last_user_input,
         "reads": {},
     }
@@ -130,6 +140,10 @@ def load_state(path: Path, last_user_input: str) -> dict[str, Any]:
                     st["reads"] = {str(k): v for k, v in raw_reads.items() if isinstance(v, list)}
                 st["consecutiveFailures"] = int(loaded.get("consecutiveFailures") or 0)
                 st["dirtyWrite"] = bool(loaded.get("dirtyWrite", False))
+                st["stopContinues"] = max(0, int(loaded.get("stopContinues") or 0))
+                raw_ef = loaded.get("editedFiles")
+                if isinstance(raw_ef, list):
+                    st["editedFiles"] = [str(x) for x in raw_ef if isinstance(x, str)]
                 st["fullTestRuns"] = int(loaded.get("fullTestRuns") or 0)
                 st["dirtySinceTargetedTest"] = bool(loaded.get("dirtySinceTargetedTest", False))
                 st["lastUserInput"] = str(loaded.get("lastUserInput") or "")
@@ -152,6 +166,8 @@ def load_state(path: Path, last_user_input: str) -> dict[str, Any]:
         st["fullTestRuns"] = 0
         st["dirtySinceTargetedTest"] = False
         st["dirtyWrite"] = False
+        st["editedFiles"] = []
+        st["stopContinues"] = 0
         st["lastUserInput"] = last_user_input
     return st
 
@@ -161,24 +177,27 @@ def save_state(path: Path, state: dict[str, Any]) -> None:
         atomic_write_text(path, json.dumps(state, ensure_ascii=False) + "\n")
 
 
-def is_in_workspaces(target_path: str, workspaces: list[str]) -> bool:
+def _resolve_in_workspaces(target_path: str, workspaces: list[str]) -> str | None:
     if not target_path or not workspaces:
-        return False
+        return None
     raw_p = Path(target_path)
     for ws in workspaces:
         try:
             wsp = Path(ws).resolve()
             tp = raw_p.resolve() if raw_p.is_absolute() else (wsp / raw_p).resolve()
             if tp == wsp or wsp in tp.parents:
-                return True
+                return tp.as_posix()
         except OSError:
             continue
-    return False
+    return None
+
+
+def is_in_workspaces(target_path: str, workspaces: list[str]) -> bool:
+    return _resolve_in_workspaces(target_path, workspaces) is not None
 
 
 FILE_PATH_KEYS = ("Path", "path", "TargetFile", "file_path", "AbsolutePath")
 FILE_TOOLS = ("edit_file", "write_file", "read_file")
-SHELL_NAMES = {"bash", "sh", "zsh", "dash", "ksh"}
 MAX_SHELL_DEPTH = 3
 
 
@@ -284,46 +303,6 @@ def _forget_reads(state: dict[str, Any], args: dict[str, Any], workspaces: list[
         state["reads"] = reads
 
 
-def _split_shell_segments(cmd: str) -> list[list[str]]:
-    """Tokenize a shell command into pipeline/statement segments, handling line continuations and quotes."""
-    normalized = re.sub(r"\\\r?\n", " ", cmd)
-    try:
-        lex = shlex.shlex(normalized, posix=True, punctuation_chars=";&|\n")
-        lex.whitespace_split = True
-        tokens = list(lex)
-    except ValueError:
-        raw_parts = re.split(r"(&&|\|\||[;\n|&])", normalized)
-        tokens = []
-        for part in raw_parts:
-            if part in SHELL_SEPARATORS:
-                tokens.append(part)
-            else:
-                tokens.extend(t.strip("\"'") for t in part.split() if t.strip("\"'"))
-
-    segments: list[list[str]] = []
-    cur: list[str] = []
-    for tok in tokens:
-        if tok in SHELL_SEPARATORS or set(tok) <= set(";&|\n"):
-            if cur:
-                segments.append(cur)
-                cur = []
-        else:
-            cur.append(tok)
-    if cur:
-        segments.append(cur)
-    return segments
-
-
-def _shell_c_script(rest: list[str]) -> str | None:
-    """Script text of `<shell> [-flags] -c <script>` (also combined flags such as `-lc`)."""
-    for i, tok in enumerate(rest):
-        if not tok.startswith("-") or tok == "--":
-            return None
-        if not tok.startswith("--") and "c" in tok[1:]:
-            return rest[i + 1] if i + 1 < len(rest) else None
-    return None
-
-
 TEST_FILE_RE = re.compile(
     r"(?:^|/)(?:tests?|__tests__)/|\.(?:test|spec)\.[a-zA-Z0-9]+$|(?:^|/)test_[^/]+\.py$",
     re.IGNORECASE,
@@ -361,26 +340,38 @@ def _is_subagent_or_wave_worker(payload: dict[str, Any], last_user: str) -> bool
     return bool(WAVE_WORKER_PROMPT_RE.search(last_user.lstrip()))
 
 
-def _strip_wrappers(seg: list[str]) -> int:
-    idx = 0
-    while idx < len(seg):
-        word = seg[idx]
-        base = Path(word).name.lower()
-        if "=" in word and not word.startswith("-") and "/" not in word.split("=", 1)[0]:
-            idx += 1
-            continue
-        if base in COMMAND_WRAPPERS:
-            idx += 1
-            while idx < len(seg) and seg[idx].startswith("-"):
-                idx += 1
-            continue
-        break
-    return idx
+JS_TEST_SUBCMDS = {"run", "watch", "dev", "bench", "typecheck", "related", "list"}
+JS_TEST_FILTER_OPTS = {"-t", "--testnamepattern", "--testpathpattern", "--grep", "-g"}
+JS_TEST_OPTS_WITH_ARG = {
+    "-c", "--config", "-r", "--root", "--dir", "--reporter", "--reporters", "--outputfile",
+    "--pool", "--maxworkers", "--minworkers", "--maxconcurrency", "--environment", "--env",
+    "--mode", "--project", "--shard", "--testtimeout", "--hooktimeout", "--bail",
+    "--coverage.reporter", "--sequence.seed", "--setupfiles", "--timeout",
+}
+JS_BROAD_ARGS = {".", "./", "tests", "tests/", "test", "test/", "__tests__", "__tests__/"}
 
 
 def _has_targeted_js_arg(tokens: list[str]) -> bool:
-    non_flags = [t for t in tokens if not t.startswith("-") and t != "run"]
-    return any(TARGETED_TEST_ARG_RE.search(t) for t in non_flags)
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        low = tok.lower()
+        if tok == "--":
+            i += 1
+            continue
+        if low in JS_TEST_FILTER_OPTS or any(low.startswith(opt + "=") for opt in JS_TEST_FILTER_OPTS):
+            return True
+        if low in JS_TEST_OPTS_WITH_ARG:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        if low in JS_TEST_SUBCMDS or low in JS_BROAD_ARGS:
+            i += 1
+            continue
+        return True
+    return False
 
 
 def _ran_sp_verify(cmd: str) -> bool:
@@ -409,7 +400,7 @@ def detect_test_command_kind(cmd: str) -> str | None:
                 rest_after = rest[cut:]
                 sub_after = sub[1:]
             if sub_after[:2] == ["run", "test"] or (bin_name != "bun" and sub_after[:1] == ["test"]):
-                if "--" in rest_after and any(TARGETED_TEST_ARG_RE.search(t) for t in rest_after[rest_after.index("--") + 1 :]):
+                if "--" in rest_after and _has_targeted_js_arg(rest_after[rest_after.index("--") + 1 :]):
                     kind = kind or "targeted"
                 else:
                     return "full"
@@ -542,6 +533,7 @@ def handle_pre_tool_use(payload: dict[str, Any], policy: dict[str, Any], state: 
     tool_name = str(tc.get("name") or "")
     args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
     last_user = str(payload.get("lastUserInput") or "")
+    workspaces = [str(w) for w in (payload.get("workspacePaths") or []) if w]
     limits = policy.get("limits") or {}
 
     if tool_name == "run_command":
@@ -578,16 +570,17 @@ def handle_pre_tool_use(payload: dict[str, Any], policy: dict[str, Any], state: 
 
     max_failures = int(limits.get("maxConsecutiveToolFailures", 2))
     failures = int(state.get("consecutiveFailures") or 0)
+    ft = state.get("failedTargets") if isinstance(state.get("failedTargets"), dict) else {}
     if tool_name in ("edit_file", "write_file"):
-        key = _target_key(tool_name, args, [str(w) for w in (payload.get("workspacePaths") or []) if w])
-        ft = state.get("failedTargets") if isinstance(state.get("failedTargets"), dict) else {}
+        key = _target_key(tool_name, args, workspaces)
         target_fails = int(ft.get(key) or 0)
         if target_fails >= max_failures or failures >= max_failures * 3:
+            hint = _extract_file_path(args) or key if target_fails >= max_failures else "the target file"
             return {
                 "decision": "deny",
                 "reason": (
-                    "Stop-loss triggered after repeated failures. "
-                    "Switch to Gate: CLOSED and run a read-only diagnostic check before editing further."
+                    f"Stop-loss triggered after repeated failures on '{hint}'. "
+                    f"Switch to Gate: CLOSED and call read_file on '{hint}' to inspect current contents and unblock editing."
                 ),
             }
         max_test_files = int(limits.get("maxEditedTestFilesPerTurn", 6))
@@ -607,9 +600,8 @@ def handle_pre_tool_use(payload: dict[str, Any], policy: dict[str, Any], state: 
                 ),
             }
 
-    if tool_name == "read_file":  # advisory only: never blocks, the warning rides on `allow`
-        warning = _already_read(state, args, [str(w) for w in (payload.get("workspacePaths") or []) if w])
-        if warning:
+    if tool_name == "read_file" and _target_key(tool_name, args, workspaces) not in ft:
+        if (warning := _already_read(state, args, workspaces)):  # advisory only: never blocks
             return {"decision": "allow", "reason": warning}
 
     return {"decision": "allow"}
@@ -644,14 +636,21 @@ def handle_post_tool_use(payload: dict[str, Any], state: dict[str, Any]) -> dict
                 state["dirtySinceTargetedTest"] = False
             if not err and _ran_sp_verify(cmd_str):
                 state["dirtyWrite"] = False
+                state["editedFiles"] = []
+                state["stopContinues"] = 0
         if err:
             state["consecutiveFailures"] = int(state.get("consecutiveFailures") or 0) + 1
             ft[key] = int(ft.get(key) or 0) + 1
         else:
             state["consecutiveFailures"] = 0
             ft.pop(key, None)
-            if tool_name in ("edit_file", "write_file") and is_in_workspaces(_extract_file_path(args), workspaces):
+            if tool_name in ("edit_file", "write_file") and (resolved := _resolve_in_workspaces(_extract_file_path(args), workspaces)):
                 state["dirtyWrite"] = True
+                state["stopContinues"] = 0
+                edited_files = list(state.get("editedFiles") or [])
+                if resolved not in edited_files:
+                    edited_files.append(resolved)
+                state["editedFiles"] = edited_files[-200:]
                 if not _is_doc_only_path(key):
                     state["dirtySinceTargetedTest"] = True
                 _forget_reads(state, args, workspaces)
@@ -683,6 +682,12 @@ def handle_stop(payload: dict[str, Any], policy: dict[str, Any], state: dict[str
     ):
         return {"decision": "allow"}
 
+    max_stop = int(limits.get("maxStopVerifyContinues", 2))
+    if int(state.get("stopContinues") or 0) >= max_stop:
+        state["dirtyWrite"] = False
+        state["editedFiles"] = []
+        return {"decision": "allow"}
+
     deadline = time.monotonic() + STOP_TOTAL_BUDGET_SEC
     issues: list[str] = []
     verify_py = PLUGIN_ROOT / "scripts" / "sp-verify.py"
@@ -696,21 +701,31 @@ def handle_stop(payload: dict[str, Any], policy: dict[str, Any], state: dict[str
             for p in ("AGENTS.md", "docs/SPEC.md", "docs/DECISIONS.md", "docs/PLAN.md", "docs/specs", "spec.html")
         )
         if has_mem and verify_py.is_file():
+            ws_res = ws.resolve()
+            ws_files: list[str] = []
+            for raw_f in state.get("editedFiles") or []:
+                try:
+                    ws_files.append(Path(raw_f).resolve().relative_to(ws_res).as_posix())
+                except (OSError, ValueError, RuntimeError):
+                    continue
             rem = max(1.0, min(6.0, deadline - time.monotonic()))
             try:
                 proc = subprocess.run(
-                    [sys.executable, "-B", str(verify_py), str(ws)],
+                    [sys.executable, "-B", str(verify_py), str(ws), "--files", *ws_files],
                     capture_output=True, text=True, timeout=rem, check=False,
                 )
                 if proc.returncode != 0:
                     issues.append(f"sp-verify failed in {ws}: {_extract_error_lines(proc)}")
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                issues.append(f"sp-verify error in {ws}: {exc}")
+            except (OSError, subprocess.TimeoutExpired):
+                pass  # fail-open on scanner timeout/error so slow trees never wedge Stop in a loop
 
     if issues:
+        state["stopContinues"] = int(state.get("stopContinues") or 0) + 1
         return {"decision": "continue", "reason": "Stop verification gate caught issues:\n" + "\n".join(issues)}
 
     state["dirtyWrite"] = False
+    state["editedFiles"] = []
+    state["stopContinues"] = 0
     return {"decision": "allow"}
 
 

@@ -31,6 +31,7 @@ from _sp_common import (
     needs_phpstan_debug_retry,
     resolve_ts_configs,
     run_safe_command,
+    run_safe_command_detailed,
     safe_read_text,
     strip_fenced_blocks,
 )
@@ -542,28 +543,28 @@ def run_deterministic_gate(
             results.append({"cmd": "sp-verify.py", "exitCode": proc.returncode, "passed": proc.returncode == 0, "elapsedSec": round(time.monotonic() - t0, 3)})
             if proc.returncode != 0:
                 tail = _format_error_tail((proc.stdout or "") + "\n" + (proc.stderr or ""))
-                return {"passed": False, "failedCmd": "sp-verify.py", "results": results, "errorTail": tail}
+                return {"passed": False, "failedCmd": "sp-verify.py", "failedSegment": "sp-verify.py", "results": results, "errorTail": tail}
         except (OSError, subprocess.TimeoutExpired) as exc:
             results.append({"cmd": "sp-verify.py", "exitCode": -1, "passed": False, "elapsedSec": round(time.monotonic() - t0, 3)})
-            return {"passed": False, "failedCmd": "sp-verify.py", "results": results, "errorTail": _format_error_tail(str(exc))}
+            return {"passed": False, "failedCmd": "sp-verify.py", "failedSegment": "sp-verify.py", "results": results, "errorTail": _format_error_tail(str(exc))}
 
     for cmd in gate_cmds:
         if E2E_SKIP_RE.search(cmd):
             continue
         t0 = time.monotonic()
         try:
-            code, output = _run_safe_command(cmd, repo_root, timeout_sec)
+            code, output, failed_seg = run_safe_command_detailed(cmd, repo_root, timeout_sec)
             segs, seg_err = _split_safe_segments(cmd)
             if code > 0 and not seg_err and any(needs_phpstan_debug_retry(shlex.split(s), output) for s in segs if s.strip()):
-                code, output = _run_safe_command(f"{cmd} --debug", repo_root, timeout_sec)
+                code, output, failed_seg = run_safe_command_detailed(f"{cmd} --debug", repo_root, timeout_sec)
             results.append({"cmd": cmd, "exitCode": code, "passed": code == 0, "elapsedSec": round(time.monotonic() - t0, 3)})
             if code != 0:
-                return {"passed": False, "failedCmd": cmd, "results": results, "errorTail": _format_error_tail(output)}
+                return {"passed": False, "failedCmd": cmd, "failedSegment": failed_seg or cmd, "results": results, "errorTail": _format_error_tail(output)}
         except (OSError, subprocess.TimeoutExpired) as exc:
             results.append({"cmd": cmd, "exitCode": -1, "passed": False, "elapsedSec": round(time.monotonic() - t0, 3)})
-            return {"passed": False, "failedCmd": cmd, "results": results, "errorTail": _format_error_tail(str(exc))}
+            return {"passed": False, "failedCmd": cmd, "failedSegment": cmd, "results": results, "errorTail": _format_error_tail(str(exc))}
 
-    return {"passed": True, "failedCmd": None, "results": results, "errorTail": ""}
+    return {"passed": True, "failedCmd": None, "failedSegment": "", "results": results, "errorTail": ""}
 
 
 def _norm_rel(path: str) -> str:
@@ -714,7 +715,7 @@ def build_stage_prompt(
     )
     return (
         f"Execute ONLY `{stage['id']}` in `{repo_root}`.\n"
-        f"Fast tests only: {fast_note}. Forbidden here (runner runs them after `finish`): full `Gate-Full` ({full_note}), `sp-verify.py`, E2E.\n\n"
+        f"Fast tests + 1x fast static/lint/dead-code pre-check before finish: {fast_note}. Forbidden here (runner runs them after `finish`): full `Gate-Full` ({full_note}), `sp-verify.py`, E2E.\n\n"
         f"## Stage Spec ({stage['rawHeading']})\n{stage['body']}{pack_block}{guardrails}"
     )
 

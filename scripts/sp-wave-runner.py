@@ -37,6 +37,10 @@ def _resolve_model(raw: Any, default: str) -> str:
     return val if val in VALID_MODELS else default
 
 
+def _gate_failure_sig(gate_res: dict[str, Any]) -> tuple[str, str]:
+    return (str(gate_res.get("failedCmd") or ""), str(gate_res.get("failedSegment") or ""))
+
+
 async def run_waves() -> None:
     raw_repo = args.get("repo_root") or (WORKSPACES[0] if WORKSPACES else ".")
     lock_root = Path(str(raw_repo)).resolve()
@@ -196,13 +200,16 @@ async def _run_waves_locked() -> None:
         for r in gate_res.get("results") or []:
             gate_timings.append({"stage": sid, "cmd": r["cmd"], "elapsedSec": r.get("elapsedSec", 0.0), "passed": r["passed"]})
         attempt = 0
+        progress_bonus_used = False
+        prev_sig = _gate_failure_sig(gate_res)
         while not gate_res["passed"] and attempt < max_retries:
             attempt += 1
             retries_count += 1
             waves.heartbeat_run_lock(repo_root)
-            log(f"RETRY {sid} (#{attempt}, model={retry_model}): failedCmd={gate_res['failedCmd']}")
+            failed_check = str(gate_res.get("failedSegment") or gate_res.get("failedCmd") or "gate")
+            log(f"RETRY {sid} (#{attempt}, model={retry_model}): failedCmd={failed_check}")
             retry_prompt = waves.build_retry_prompt(
-                stage, repo_root, plan_rel, gate_res["failedCmd"], gate_res["errorTail"], plugin_root=plugin_root
+                stage, repo_root, plan_rel, failed_check, gate_res["errorTail"], plugin_root=plugin_root
             )
             fix_res = await agent(
                 retry_prompt,
@@ -222,6 +229,16 @@ async def _run_waves_locked() -> None:
             gate_res = waves.run_deterministic_gate(repo_root, plugin_root, gate_cmds, timeout_sec=gate_timeout)
             for r in gate_res.get("results") or []:
                 gate_timings.append({"stage": sid, "cmd": r["cmd"], "elapsedSec": r.get("elapsedSec", 0.0), "passed": r["passed"]})
+            if not gate_res["passed"]:
+                new_sig = _gate_failure_sig(gate_res)
+                if attempt >= max_retries and max_retries > 0 and not progress_bonus_used and new_sig != prev_sig:
+                    progress_bonus_used = True
+                    attempt -= 1
+                    log(
+                        f"RETRY-PROGRESS {sid}: gate advanced ({prev_sig[1] or prev_sig[0]} -> "
+                        f"{new_sig[1] or new_sig[0]}), granting 1 bonus retry"
+                    )
+                prev_sig = new_sig
 
         if halted_reason:
             log(f"HALT {sid}: {halted_detail}")

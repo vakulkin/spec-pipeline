@@ -215,8 +215,27 @@ def _scan_unified_diff(diff_text: str) -> list[str]:
     return issues
 
 
-def check_code_hygiene(repo_root: Path, full_scan: bool = False) -> tuple[bool, str, list[str], list[str]]:
-    """Scan git diff + untracked files when in git (or all prod files on --full-scan / non-git); report >800 LOC warnings."""
+def _scan_prod_file(
+    rel: str, fpath: Path, issues: list[str], god_warnings: list[str], *, warn_read_err: bool = False
+) -> bool:
+    """Read one prod file, check GOD_FILE_LOC_WARN, and scan each line for hygiene issues."""
+    text, read_err = safe_read_text(fpath)
+    if text is None:
+        if warn_read_err and read_err:
+            god_warnings.append(f"Skipped {rel}: {read_err}")
+        return False
+    lines = text.splitlines()
+    if len(lines) > GOD_FILE_LOC_WARN:
+        god_warnings.append(f"{rel} is {len(lines)} LOC (> {GOD_FILE_LOC_WARN} LOC cohesion threshold)")
+    for idx, line in enumerate(lines, start=1):
+        issues.extend(scan_code_line(rel, idx, line))
+    return True
+
+
+def check_code_hygiene(
+    repo_root: Path, full_scan: bool = False, only_files: list[str] | None = None
+) -> tuple[bool, str, list[str], list[str]]:
+    """Scan git diff + untracked, --files scope, or all prod files on --full-scan / non-git; report >800 LOC warnings."""
     is_git = False
     try:
         inside = subprocess.run(
@@ -229,19 +248,28 @@ def check_code_hygiene(repo_root: Path, full_scan: bool = False) -> tuple[bool, 
 
     issues: list[str] = []
     god_warnings: list[str] = []
+    if only_files is not None and not full_scan:
+        repo_res = repo_root.resolve()
+        seen_files: set[str] = set()
+        checked = 0
+        for raw in only_files:
+            try:
+                cand = Path(raw)
+                resolved = (cand if cand.is_absolute() else (repo_root / raw.replace("\\", "/").lstrip("./"))).resolve()
+                rel = resolved.relative_to(repo_res).as_posix()
+            except (OSError, ValueError, RuntimeError):
+                continue
+            if rel in seen_files or not is_prod_code_path(rel) or not (repo_root / rel).is_file():
+                continue
+            seen_files.add(rel)
+            if _scan_prod_file(rel, repo_root / rel, issues, god_warnings):
+                checked += 1
+        return is_git, f"scoped-files ({checked} prod files)", issues, god_warnings
+
     if full_scan or not is_git:
         prod_files = list_prod_files(repo_root, is_git=is_git)
         for rel, fpath in prod_files:
-            text, read_err = safe_read_text(fpath)
-            if text is None:
-                if read_err:
-                    god_warnings.append(f"Skipped {rel}: {read_err}")
-                continue
-            lines = text.splitlines()
-            if len(lines) > GOD_FILE_LOC_WARN:
-                god_warnings.append(f"{rel} is {len(lines)} LOC (> {GOD_FILE_LOC_WARN} LOC cohesion threshold)")
-            for idx, line in enumerate(lines, start=1):
-                issues.extend(scan_code_line(rel, idx, line))
+            _scan_prod_file(rel, fpath, issues, god_warnings, warn_read_err=True)
         return is_git, f"full-scan ({len(prod_files)} prod files)", issues, god_warnings
 
     try:
@@ -368,7 +396,9 @@ def run_git_status(repo_root: Path) -> str:
     return f"{lines[0].lstrip('# ').strip()} ({len(lines) - 1} changed)"
 
 
-def verify_repository(raw_input: Path, strict_budgets: bool, full_scan: bool = False) -> tuple[int, list[str]]:
+def verify_repository(
+    raw_input: Path, strict_budgets: bool, full_scan: bool = False, only_files: list[str] | None = None
+) -> tuple[int, list[str]]:
     """Run all deterministic repository memory, contract, cohesion & diff-hygiene checks."""
     if not raw_input.exists():
         return 1, [f"FAIL: repo path not found: {raw_input}"]
@@ -471,10 +501,10 @@ def verify_repository(raw_input: Path, strict_budgets: bool, full_scan: bool = F
                 failures.append(f"{rel_path}:{lineno} undefined Spec ID reference {ref_id}")
                 missing_refs += 1
 
-    is_git, hygiene_mode, diff_issues, god_warnings = check_code_hygiene(repo_root, full_scan=full_scan)
+    is_git, hygiene_mode, diff_issues, god_warnings = check_code_hygiene(repo_root, full_scan=full_scan, only_files=only_files)
     failures.extend(diff_issues)
     warnings.extend(god_warnings)
-    if (validator_warn := check_validator_registration(repo_root, agents_file, is_git)):
+    if only_files is None and (validator_warn := check_validator_registration(repo_root, agents_file, is_git)):
         warnings.append(validator_warn)
 
     verdict = "PASS" if not failures else "FAIL"
@@ -499,8 +529,9 @@ def main() -> int:
     parser.add_argument("repo_root", nargs="?", default=".", help="Target repository root or subpath")
     parser.add_argument("--strict-budgets", action="store_true", help="Strict mode used by release and wave gates (memory budget caps always fail)")
     parser.add_argument("--full-scan", action="store_true", help="Scan all production files for code hygiene even on a clean git tree")
+    parser.add_argument("--files", nargs="*", default=None, help="Scope code hygiene scan to specific repo-relative/absolute files (skips full-repo walk)")
     args = parser.parse_args()
-    code, lines_out = verify_repository(Path(args.repo_root), args.strict_budgets, full_scan=args.full_scan)
+    code, lines_out = verify_repository(Path(args.repo_root), args.strict_budgets, full_scan=args.full_scan, only_files=args.files)
     for ln in lines_out:
         print(ln)
     return code

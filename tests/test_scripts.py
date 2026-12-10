@@ -2929,6 +2929,273 @@ class ContextSignalsAndReadWarningTests(unittest.TestCase):
             self.assertEqual(parsed["cold_in"], 195000)
             self.assertEqual(parsed["model_switches"], 1)
 
+    def test_v47_batch6_targeted_vitest_progress_retry_and_prompts(self) -> None:
+        from _sp_common import run_safe_command_detailed
+
+        guard = _load_script("sp_guard_v47", "sp-guard.py")
+        for cmd in (
+            "pnpm vitest run schema-triggers backup-security",
+            "pnpm exec vitest run i18n-core",
+            "pnpm run test -- schema-triggers",
+            'npx vitest run -t "handles edge"',
+            "npx jest --testNamePattern=foo",
+        ):
+            self.assertEqual(guard.detect_test_command_kind(cmd), "targeted", cmd)
+        for cmd in (
+            "pnpm vitest run",
+            "pnpm vitest run --reporter verbose",
+            "pnpm vitest run --config vitest.config.ts",
+            "pnpm vitest run -c vitest.config.ts",
+            "pnpm vitest run .",
+            "pnpm run test",
+        ):
+            self.assertEqual(guard.detect_test_command_kind(cmd), "full", cmd)
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = [td]
+            policy = {"limits": {"maxFullTestRunsWithoutTargeted": 1}}
+            state: dict = {
+                "consecutiveFailures": 0,
+                "failedTargets": {},
+                "fullTestRuns": 0,
+                "dirtySinceTargetedTest": False,
+                "reads": {},
+            }
+            guard.handle_post_tool_use({"toolCall": {"name": "run_command", "args": {"CommandLine": "pnpm run test"}}, "workspacePaths": ws, "error": "exit 1"}, state)
+            guard.handle_post_tool_use({"toolCall": {"name": "edit_file", "args": {"Path": str(Path(td) / "src" / "a.ts")}}, "workspacePaths": ws}, state)
+            self.assertEqual(
+                guard.handle_pre_tool_use({"toolCall": {"name": "run_command", "args": {"CommandLine": "pnpm vitest run schema-triggers"}}, "workspacePaths": ws}, policy, state)["decision"],
+                "allow",
+            )
+            guard.handle_post_tool_use({"toolCall": {"name": "run_command", "args": {"CommandLine": "pnpm vitest run schema-triggers"}}, "workspacePaths": ws}, state)
+            self.assertFalse(state["dirtySinceTargetedTest"])
+            self.assertEqual(
+                guard.handle_pre_tool_use({"toolCall": {"name": "run_command", "args": {"CommandLine": "pnpm run test"}}, "workspacePaths": ws}, policy, state)["decision"],
+                "allow",
+            )
+
+            repo = _init_feature_repo(td, plan="# Plan\n\n## Stage-1 [ ] Core\nTarget files:\n- src/a.ts\n")
+            (repo / "step1.py").write_text("import sys\nsys.exit(1)\n", encoding="utf-8")
+            (repo / "step2.py").write_text("import sys\nsys.exit(1)\n", encoding="utf-8")
+            (repo / "AGENTS.md").write_text("# Agents\nGate-Full: `python3 step1.py && python3 step2.py`\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "init-gates")
+
+            rc, _, seg = run_safe_command_detailed("python3 step1.py && python3 step2.py", repo, 30)
+            self.assertEqual(rc, 1)
+            self.assertEqual(seg, "python3 step1.py")
+            g0 = waves.run_deterministic_gate(repo, PLUGIN_ROOT, ["python3 step1.py && python3 step2.py"])
+            self.assertFalse(g0["passed"])
+            self.assertEqual(g0["failedSegment"], "python3 step1.py")
+
+            fix_prompts: list[str] = []
+
+            async def advancing_agent(prompt, schema=None, role="", type_name="", workspace="", model=""):
+                if role.startswith("Wave "):
+                    (repo / "src").mkdir(exist_ok=True)
+                    (repo / "src" / "a.ts").write_text("export const a = 1;\n", encoding="utf-8")
+                elif role.startswith("Fix "):
+                    fix_prompts.append(prompt)
+                    if len(fix_prompts) == 1:
+                        (repo / "step1.py").write_text("print('ok1')\n", encoding="utf-8")
+                    else:
+                        (repo / "step2.py").write_text("print('ok2')\n", encoding="utf-8")
+                return {"status": "done", "summary": "ok", "blocker": "", "changed_files": ["src/a.ts"]}
+
+            report, _ = _run_runner({"repo_root": str(repo), "auto_commit": "off", "max_retries": 1, "run_final_sync": False}, advancing_agent)
+            self.assertIsNone(report["haltedReason"])
+            self.assertEqual(report["completed"], ["Stage-1"])
+            self.assertEqual(report["retries"], 2)
+            self.assertIn("python3 step1.py", fix_prompts[0])
+            self.assertIn("python3 step2.py", fix_prompts[1])
+
+            # Stalled gate (same failing segment after retry #1) does NOT get a bonus retry
+            stall_dir = Path(td) / "stall"
+            stall_dir.mkdir()
+            repo_stall = _init_feature_repo(str(stall_dir), plan="# Plan\n\n## Stage-1 [ ] Core\nTarget files:\n- src/a.ts\n")
+            (repo_stall / "step1.py").write_text("import sys\nsys.exit(1)\n", encoding="utf-8")
+            (repo_stall / "AGENTS.md").write_text("# Agents\nGate-Full: `python3 step1.py`\n", encoding="utf-8")
+            _git(repo_stall, "add", ".")
+            _git(repo_stall, "commit", "-q", "-m", "stall-init")
+
+            async def noop_agent(prompt, schema=None, role="", type_name="", workspace="", model=""):
+                return {"status": "done", "summary": "ok", "blocker": "", "changed_files": []}
+
+            report_stall, _ = _run_runner({"repo_root": str(repo_stall), "auto_commit": "off", "max_retries": 1, "run_final_sync": False}, noop_agent)
+            self.assertEqual(report_stall["haltedReason"], "Stage-1_gate_failed")
+            self.assertEqual(report_stall["retries"], 1)
+
+        worker_md = (PLUGIN_ROOT / "agents" / "sp-wave-worker.md").read_text(encoding="utf-8")
+        self.assertIn("static/type/lint/dead-code check once before `finish`", worker_md)
+        ship_md = (PLUGIN_ROOT / "skills" / "sp-ship" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("never mix implementation fixes into the `/sp-ship` chat", ship_md)
+        plan_md = (PLUGIN_ROOT / "skills" / "sp-plan" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("Exact target prod + test file paths", plan_md)
+
+    def test_v48_batch7_per_segment_timeout_stoploss_unlock_and_research_caps(self) -> None:
+        from _sp_common import run_safe_command_detailed
+
+        guard = _load_script("sp_guard_v48", "sp-guard.py")
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            # 1) Per-segment timeout: two 0.6s segments succeed with timeout=1
+            chain_ok = "python3 -c \"import time; time.sleep(0.6)\" && python3 -c \"import time; time.sleep(0.6)\""
+            rc_ok, _, seg_ok = run_safe_command_detailed(chain_ok, repo, 1)
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(seg_ok, "")
+
+            # 2) Hanging segment 2 reports rc=-1, exact failedSegment, flushed partial output, and timed out
+            seg1 = "python3 -c \"print('seg1-ok')\""
+            seg2 = "python3 -c \"import sys, time; print('hung-here'); sys.stdout.flush(); time.sleep(3)\""
+            chain_hang = f"{seg1} && {seg2}"
+            rc_to, out_to, seg_to = run_safe_command_detailed(chain_hang, repo, 1)
+            self.assertEqual(rc_to, -1)
+            self.assertEqual(seg_to, seg2)
+            self.assertIn("timed out", out_to)
+            self.assertIn("hung-here", out_to)
+
+            g_to = waves.run_deterministic_gate(repo, PLUGIN_ROOT, [chain_hang], timeout_sec=1)
+            self.assertFalse(g_to["passed"])
+            self.assertEqual(g_to["failedSegment"], seg2)
+            self.assertEqual(g_to["results"][-1]["exitCode"], -1)
+
+            # 3) Stop-loss unlock: explicit read_file hint + suppressed "Already read" warning + clear on read
+            f = repo / "a.py"
+            f.write_text("x = 1\n", encoding="utf-8")
+            ws = [str(repo)]
+            state: dict = {"consecutiveFailures": 0, "failedTargets": {}, "dirtyWrite": False, "reads": {}}
+            policy = {"limits": {"maxConsecutiveToolFailures": 2}}
+
+            guard.handle_post_tool_use({"toolCall": {"name": "read_file", "args": {"Path": str(f)}}, "workspacePaths": ws}, state)
+            for _ in range(2):
+                guard.handle_post_tool_use(
+                    {"toolCall": {"name": "edit_file", "args": {"Path": str(f)}}, "workspacePaths": ws, "error": "target not found"},
+                    state,
+                )
+
+            denied = guard.handle_pre_tool_use(
+                {"toolCall": {"name": "edit_file", "args": {"Path": str(f)}}, "workspacePaths": ws},
+                policy,
+                state,
+            )
+            self.assertEqual(denied["decision"], "deny")
+            self.assertIn("read_file", denied["reason"])
+            self.assertIn("a.py", denied["reason"])
+
+            unlock_pre = guard.handle_pre_tool_use(
+                {"toolCall": {"name": "read_file", "args": {"Path": str(f)}}, "workspacePaths": ws},
+                policy,
+                state,
+            )
+            self.assertEqual(unlock_pre, {"decision": "allow"})
+
+            guard.handle_post_tool_use(
+                {"toolCall": {"name": "read_file", "args": {"Path": str(f)}}, "workspacePaths": ws},
+                state,
+            )
+            unblocked = guard.handle_pre_tool_use(
+                {"toolCall": {"name": "edit_file", "args": {"Path": str(f)}}, "workspacePaths": ws},
+                policy,
+                state,
+            )
+            self.assertEqual(unblocked["decision"], "allow")
+
+        for rel_skill in ("skills/sp-refactor/SKILL.md", "skills/sp-discover/SKILL.md"):
+            content = (PLUGIN_ROOT / rel_skill).read_text(encoding="utf-8")
+            self.assertIn('Model="flash"', content, rel_skill)
+            self.assertIn("<= 25 read_file", content, rel_skill)
+
+    def test_v49_stop_hook_scoped_files_timeout_fail_open_and_loop_cap(self) -> None:
+        from unittest import mock
+
+        guard = _load_script("sp_guard_v49", "sp-guard.py")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "nongit_wp"
+            (repo / "scripts").mkdir(parents=True)
+            (repo / "legacy").mkdir(parents=True)
+            (repo / "src").mkdir(parents=True)
+            (repo / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+            (repo / "scripts" / "pull.sh").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+            (repo / "legacy" / "bad.php").write_text("<?php var_dump($x);\n", encoding="utf-8")
+            (repo / "src" / "dirty.js").write_text("debugger;\n", encoding="utf-8")
+
+            # 1) sp-verify --files scopes hygiene without full-scan; omitting --files still catches untouched bad.php
+            scoped_sh = run_script("sp-verify.py", [str(repo), "--files", "scripts/pull.sh"])
+            self.assertEqual(scoped_sh.returncode, 0, scoped_sh.stdout + scoped_sh.stderr)
+            self.assertIn("scoped-files (0 prod files)", scoped_sh.stdout)
+
+            for arg in ("src/dirty.js", str(repo / "src" / "dirty.js")):
+                scoped_js = run_script("sp-verify.py", [str(repo), "--files", arg])
+                self.assertNotEqual(scoped_js.returncode, 0, arg)
+                self.assertIn("scoped-files (1 prod files)", scoped_js.stdout)
+                self.assertIn("src/dirty.js:1", scoped_js.stdout)
+
+            full_nongit = run_script("sp-verify.py", [str(repo)])
+            self.assertNotEqual(full_nongit.returncode, 0)
+            self.assertIn("full-scan", full_nongit.stdout)
+            self.assertIn("legacy/bad.php:1", full_nongit.stdout)
+
+            # 2) sp-guard PostToolUse + Stop on non-git repo skips untouched legacy/bad.php, catches edited dirty.js
+            dd = root / "data"
+            env = {"PLUGIN_ROOT": str(PLUGIN_ROOT), "PLUGIN_DATA": str(dd)}
+
+            def run_g(payload: dict) -> dict:
+                proc = run_script("sp-guard.py", [], stdin_data=json.dumps(payload), env=env)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                return json.loads(proc.stdout)
+
+            run_g({
+                "hookEventName": "PostToolUse", "conversationId": "v49a", "lastUserInput": "fix pull.sh",
+                "workspacePaths": [str(repo)], "toolCall": {"name": "edit_file", "args": {"Path": "scripts/pull.sh"}},
+            })
+            stop_sh = run_g({
+                "hookEventName": "Stop", "conversationId": "v49a", "lastUserInput": "fix pull.sh",
+                "terminationReason": "NO_TOOL_CALL", "continuationActive": False, "workspacePaths": [str(repo)],
+            })
+            self.assertEqual(stop_sh.get("decision"), "allow")
+
+            run_g({
+                "hookEventName": "PostToolUse", "conversationId": "v49b", "lastUserInput": "fix dirty.js",
+                "workspacePaths": [str(repo)], "toolCall": {"name": "edit_file", "args": {"Path": "src/dirty.js"}},
+            })
+            stop_js = run_g({
+                "hookEventName": "Stop", "conversationId": "v49b", "lastUserInput": "fix dirty.js",
+                "terminationReason": "NO_TOOL_CALL", "continuationActive": False, "workspacePaths": [str(repo)],
+            })
+            self.assertEqual(stop_js.get("decision"), "continue")
+            self.assertIn("src/dirty.js", stop_js.get("reason", ""))
+
+            # 3) TimeoutExpired in handle_stop fails open and clears dirtyWrite
+            t_state = {"dirtyWrite": True, "editedFiles": [str(repo / "scripts" / "pull.sh")], "stopContinues": 0}
+            with mock.patch.object(guard.subprocess, "run", side_effect=subprocess.TimeoutExpired(["sp-verify"], 6.0)):
+                t_out = guard.handle_stop(
+                    {"terminationReason": "NO_TOOL_CALL", "continuationActive": False, "workspacePaths": [str(repo)]},
+                    {"limits": {"requireStopVerifyOnWrite": True, "maxStopVerifyContinues": 2}},
+                    t_state,
+                )
+            self.assertEqual(t_out.get("decision"), "allow")
+            self.assertFalse(t_state["dirtyWrite"])
+
+            # 4) 3 consecutive Stop calls on unfixed AGENTS.md (TBD) -> continue, continue, allow; new edit resets stopContinues
+            (repo / "AGENTS.md").write_text("# Agents\nTBD\n", encoding="utf-8")
+            run_g({
+                "hookEventName": "PostToolUse", "conversationId": "v49c", "lastUserInput": "edit doc",
+                "workspacePaths": [str(repo)], "toolCall": {"name": "edit_file", "args": {"Path": "AGENTS.md"}},
+            })
+            stop_payload = {
+                "hookEventName": "Stop", "conversationId": "v49c", "lastUserInput": "edit doc",
+                "terminationReason": "NO_TOOL_CALL", "continuationActive": False, "workspacePaths": [str(repo)],
+            }
+            self.assertEqual(run_g(stop_payload).get("decision"), "continue")
+            self.assertEqual(run_g(stop_payload).get("decision"), "continue")
+            self.assertEqual(run_g(stop_payload).get("decision"), "allow")
+            run_g({
+                "hookEventName": "PostToolUse", "conversationId": "v49c", "lastUserInput": "edit doc",
+                "workspacePaths": [str(repo)], "toolCall": {"name": "edit_file", "args": {"Path": "AGENTS.md"}},
+            })
+            self.assertEqual(run_g(stop_payload).get("decision"), "continue")
+
 
 if __name__ == "__main__":
     unittest.main()

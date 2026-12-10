@@ -564,43 +564,129 @@ def _split_safe_segments(cmd: str) -> tuple[list[str], str]:
     return segs, ""
 
 
-def run_safe_command(cmd: str, cwd: Path, timeout: int) -> tuple[int, str]:
-    """Run `a && b` command lines with shell=False. Returns (exit code, output); -2 = rejected, 127 = not found."""
+def _to_text(val: Any) -> str:
+    """Safely decode subprocess byte/str output fragments."""
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="replace")
+    return str(val) if val else ""
+
+
+def run_safe_command_detailed(
+    cmd: str, cwd: Path, timeout: int, *, total_timeout: int | None = None
+) -> tuple[int, str, str]:
+    """Run `a && b` command lines with shell=False. Returns (exit code, output, failed_segment); -2 = rejected, -1 = timeout, 127 = not found."""
     segs, err = _split_safe_segments(cmd.strip())
     if err:
-        return -2, err
-    deadline = time.monotonic() + timeout
+        return -2, err, ""
+    total_cap = total_timeout if total_timeout is not None else min(timeout * max(1, len(segs)), max(timeout, 300))
+    deadline = time.monotonic() + total_cap
     workdir = Path(cwd)
     out: list[str] = []
     for seg in segs:
+        clean_seg = seg.strip()
         try:
             toks = shlex.split(seg)
         except ValueError as exc:
-            return -2, f"cannot parse command: {exc}"
+            return -2, f"cannot parse command: {exc}", clean_seg
         env = os.environ.copy()
         while toks and ENV_ASSIGN_RE.match(toks[0]):
             key, val = toks.pop(0).split("=", 1)
             env[key] = val
         if not toks:
-            return -2, "empty command segment"
+            return -2, "empty command segment", clean_seg
         if toks[0] == "cd":
             if len(toks) != 2:
-                return -2, "cd needs exactly one argument"
+                return -2, "cd needs exactly one argument", clean_seg
             workdir = (workdir / toks[1]).resolve()
             if not workdir.is_dir():
-                return 1, f"cd: no such directory: {toks[1]}"
+                return 1, f"cd: no such directory: {toks[1]}", clean_seg
             continue
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise subprocess.TimeoutExpired(cmd, timeout)
+            return -1, f"Command {clean_seg!r} skipped: total chain timeout ({total_cap}s) exceeded", clean_seg
+        seg_timeout = min(float(timeout), remaining)
         try:
             proc = subprocess.run(
                 toks, shell=False, cwd=str(workdir), env=env,
-                capture_output=True, text=True, timeout=remaining, check=False,
+                capture_output=True, text=True, timeout=seg_timeout, check=False,
             )
+        except subprocess.TimeoutExpired as exc:
+            partial = (_to_text(exc.stdout) + "\n" + _to_text(exc.stderr)).strip()
+            if partial:
+                out.append(partial)
+            out.append(f"Command {clean_seg!r} timed out after {round(seg_timeout, 1)}s")
+            return -1, "\n".join(out), clean_seg
         except FileNotFoundError as exc:
-            return 127, f"command not found: {toks[0]} ({exc})"
+            return 127, f"command not found: {toks[0]} ({exc})", clean_seg
         out.append((proc.stdout or "") + (proc.stderr or ""))
         if proc.returncode != 0:
-            return proc.returncode, "\n".join(out)
-    return 0, "\n".join(out)
+            return proc.returncode, "\n".join(out), clean_seg
+    return 0, "\n".join(out), ""
+
+
+def run_safe_command(cmd: str, cwd: Path, timeout: int) -> tuple[int, str]:
+    """Run `a && b` command lines with shell=False. Returns (exit code, output); -2 = rejected, 127 = not found."""
+    code, out, _ = run_safe_command_detailed(cmd, cwd, timeout)
+    return code, out
+
+
+SHELL_SEPARATORS = {"&&", "||", ";", "|", "&", "\n"}
+COMMAND_WRAPPERS = {"env", "command", "builtin", "nohup", "time", "sudo"}
+SHELL_NAMES = {"bash", "sh", "zsh", "dash", "ksh"}
+
+
+def split_shell_segments(cmd: str) -> list[list[str]]:
+    """Tokenize a shell command into pipeline/statement segments, handling line continuations and quotes."""
+    normalized = re.sub(r"\\\r?\n", " ", cmd)
+    try:
+        lex = shlex.shlex(normalized, posix=True, punctuation_chars=";&|\n")
+        lex.whitespace_split = True
+        tokens = list(lex)
+    except ValueError:
+        raw_parts = re.split(r"(&&|\|\||[;\n|&])", normalized)
+        tokens = []
+        for part in raw_parts:
+            if part in SHELL_SEPARATORS:
+                tokens.append(part)
+            else:
+                tokens.extend(t.strip("\"'") for t in part.split() if t.strip("\"'"))
+
+    segments: list[list[str]] = []
+    cur: list[str] = []
+    for tok in tokens:
+        if tok in SHELL_SEPARATORS or set(tok) <= set(";&|\n"):
+            if cur:
+                segments.append(cur)
+                cur = []
+        else:
+            cur.append(tok)
+    if cur:
+        segments.append(cur)
+    return segments
+
+
+def shell_c_script(rest: list[str]) -> str | None:
+    """Script text of `<shell> [-flags] -c <script>` (also combined flags such as `-lc`)."""
+    for i, tok in enumerate(rest):
+        if not tok.startswith("-") or tok == "--":
+            return None
+        if not tok.startswith("--") and "c" in tok[1:]:
+            return rest[i + 1] if i + 1 < len(rest) else None
+    return None
+
+
+def strip_command_wrappers(seg: list[str]) -> int:
+    idx = 0
+    while idx < len(seg):
+        word = seg[idx]
+        base = Path(word).name.lower()
+        if "=" in word and not word.startswith("-") and "/" not in word.split("=", 1)[0]:
+            idx += 1
+            continue
+        if base in COMMAND_WRAPPERS:
+            idx += 1
+            while idx < len(seg) and seg[idx].startswith("-"):
+                idx += 1
+            continue
+        break
+    return idx
