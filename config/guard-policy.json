@@ -11,6 +11,17 @@
       "swarm-ok"
     ],
     "requireStopVerifyOnWrite": true,
-    "maxStopVerifyContinues": 2
+    "maxStopVerifyContinues": 2,
+    "contextWindowTokens": 500000,
+    "contextWarnTokens": 120000,
+    "contextHighTokens": 250000,
+    "contextCriticalTokens": 400000,
+    "enableContextNotice": true,
+    "enableMcpCheck": true,
+    "enablePreflightCheck": true,
+    "globalMcpAllowlist": [
+      "cloudflare",
+      "gsheets"
+    ]
   }
 }

@@ -78,11 +78,18 @@ def parse_transcript(tp: Path, label: str = "") -> dict[str, Any]:
     command = ""
     prev_model: str | None = None
     seen_reads: set[tuple[str, str, str]] = set()
+    pre_compact_reads: set[tuple[str, str, str]] = set()
     duplicate_reads = 0
+    post_compact_reads = 0
+    compacts = 0
     workspace_paths: set[str] = set()
 
     for i, ev in enumerate(events):
-        if ev.get("type") == "USER_INPUT":
+        if ev.get("type") == "CHECKPOINT":
+            compacts += 1
+            pre_compact_reads.update(seen_reads)
+            seen_reads.clear()
+        elif ev.get("type") == "USER_INPUT":
             prompts += 1
             raw_ui = str(ev.get("content") or "")
             if not command:
@@ -126,8 +133,16 @@ def parse_transcript(tp: Path, label: str = "") -> dict[str, Any]:
                     key = (fpath, str(args.get("StartLine") or ""), str(args.get("EndLine") or ""))
                     if fpath and key in seen_reads:
                         duplicate_reads += 1
+                    elif fpath and key in pre_compact_reads:
+                        post_compact_reads += 1
+                        seen_reads.add(key)
                     elif fpath:
                         seen_reads.add(key)
+                elif nm in ("edit_file", "write_file"):
+                    fpath = str(args.get("Path") or args.get("path") or "").strip().strip('"')
+                    if fpath:
+                        seen_reads = {k for k in seen_reads if k[0] != fpath}
+                        pre_compact_reads = {k for k in pre_compact_reads if k[0] != fpath}
                 elif nm == "run_command":
                     cmd = str(args.get("CommandLine") or "")
                     _collect_ws_paths(cmd, workspace_paths)
@@ -177,6 +192,8 @@ def parse_transcript(tp: Path, label: str = "") -> dict[str, Any]:
         "guard_denials": guard_denials,
         "nm_reads": nm_reads,
         "duplicate_reads": duplicate_reads,
+        "post_compact_reads": post_compact_reads,
+        "compacts": compacts,
     }
 
 
@@ -221,16 +238,18 @@ def print_comparison(rows: list[dict[str, Any]], baseline: dict[str, Any]) -> No
     tot_empty = sum(r["sp_context_empty"] for r in rows)
     tot_nm = sum(r["nm_reads"] for r in rows)
     tot_dup = sum(r["duplicate_reads"] for r in rows)
+    tot_cmp_dup = sum(r.get("post_compact_reads", 0) for r in rows)
+    tot_cmp = sum(r.get("compacts", 0) for r in rows)
 
     print(f"# Session Comparison ({len(rows)} sessions vs Baseline v{baseline.get('pluginVersion', '?')})")
-    print("| Session | Command | Role | Prompts | Turns | Uncached In | Cold% | Cache Read | Output | Max Ctx | Denials | Empty Ctx | NM Reads | Dup Reads |")
-    print("| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    print("| Session | Command | Role | Prompts | Turns | Uncached In | Cold% | Cache Read | Output | Max Ctx | Denials | Empty Ctx | NM Reads | Dup Reads | CmpDup | Cmp |")
+    print("| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for r in rows:
         cold_pct = (r["cold_in"] / r["uncached_in"] * 100.0) if r["uncached_in"] else 0.0
         print(
             f"| {r['label']} | `{r['command']}` | {r.get('role', 'main')} | {r['prompts']} | {r['turns']} | {_fmt_k(r['uncached_in'])} | {cold_pct:.0f}% | {_fmt_k(r['cache_read'])} "
             f"| {_fmt_k(r['output'])} | {_fmt_k(r['max_ctx'])} | {r['guard_denials']} "
-            f"| {r['sp_context_empty']} | {r['nm_reads']} | {r['duplicate_reads']} |"
+            f"| {r['sp_context_empty']} | {r['nm_reads']} | {r['duplicate_reads']} | {r.get('post_compact_reads', 0)} | {r.get('compacts', 0)} |"
         )
     print("\n## Avg Per Session vs Completed-Stage Baseline")
     print("| KPI | Current Avg/Sum | Baseline v4.2.0 | Delta |")
@@ -243,6 +262,8 @@ def print_comparison(rows: list[dict[str, Any]], baseline: dict[str, Any]) -> No
     print(f"| Empty Context Packs (sum) | {tot_empty} | {agg.get('spContextEmpty', 0)} | - |")
     print(f"| node_modules Reads (sum) | {tot_nm} | 28 | - |")
     print(f"| Duplicate Reads (sum) | {tot_dup} | - | - |")
+    print(f"| Post-Compact Re-Reads (sum) | {tot_cmp_dup} | - | - |")
+    print(f"| Compactions (sum) | {tot_cmp} | - | - |")
 
     main_rows = [r for r in rows if r.get("role") == "main"]
     wave_rows = [r for r in rows if WAVE_WORK_RE.match(r.get("command", ""))]
@@ -306,9 +327,15 @@ def main() -> int:
                 tps.append(p)
     elif ns.latest > 0:
         cands = glob.glob(str(brain / "*" / ".system_generated" / "logs" / "transcript.jsonl"))
-        cands.sort(key=os.path.getmtime, reverse=True)
+        cands_mt: list[tuple[float, str]] = []
+        for p_str in cands:
+            try:
+                cands_mt.append((os.path.getmtime(p_str), p_str))
+            except OSError:
+                continue
+        cands_mt.sort(reverse=True)
         scan_cap = max(ns.latest * 10, 60) if (ns.only_builds or ns.repo) else ns.latest
-        tps = [Path(p) for p in cands[:scan_cap]]
+        tps = [Path(p_str) for _, p_str in cands_mt[:scan_cap]]
 
     if not tps:
         print("No matching transcripts found.")

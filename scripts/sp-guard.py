@@ -27,6 +27,12 @@ from _sp_common import (  # noqa: E402
     strip_command_wrappers as _strip_wrappers,
 )
 
+from _sp_session_hooks import (  # noqa: E402
+    DEFAULT_SESSION_LIMITS,
+    handle_pre_invocation,
+    handle_session_start,
+    merge_session_policy_limits,
+)
 try:
     import fcntl
 except ImportError:  # pragma: no cover (non-POSIX fallback)
@@ -65,6 +71,7 @@ def load_policy() -> dict[str, Any]:
         "swarmOptInTokens": ["/teamwork", "/swarm", "swarm-ok"],
         "requireStopVerifyOnWrite": True,
         "maxStopVerifyContinues": 2,
+        **{k: list(v) if isinstance(v, list) else v for k, v in DEFAULT_SESSION_LIMITS.items()},
     }
     for cfg_path in (DEFAULT_POLICY_PATH, data_dir() / "guard-policy.json"):
         if not cfg_path.is_file():
@@ -92,6 +99,7 @@ def load_policy() -> dict[str, Any]:
             clean_toks = [str(t).strip().lower() for t in raw_toks if isinstance(t, str) and len(t.strip()) >= 2]
             if clean_toks:
                 limits["swarmOptInTokens"] = clean_toks
+        merge_session_policy_limits(raw_lim, limits)
     return {"limits": limits}
 
 
@@ -130,6 +138,8 @@ def load_state(path: Path, last_user_input: str) -> dict[str, Any]:
         "stopContinues": 0,
         "lastUserInput": last_user_input,
         "reads": {},
+        "seenCompacts": 0,
+        "ctxNotifiedBucket": "",
     }
     if path.is_file() and not path.is_symlink():
         try:
@@ -138,6 +148,11 @@ def load_state(path: Path, last_user_input: str) -> dict[str, Any]:
                 raw_reads = loaded.get("reads")
                 if isinstance(raw_reads, dict):  # read log survives new prompts: it tracks the whole conversation
                     st["reads"] = {str(k): v for k, v in raw_reads.items() if isinstance(v, list)}
+                st["seenCompacts"] = max(0, int(loaded.get("seenCompacts") or 0))
+                st["ctxNotifiedBucket"] = str(loaded.get("ctxNotifiedBucket") or "")
+                for tk in ("txPath", "txSize", "txPrompts", "txCompacts"):
+                    if tk in loaded:
+                        st[tk] = loaded[tk]
                 st["consecutiveFailures"] = int(loaded.get("consecutiveFailures") or 0)
                 st["dirtyWrite"] = bool(loaded.get("dirtyWrite", False))
                 st["stopContinues"] = max(0, int(loaded.get("stopContinues") or 0))
@@ -554,8 +569,8 @@ def handle_pre_tool_use(payload: dict[str, Any], policy: dict[str, Any], state: 
             return {
                 "decision": "deny",
                 "reason": (
-                    "Full test suite already ran this turn. Verify edits with targeted "
-                    "'npx vitest run <file>' first, then run full 'npm run test' once at the final gate."
+                    "Full test suite already ran this turn. Verify edits with a targeted "
+                    "test command (Gate-Fast) first, then run the full test suite (Gate-Full) once at the final gate."
                 ),
             }
 
@@ -750,26 +765,32 @@ def _main() -> int:
     if not isinstance(payload, dict):
         print(json.dumps({"decision": "allow"}))
         return 0
-
-    policy = load_policy()
     event = str(payload.get("hookEventName") or "")
-    conv_id = str(payload.get("conversationId") or "default")
-    last_user = str(payload.get("lastUserInput") or "")
-    s_path = state_file_for(conv_id)
-
-    with state_lock(s_path):
-        state = load_state(s_path, last_user)
-        if event == "PreToolUse":
-            out = handle_pre_tool_use(payload, policy, state)
-        elif event == "PostToolUse":
-            out = handle_post_tool_use(payload, state)
-            save_state(s_path, state)
-        elif event == "Stop":
-            out = handle_stop(payload, policy, state)
-            save_state(s_path, state)
-        else:
-            out = {}
-
+    try:
+        policy = load_policy()
+        conv_id = str(payload.get("conversationId") or "default")
+        last_user = str(payload.get("lastUserInput") or "")
+        s_path = state_file_for(conv_id)
+        with state_lock(s_path):
+            state = load_state(s_path, last_user)
+            if event == "PreToolUse":
+                out = handle_pre_tool_use(payload, policy, state)
+            elif event == "PostToolUse":
+                out = handle_post_tool_use(payload, state)
+                save_state(s_path, state)
+            elif event == "Stop":
+                out = handle_stop(payload, policy, state)
+                save_state(s_path, state)
+            elif event == "PreInvocation":
+                out, changed = handle_pre_invocation(payload, policy, state, _is_subagent_or_wave_worker(payload, last_user), PLUGIN_ROOT)
+                if changed:
+                    save_state(s_path, state)
+            elif event == "SessionStart":
+                out = handle_session_start(payload, policy, PLUGIN_ROOT, _is_subagent_or_wave_worker(payload, last_user))
+            else:
+                out = {}
+    except Exception:
+        out = {} if event in ("PreInvocation", "SessionStart") else {"decision": "allow"}
     print(json.dumps(out, ensure_ascii=False))
     return 0
 

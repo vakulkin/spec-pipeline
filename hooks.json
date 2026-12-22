@@ -1,5 +1,19 @@
 {
   "sp-governor": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 -B ./scripts/sp-guard.py",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 -B ./scripts/sp-guard.py",
+        "timeout": 5
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "run_command|edit_file|write_file|read_file|swarm",

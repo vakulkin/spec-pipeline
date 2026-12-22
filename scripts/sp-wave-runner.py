@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import sys
 import time
@@ -41,21 +42,75 @@ def _gate_failure_sig(gate_res: dict[str, Any]) -> tuple[str, str]:
     return (str(gate_res.get("failedCmd") or ""), str(gate_res.get("failedSegment") or ""))
 
 
+def _safe_run_preflight(repo_root: Path, plugin_root: Path, stage_ids: list[str] | None = None) -> dict[str, Any] | None:
+    pf_path = plugin_root / "scripts" / "sp-preflight.py"
+    if not pf_path.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("sp_preflight_mod", pf_path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.run_preflight(repo_root, plugin_root, stages=stage_ids)
+    except Exception:
+        return None
+
+
+def _safe_tokens_used() -> dict[str, Any] | None:
+    fn = globals().get("tokens_used")
+    if not callable(fn):
+        return None
+    try:
+        val = fn()
+        return dict(val) if isinstance(val, dict) else None
+    except Exception:
+        return None
+
+
 async def run_waves() -> None:
     raw_repo = args.get("repo_root") or (WORKSPACES[0] if WORKSPACES else ".")
     lock_root = Path(str(raw_repo)).resolve()
     ok, detail = waves.acquire_run_lock(lock_root)
     if not ok:
         log(f"HALT: {detail}")
-        print(json.dumps({"completed": [], "haltedReason": "runner_locked", "haltedDetail": detail, "finalSyncRan": False}, ensure_ascii=False))
+        print(json.dumps({"completed": [], "haltedReason": "runner_locked", "haltedDetail": detail, "finalSyncRan": False, "tokensUsed": _safe_tokens_used()}, ensure_ascii=False))
         return
+    max_tokens = max(0, int(args.get("max_tokens") or 0))
+    max_seconds = max(0, int(args.get("max_seconds") or 0))
+    wb = globals().get("with_budget")
+    budget_exc = globals().get("BudgetExceeded")
+    progress: dict[str, Any] = {"completed": [], "changedFiles": [], "commits": []}
     try:
-        await _run_waves_locked()
+        if (max_tokens > 0 or max_seconds > 0) and callable(wb):
+            wb_kwargs: dict[str, Any] = {}
+            if max_tokens > 0:
+                wb_kwargs["max_tokens"] = max_tokens
+            if max_seconds > 0:
+                wb_kwargs["max_seconds"] = max_seconds
+            try:
+                await wb(lambda: _run_waves_locked(progress), **wb_kwargs)
+            except BaseException as exc:
+                if isinstance(budget_exc, type) and issubclass(budget_exc, BaseException) and isinstance(exc, budget_exc):
+                    log(f"HALT: budget_exceeded ({exc})")
+                    print(json.dumps({
+                        "completed": progress["completed"],
+                        "haltedReason": "budget_exceeded",
+                        "haltedDetail": str(exc),
+                        "changedFiles": progress["changedFiles"],
+                        "commits": progress["commits"],
+                        "finalSyncRan": False,
+                        "tokensUsed": _safe_tokens_used(),
+                    }, ensure_ascii=False))
+                    return
+                raise
+        else:
+            await _run_waves_locked(progress)
     finally:
         waves.release_run_lock(lock_root)
 
 
-async def _run_waves_locked() -> None:
+async def _run_waves_locked(progress: dict[str, Any] | None = None) -> None:
     run_t0 = time.monotonic()
     phase("Init & Plan Scan")
     raw_repo = args.get("repo_root") or (WORKSPACES[0] if WORKSPACES else ".")
@@ -105,6 +160,39 @@ async def _run_waves_locked() -> None:
         auto_commit_mode = "off"
     start_sha = waves.git_head_sha(repo_root) or (waves.GIT_EMPTY_TREE if git_info["isGit"] else "")
 
+    strict_pf = bool(args.get("strict_preflight", False))
+    preflight_report = _safe_run_preflight(repo_root, plugin_root, stage_ids=[s["id"] for s in stages])
+    if preflight_report is None and strict_pf:
+        log("HALT: preflight_error (sp-preflight.py unavailable or failed)")
+        print(json.dumps({
+            "completed": [],
+            "haltedReason": "preflight_failed",
+            "haltedDetail": "sp-preflight.py unavailable or failed",
+            "changedFiles": [],
+            "commits": [],
+            "preflight": None,
+            "finalSyncRan": False,
+            "tokensUsed": _safe_tokens_used(),
+        }, ensure_ascii=False, indent=2))
+        return
+    if preflight_report:
+        if preflight_report["status"] == "READY":
+            log("PreFlight: READY")
+        else:
+            log("PreFlight WARN: " + " | ".join(preflight_report.get("issues") or []))
+            if strict_pf:
+                print(json.dumps({
+                    "completed": [],
+                    "haltedReason": "preflight_failed",
+                    "haltedDetail": "; ".join(preflight_report.get("issues") or []),
+                    "changedFiles": [],
+                    "commits": [],
+                    "preflight": preflight_report,
+                    "finalSyncRan": False,
+                    "tokensUsed": _safe_tokens_used(),
+                }, ensure_ascii=False, indent=2))
+                return
+
     log(
         f"Repo={repo_root.name} | Pending={len(stages)} | Worker={worker_type}({worker_model}) | "
         f"SyncModel={sync_model} | GateSource={gate_info['source']} | Git={git_info['branch'] or 'no-git'} (dirty={git_info['dirtyCount']})"
@@ -129,10 +217,10 @@ async def _run_waves_locked() -> None:
             }, ensure_ascii=False, indent=2))
             return
 
-    completed: list[str] = []
+    completed: list[str] = progress["completed"] if progress is not None else []
     unverified_e2e_stages: list[str] = []
-    commits: list[dict[str, Any]] = []
-    changed_all: list[str] = []
+    commits: list[dict[str, Any]] = progress["commits"] if progress is not None else []
+    changed_all: list[str] = progress["changedFiles"] if progress is not None else []
     gate_timings: list[dict[str, Any]] = []
     retries_count = 0
     continuations_count = 0
@@ -300,6 +388,9 @@ async def _run_waves_locked() -> None:
             final_sync_ran = True
             log(f"Final Sync complete ({len(final_sync_report)} chars)")
 
+    tokens_info = _safe_tokens_used()
+    if tokens_info and tokens_info.get("total_tokens"):
+        log(f"Tokens used: total={tokens_info.get('total_tokens')} (in={tokens_info.get('input_tokens', 0)}, cache={tokens_info.get('cache_read_tokens', 0)}, out={tokens_info.get('output_tokens', 0)})")
     report = {
         "completed": completed,
         "haltedReason": halted_reason,
@@ -315,6 +406,8 @@ async def _run_waves_locked() -> None:
         "retries": retries_count,
         "continuations": continuations_count,
         "gateTimings": gate_timings,
+        "preflight": preflight_report,
+        "tokensUsed": tokens_info,
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))
 

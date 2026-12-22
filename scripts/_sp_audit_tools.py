@@ -286,11 +286,11 @@ def run_external_scanners(
     """Invoke applicable installed off-the-shelf CLI tools without breaking zero-dep portability."""
     lens_norm = lens.strip().lower()
     out: list[dict[str, Any]] = []
-    if lens_norm in ("all", "arch"):
+    if lens_norm in ("all", "arch", "refactor"):
         out.append(run_jscpd(repo_root, prefix, only_files))
     if lens_norm in ("all", "sec"):
         out.append(run_gitleaks(repo_root, prefix, only_files))
-    if lens_norm in ("all", "arch", "sec"):
+    if lens_norm in ("all", "arch", "sec", "refactor"):
         out.append(run_semgrep(repo_root, prefix, plugin_root / "config" / "semgrep-rules.yml", only_files))
     return out
 

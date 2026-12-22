@@ -25,7 +25,6 @@ from _sp_common import (  # noqa: E402
     WALK_SKIP_DIRS,
     list_prod_files,
     list_repo_files,
-    match_experience_cards,
     resolve_repo_root,
     safe_read_text,
     strip_fenced_blocks,
@@ -299,7 +298,7 @@ def cmd_crosscut(
     if only_files is not None:
         files = [(rel, fp) for rel, fp in files if rel in only_files]
     lens_norm = lens.strip().lower()
-    want_arch = lens_norm in ("all", "arch")
+    want_arch = lens_norm in ("all", "arch", "refactor")
     want_sec = lens_norm in ("all", "sec")
     want_perf = lens_norm in ("all", "perf")
 
@@ -521,9 +520,6 @@ def cmd_digest(repo_root: Path, lens: str, prefix: str) -> int:
     if lens_norm in ("sync", "all") and (anchor_index := _collect_anchor_index(repo_root)):  # empty index: section omitted
         results.append(("anchors", *_capture(cmd_anchors, repo_root, False, anchor_index)))
     print(f"sp-audit-prep digest ({repo_root.name}, lens={lens_norm})")
-    cards = match_experience_cards(repo_root, SCRIPT_DIR.parent)
-    if cards:
-        print("Experience Cards: " + "; ".join(f"{c['id']} ({c['file']})" for c in cards))
     for name, rc, text in results:
         cap = DIGEST_CAPS[name]
         body = text if len(text) <= cap else text[:cap] + f"\n... (+{len(text) - cap} chars; run `sp-audit-prep.py {name}` for full)"
@@ -537,7 +533,7 @@ def main() -> int:
 
     p_dg = sub.add_parser("digest", help="Run verify, dead-code, outline, crosscut (+anchors for sync/all) in one bounded report")
     p_dg.add_argument("repo_root", nargs="?", default=".")
-    p_dg.add_argument("--lens", default="all", choices=["all", "arch", "db", "sec", "qa", "ui", "perf", "sync"])
+    p_dg.add_argument("--lens", default="all", choices=["all", "arch", "db", "sec", "qa", "ui", "perf", "sync", "refactor"])
     p_dg.add_argument("--prefix", default="")
 
     p_out = sub.add_parser("outline", help="Build compact monolith symbol index, SSOT spec anchors & file manifest")
@@ -548,7 +544,7 @@ def main() -> int:
 
     p_cc = sub.add_parser("crosscut", help="Run deterministic repo-wide cross-cut risk pre-scan grouped by file")
     p_cc.add_argument("repo_root", nargs="?", default=".")
-    p_cc.add_argument("--lens", default="all", choices=["all", "arch", "db", "sec", "qa", "ui", "perf", "sync"])
+    p_cc.add_argument("--lens", default="all", choices=["all", "arch", "db", "sec", "qa", "ui", "perf", "sync", "refactor"])
     p_cc.add_argument("--prefix", default="")
     p_cc.add_argument("--json", action="store_true")
     p_cc.add_argument("--no-external", action="store_true", help="Skip optional external CLI scanners (jscpd/gitleaks/semgrep)")

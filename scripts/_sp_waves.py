@@ -25,9 +25,7 @@ from _sp_common import (
     atomic_write_text,
     format_error_tail,
     has_files_with_ext,
-    is_prod_code_path,
     list_repo_files,
-    match_experience_cards,
     needs_phpstan_debug_retry,
     resolve_ts_configs,
     run_safe_command,
@@ -601,7 +599,7 @@ def inspect_git_state(repo_root: Path) -> dict[str, Any]:
 
 
 def unrelated_dirty_paths(git_info: dict[str, Any], plan_rel: str) -> list[str]:
-    """Pre-existing dirty paths other than the plan file (which /sp-plan, /sp-sync, /sp-refactor legitimately write)."""
+    """Pre-existing dirty paths other than the plan file (which /sp-plan and /sp-sync legitimately write)."""
     plan = _norm_rel(plan_rel)
     return [p for p in git_info.get("dirtyPaths", []) if p != plan]
 
@@ -670,17 +668,6 @@ def run_final_prescan(
     return "\n\n".join(sections)[:6000]
 
 
-def _stack_guardrails_block(
-    repo_root: Path, plugin_root: Path, text: str = "", repo_files: list[str] | None = None
-) -> str:
-    """`## Stack Guardrails (auto-matched)` block from stack-matched experience cards, or '' when none match."""
-    cards = match_experience_cards(repo_root, plugin_root, text=text, repo_files=repo_files)
-    if not cards:
-        return ""
-    body = "\n\n".join(f"### {c['id']}\n{c['content']}" for c in cards)
-    return f"\n\n## Stack Guardrails (auto-matched)\n{body}"
-
-
 def build_stage_prompt(
     stage: dict[str, Any],
     repo_root: Path,
@@ -707,16 +694,10 @@ def build_stage_prompt(
         focus = list(dict.fromkeys(m.group(1) for m in PATH_RE.finditer(stage["body"] + "\n" + pack)))
         repomap = build_repomap(repo_root, focus, budget=1500, tags=tags, repo_files=repo_files)
     pack_block = "".join(f"\n\n{b}" for b in (pack, repomap) if b)
-    guardrails = _stack_guardrails_block(
-        repo_root,
-        plugin_root or Path(__file__).resolve().parent.parent,
-        stage["body"],
-        [f for f in repo_files if is_prod_code_path(f)],
-    )
     return (
         f"Execute ONLY `{stage['id']}` in `{repo_root}`.\n"
         f"Fast tests + 1x fast static/lint/dead-code pre-check before finish: {fast_note}. Forbidden here (runner runs them after `finish`): full `Gate-Full` ({full_note}), `sp-verify.py`, E2E.\n\n"
-        f"## Stage Spec ({stage['rawHeading']})\n{stage['body']}{pack_block}{guardrails}"
+        f"## Stage Spec ({stage['rawHeading']})\n{stage['body']}{pack_block}"
     )
 
 
@@ -731,15 +712,12 @@ def build_continue_prompt(
     fast_note = "; ".join(fast_cmds) if fast_cmds else "targeted unit tests for modified files"
     pack = build_context_pack(repo_root, remaining + "\n" + stage["body"], budget=2000)
     pack_block = f"\n\n{pack}" if pack else ""
-    guardrails = _stack_guardrails_block(
-        repo_root, plugin_root or Path(__file__).resolve().parent.parent, stage["body"]
-    )
     return (
         f"Continue `{stage['id']}` in `{repo_root}` (`Gate: OPEN`, <=15 model turns). A previous worker ran out of budget; its edits are on disk.\n"
         f"First run `git status --short` and `git diff --stat`, then finish ONLY the remaining work. Do not redo finished edits.\n"
         f"Remaining: {remaining[:1500]}\n"
         f"Gate: run ONLY targeted fast tests ({fast_note}); never full Gate-Full or `sp-verify.py`. Do NOT edit `{plan_rel}`; return `needs_user` on a true BLOCKER.\n\n"
-        f"## Stage Spec ({stage['rawHeading']})\n{stage['body']}{pack_block}{guardrails}"
+        f"## Stage Spec ({stage['rawHeading']})\n{stage['body']}{pack_block}"
     )
 
 
@@ -751,14 +729,11 @@ def build_retry_prompt(
     error_tail: str,
     plugin_root: Path | None = None,
 ) -> str:
-    guardrails = _stack_guardrails_block(
-        repo_root, plugin_root or Path(__file__).resolve().parent.parent, stage["body"]
-    )
     return (
         f"Fix deterministic verification failure after `{stage['id']}` in `{repo_root}` (<=10 turns, batch reads/edits).\n"
         f"Failed check: `{failed_cmd or 'gate'}`. Do NOT edit `{plan_rel}`.\n"
         f"Error tail:\n```\n{error_tail}\n```\n"
-        f"Fix the root cause cleanly, verify with the targeted failing command/test only, and report via `finish`.{guardrails}"
+        f"Fix the root cause cleanly, verify with the targeted failing command/test only, and report via `finish`."
     )
 
 
@@ -783,6 +758,5 @@ def build_final_sync_prompt(
         f"Changed files ({len(scoped)}):\n{scoped_block}\n\n"
         f"Pre-scan results:\n{prescan}\n\n"
         f"Return <=4 KB via `finish`: dense table of any confirmed P0/P1/P2 drifts with verbatim `file:line`, `Observed Risks`, "
-        f"or clean `Checked: N files, 0 drifts` + note that repo is ready for `/sp-ship` (including final browser E2E).\n"
-        f"{_stack_guardrails_block(repo_root, plugin_root)}"
+        f"or clean `Checked: N files, 0 drifts` + note that repo is ready for `/sp-ship` (including final browser E2E)."
     )

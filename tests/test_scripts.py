@@ -707,30 +707,37 @@ class TestSpWaves(unittest.TestCase):
 class TestPluginMetaAndCohesion(unittest.TestCase):
     def test_v4_structure_budgets_and_stale_ref_hygiene(self) -> None:
         pj = json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(pj.get("version"), "4.2.0")
+        self.assertEqual(pj.get("version"), "5.0.0")
         self.assertLessEqual(len(pj.get("suggestedPrompts", [])), 3)
         self.assertFalse((PLUGIN_ROOT / ".DS_Store").exists())
 
         skills = {p.name for p in (PLUGIN_ROOT / "skills").iterdir() if p.is_dir()}
         self.assertEqual(
             skills,
-            {"sp-blueprint", "sp-build", "sp-debug", "sp-discover", "sp-init", "sp-plan", "sp-refactor", "sp-ship", "sp-sync"},
+            {"sp-blueprint", "sp-build", "sp-debug", "sp-discover", "sp-plan", "sp-ship", "sp-sync", "sp-update"},
         )
         agents = {p.name for p in (PLUGIN_ROOT / "agents").iterdir() if p.is_file()}
         self.assertEqual(agents, {"sp-cold-eyes.md", "sp-wave-worker.md"})
         scripts = {p.name for p in (PLUGIN_ROOT / "scripts").glob("*.py")}
         self.assertEqual(
             scripts,
-            {"_sp_audit_tools.py", "_sp_common.py", "_sp_context.py", "_sp_repomap.py", "_sp_symbols.py", "_sp_waves.py", "sp-audit-prep.py", "sp-context.py", "sp-guard.py", "sp-verify.py", "sp-wave-runner.py"},
+            {
+                "_sp_audit_tools.py", "_sp_common.py", "_sp_context.py", "_sp_repomap.py",
+                "_sp_session_hooks.py", "_sp_symbols.py", "_sp_waves.py",
+                "sp-audit-prep.py", "sp-context.py", "sp-guard.py", "sp-preflight.py", "sp-update.py", "sp-verify.py", "sp-wave-runner.py",
+            },
         )
-        self.assertEqual(len(scripts), 11)
+        self.assertEqual(len(scripts), 14)
 
         for removed in (
+            "experience",
             "experience/index.json",
             "CORE.md",
             "templates",
             "agents/sp-architect.md",
             "skills/sp-review",
+            "skills/sp-init",
+            "skills/sp-refactor",
             "skills/sp-sync/references",
             "scripts/sp-sync.py",
             "scripts/_sp_sync_ledger.py",
@@ -765,6 +772,7 @@ class TestPluginMetaAndCohesion(unittest.TestCase):
             ".sync/",
         )
         guided_re = re.compile(r"\bguided\b")
+        emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
         for path in PLUGIN_ROOT.rglob("*"):
             if not path.is_file() or {"tests", "__pycache__", ".git"} & set(path.parts):
                 continue
@@ -773,6 +781,7 @@ class TestPluginMetaAndCohesion(unittest.TestCase):
                 for needle in banned:
                     self.assertNotIn(needle, txt, f"Banned token {needle!r} in {path}")
                 self.assertIsNone(guided_re.search(txt), f"Stale 'guided' token in {path}")
+                self.assertIsNone(emoji_re.search(txt), f"Emoji character found in {path}")
 
         for path in (PLUGIN_ROOT / "scripts").glob("*.py"):
             loc = len(path.read_text(encoding="utf-8").splitlines())
@@ -1432,27 +1441,13 @@ class PolyglotParityTests(unittest.TestCase):
             names = {c["tool"] for c in payload["checks"]}
             self.assertEqual(names, {"phpstan", "go-vet"})
 
-    def test_experience_cards_load_directly_without_index(self) -> None:
+    def test_experience_cards_removed_and_stack_agnostic(self) -> None:
         import _sp_common as common
 
-        self.assertFalse((PLUGIN_ROOT / "experience" / "index.json").exists(), "dead experience/index.json must stay deleted")
-        self.assertEqual(set(common.EXPERIENCE_CARD_ORDER), {"macos-sandbox", "sqlite-wasm-opfs", "php-static", "vue-vite", "react"})
-        on_disk = {p.stem for p in (PLUGIN_ROOT / "experience").glob("*.md")}
-        self.assertEqual(on_disk, set(common.EXPERIENCE_CARD_ORDER))
-        for cid in common.EXPERIENCE_CARD_ORDER:
-            card_path = PLUGIN_ROOT / "experience" / f"{cid}.md"
-            self.assertLessEqual(card_path.stat().st_size, 1536, cid)
-        with tempfile.TemporaryDirectory() as td:
-            repo = Path(td) / "repo"
-            repo.mkdir()
-            (repo / "composer.json").write_text("{}\n", encoding="utf-8")
-            plugin = Path(td) / "plugin"
-            (plugin / "experience").mkdir(parents=True)
-            (plugin / "experience" / "php-static.md").write_text("DIRECT-CARD\n", encoding="utf-8")
-            self.assertEqual(
-                common.match_experience_cards(repo, plugin),
-                [{"id": "php-static", "file": "experience/php-static.md", "content": "DIRECT-CARD"}],
-            )
+        self.assertFalse((PLUGIN_ROOT / "experience").exists(), "experience/ dir must stay removed")
+        self.assertFalse(hasattr(common, "match_experience_cards"))
+        self.assertFalse(hasattr(common, "EXPERIENCE_CARD_ORDER"))
+        self.assertFalse(hasattr(waves, "_stack_guardrails_block"))
 
     def test_shared_polyglot_helpers_live_in_common(self) -> None:
         import _sp_audit_tools as tools
@@ -1472,15 +1467,22 @@ class PolyglotParityTests(unittest.TestCase):
         forbidden = (
             "en.ts", "ru.ts", "Comlink", "OPFS", "UI Lab", "Playwright", "Zod",
             "tabular-nums", "KeyboardEvent.code", "vue-tsc", "phpstan", "psalm", "ruff", "vulture", "knip", "node_modules",
+            "vue-vite", "php-static", "sqlite-wasm-opfs", "macos-sandbox", "Stack Guardrails", "Experience Cards",
         )
+        word_forbidden = ("vitest", "jest", "pytest", "vite", "vue", "react", "php", "wordpress", "wp-content")
         core = [PLUGIN_ROOT / "rules" / "AGENTS.md", PLUGIN_ROOT / "references" / "verticals.md"]
         core += sorted((PLUGIN_ROOT / "agents").glob("*.md"))
         core += sorted((PLUGIN_ROOT / "skills").glob("*/SKILL.md"))
-        self.assertGreaterEqual(len(core), 13)
+        self.assertGreaterEqual(len(core), 12)
         for path in core:
             txt = path.read_text(encoding="utf-8")
             for needle in forbidden:
                 self.assertNotIn(needle, txt, f"Stack-specific token {needle!r} in {path}")
+            for word in word_forbidden:
+                self.assertIsNone(
+                    re.search(rf"\b{re.escape(word)}\b", txt, re.IGNORECASE),
+                    f"Stack-specific word {word!r} in {path}",
+                )
 
 
 def _fake_bin_dir(td: str) -> Path:
@@ -1638,8 +1640,8 @@ class Stage1DigestAndExperienceTests(unittest.TestCase):
             self.assertNotIn("unused_css_tokens", out)
             self.assertNotIn("=== anchors", out, "empty anchor index must not emit a digest section")
             self.assertNotIn("run `sp-audit-prep.py crosscut`", out, "crosscut section must not be truncated")
-            self.assertIn("Experience Cards:", out)
-            self.assertIn("vue-vite", out)
+            self.assertNotIn("Experience Cards:", out)
+            self.assertNotIn("vue-vite", out)
 
             (repo / "src" / "Sec.vue").write_text('<template><div v-html="x" /></template>\n<!-- @spec BR-001 -->\n', encoding="utf-8")
             buf = io.StringIO()
@@ -1710,60 +1712,6 @@ class Stage1DigestAndExperienceTests(unittest.TestCase):
             self.assertIn("computeTotals", rmap)
             self.assertIn("Widget", rmap)
 
-    def test_match_experience_cards_stack_detection_priority_and_limits(self) -> None:
-        import _sp_common as common
-
-        with tempfile.TemporaryDirectory() as td:
-            repo = Path(td) / "repo"
-            (repo / "src").mkdir(parents=True)
-            (repo / "src" / "App.vue").write_text("<template/>\n", encoding="utf-8")
-            (repo / "composer.json").write_text("{}\n", encoding="utf-8")
-            cards = common.match_experience_cards(repo, PLUGIN_ROOT)
-            self.assertEqual([c["id"] for c in cards], ["vue-vite", "php-static"])
-            self.assertEqual(set(cards[0]), {"id", "file", "content"})
-            self.assertEqual(cards[0]["file"], "experience/vue-vite.md")
-            self.assertTrue(cards[0]["content"].strip())
-            self.assertEqual([c["id"] for c in common.match_experience_cards(repo, PLUGIN_ROOT, max_cards=1)], ["vue-vite"])
-            fit = common.match_experience_cards(repo, PLUGIN_ROOT, max_chars=len(cards[0]["content"]))
-            self.assertEqual([c["id"] for c in fit], ["vue-vite"])
-            self.assertEqual(common.match_experience_cards(repo, PLUGIN_ROOT, max_chars=10), [])
-            # An injected empty file list hides App.vue, but composer.json still signals php-static.
-            self.assertEqual(
-                [c["id"] for c in common.match_experience_cards(repo, PLUGIN_ROOT, repo_files=[])], ["php-static"]
-            )
-            missing = Path(td) / "no-plugin"
-            self.assertEqual(common.match_experience_cards(repo, missing), [])
-
-    def test_match_experience_cards_package_json_text_and_platform_gates(self) -> None:
-        import _sp_common as common
-
-        def ids(repo: Path, **kw: object) -> list[str]:
-            return [c["id"] for c in common.match_experience_cards(repo, PLUGIN_ROOT, max_cards=5, max_chars=99999, **kw)]
-
-        with tempfile.TemporaryDirectory() as td:
-            base = Path(td)
-
-            def repo_with(name: str, pkg: dict | None) -> Path:
-                repo = base / name
-                repo.mkdir()
-                if pkg is not None:
-                    (repo / "package.json").write_text(json.dumps(pkg), encoding="utf-8")
-                return repo
-
-            with mock.patch.object(common.sys, "platform", "darwin"):
-                self.assertEqual(ids(repo_with("plain", None), text="I use a mac laptop and a macro"), [])
-                self.assertEqual(ids(repo_with("vue", {"scripts": {"typecheck": "vue-tsc --noEmit"}})), ["vue-vite"])
-                self.assertEqual(ids(repo_with("react", {"dependencies": {"next": "14"}})), ["react"])
-                self.assertEqual(ids(repo_with("sql", {"dependencies": {"@sqlite.org/sqlite-wasm": "1"}})), ["sqlite-wasm-opfs"])
-                self.assertEqual(ids(repo_with("opfs", None), text="persist to OPFS"), ["sqlite-wasm-opfs"])
-                pw = repo_with("pw", {"devDependencies": {"@playwright/test": "1"}})
-                self.assertEqual(ids(pw), ["macos-sandbox"])
-                self.assertEqual(ids(repo_with("txt", None), text="chromium blocked by sandbox"), ["macos-sandbox"])
-            with mock.patch.object(common.sys, "platform", "linux"):
-                self.assertEqual(ids(pw), [])
-                self.assertEqual(ids(repo_with("txt2", None), text="chromium blocked by sandbox"), [])
-
-
 class Stage2ContextAndGateTests(unittest.TestCase):
     def test_path_line_tokens_become_stage_files_with_focus_and_never_hit_rg(self) -> None:
         from _sp_context import build_context_pack, extract_keywords
@@ -1833,31 +1781,22 @@ class Stage2ContextAndGateTests(unittest.TestCase):
             self.assertTrue(any("unittest" in c or c.startswith("pytest") for c in info["full"]), info["full"])
             self.assertIn("npm run typecheck", info["full"])
 
-    def test_stage_and_final_sync_prompts_inject_stack_guardrails(self) -> None:
+    def test_stage_and_final_sync_prompts_emit_zero_stack_guardrails(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "repo"
             (repo / "src").mkdir(parents=True)
             (repo / "src" / "App.vue").write_text("<template/>\n", encoding="utf-8")
+            (repo / "composer.json").write_text("{}\n", encoding="utf-8")
             stage = {"id": "Stage-1", "rawHeading": "## Stage-1 [ ]", "body": "Edit `src/App.vue`."}
-            prompt = waves.build_stage_prompt(stage, repo, "docs/PLAN.md", [], [])
-            self.assertIn("## Stack Guardrails (auto-matched)", prompt)
-            self.assertIn("vue-vite", prompt.split("## Stack Guardrails (auto-matched)")[1])
-
-            plugin = Path(td) / "plugin"
-            (plugin / "experience").mkdir(parents=True)
-            (plugin / "experience" / "vue-vite.md").write_text("CUSTOM-CARD-MARKER\n", encoding="utf-8")
-            custom = waves.build_stage_prompt(stage, repo, "docs/PLAN.md", [], [], plugin_root=plugin)
-            self.assertIn("CUSTOM-CARD-MARKER", custom)
-            self.assertNotIn("CUSTOM-CARD-MARKER", prompt)
+            prompt = waves.build_stage_prompt(stage, repo, "docs/PLAN.md", [], [], plugin_root=PLUGIN_ROOT)
+            self.assertNotIn("Stack Guardrails", prompt)
+            self.assertNotIn("vue-vite", prompt)
+            self.assertNotIn("php-static", prompt)
 
             sync = waves.build_final_sync_prompt(repo, PLUGIN_ROOT, "prescan-ok", ["src/App.vue"])
-            self.assertIn("## Stack Guardrails (auto-matched)", sync)
-
-            plain = Path(td) / "plain"
-            (plain / "src").mkdir(parents=True)
-            (plain / "src" / "a.ts").write_text("export const a = 1;\n", encoding="utf-8")
-            self.assertNotIn("Stack Guardrails", waves.build_stage_prompt(stage, plain, "docs/PLAN.md", [], []))
-            self.assertNotIn("Stack Guardrails", waves.build_final_sync_prompt(plain, PLUGIN_ROOT, "p", ["src/a.ts"]))
+            self.assertNotIn("Stack Guardrails", sync)
+            self.assertNotIn("vue-vite", sync)
+            self.assertNotIn("php-static", sync)
 
     def test_runner_halts_without_gate_when_code_exists_unless_allowed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2297,7 +2236,7 @@ class Stage4WaveRunnerParityTests(unittest.TestCase):
             changed = waves.collect_changed_files(repo, ["src/nonexistent.ts", "src/keep.ts"], base_sha=start)
             self.assertEqual(changed, ["src/keep.ts"])
 
-    def test_continue_and_retry_prompts_inject_stack_guardrails(self) -> None:
+    def test_continue_and_retry_prompts_emit_zero_stack_guardrails(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
             (repo / "src").mkdir()
@@ -2305,9 +2244,10 @@ class Stage4WaveRunnerParityTests(unittest.TestCase):
             stage = {"id": "Stage-1", "rawHeading": "## Stage-1 [ ]", "body": "Edit `src/App.vue`."}
             cont_p = waves.build_continue_prompt(stage, repo, "docs/PLAN.md", "BUDGET: rest", [], plugin_root=PLUGIN_ROOT)
             retry_p = waves.build_retry_prompt(stage, repo, "docs/PLAN.md", "npm test", "err", plugin_root=PLUGIN_ROOT)
-            self.assertIn("## Stack Guardrails (auto-matched)", cont_p)
-            self.assertIn("## Stack Guardrails (auto-matched)", retry_p)
-            self.assertIn("vue-vite", retry_p)
+            self.assertNotIn("Stack Guardrails", cont_p)
+            self.assertNotIn("Stack Guardrails", retry_p)
+            self.assertNotIn("vue-vite", cont_p)
+            self.assertNotIn("vue-vite", retry_p)
 
     def test_runner_budget_continuation_and_retry_model_escalation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2559,7 +2499,10 @@ class ContextSignalsAndReadWarningTests(unittest.TestCase):
             # Second full test run without targeted test is blocked
             blocked = pre_cmd("npm run test")
             self.assertEqual(blocked["decision"], "deny")
-            self.assertIn("vitest run", blocked["reason"])
+            self.assertIn("targeted", blocked["reason"].lower())
+            self.assertIn("Gate-Fast", blocked["reason"])
+            self.assertNotIn("vitest", blocked["reason"])
+            self.assertNotIn("npm run", blocked["reason"])
             # Targeted test clears dirtySinceTargetedTest
             self.assertEqual(pre_cmd("npx vitest run tests/a.test.ts")["decision"], "allow")
             post_cmd("npx vitest run tests/a.test.ts")
@@ -2707,16 +2650,6 @@ class ContextSignalsAndReadWarningTests(unittest.TestCase):
             self.assertEqual(dg.returncode, 0, dg.stdout + dg.stderr)
             self.assertIn("Monolith Symbol Index", dg.stdout)
             self.assertIn("src/giantEngine.ts", dg.stdout)
-
-            (repo / "package.json").write_text(
-                json.dumps({"dependencies": {"vue": "3.5", "@sqlite.org/sqlite-wasm": "3.54"}, "devDependencies": {"@playwright/test": "1.50"}}),
-                encoding="utf-8",
-            )
-            with mock.patch.object(common.sys, "platform", "darwin"):
-                cards = common.match_experience_cards(repo, PLUGIN_ROOT)
-                self.assertEqual([c["id"] for c in cards], ["vue-vite", "sqlite-wasm-opfs", "macos-sandbox"])
-                pri = common.match_experience_cards(repo, PLUGIN_ROOT, text="playwright sandbox", max_cards=1)
-                self.assertEqual([c["id"] for c in pri], ["macos-sandbox"])
 
             log = repo / "phpstan.log"
             _logging_exe(
@@ -3100,7 +3033,7 @@ class ContextSignalsAndReadWarningTests(unittest.TestCase):
             )
             self.assertEqual(unblocked["decision"], "allow")
 
-        for rel_skill in ("skills/sp-refactor/SKILL.md", "skills/sp-discover/SKILL.md"):
+        for rel_skill in ("skills/sp-discover/SKILL.md",):
             content = (PLUGIN_ROOT / rel_skill).read_text(encoding="utf-8")
             self.assertIn('Model="flash"', content, rel_skill)
             self.assertIn("<= 25 read_file", content, rel_skill)
@@ -3195,6 +3128,478 @@ class ContextSignalsAndReadWarningTests(unittest.TestCase):
                 "workspacePaths": [str(repo)], "toolCall": {"name": "edit_file", "args": {"Path": "AGENTS.md"}},
             })
             self.assertEqual(run_g(stop_payload).get("decision"), "continue")
+
+    def test_v50_stack_agnostic_cold_eyes_cap_and_runner_noread(self) -> None:
+        cold_eyes = (PLUGIN_ROOT / "agents" / "sp-cold-eyes.md").read_text(encoding="utf-8")
+        self.assertIn("<= 25 read_file", cold_eyes)
+
+        sync_skill = (PLUGIN_ROOT / "skills" / "sp-sync" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("<= 25 read_file", sync_skill)
+
+        for rel_skill in ("skills/sp-build/SKILL.md", "skills/sp-sync/SKILL.md"):
+            content = (PLUGIN_ROOT / rel_skill).read_text(encoding="utf-8")
+            self.assertIn("NEVER `read_file` `sp-wave-runner.py`", content, rel_skill)
+
+        rules_bytes = (PLUGIN_ROOT / "rules" / "AGENTS.md").read_bytes()
+        self.assertLessEqual(len(rules_bytes), 1800)
+        rules_txt = rules_bytes.decode("utf-8")
+        self.assertIn("Gate-Fast", rules_txt)
+        self.assertNotIn("vitest", rules_txt)
+
+        guard_txt = (PLUGIN_ROOT / "scripts" / "sp-guard.py").read_text(encoding="utf-8")
+        self.assertNotIn("npx vitest run", guard_txt)
+
+
+class TestV5SessionHooksAndUpdate(unittest.TestCase):
+    def _write_transcript(self, path: Path, events: list[dict]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+
+    def test_pre_invocation_thresholds_debounce_and_subagent_skip(self) -> None:
+        hooks = _load_script("sp_session_hooks_t1", "_sp_session_hooks.py")
+        policy = {"limits": {
+            "contextWindowTokens": 500_000,
+            "contextWarnTokens": 120_000,
+            "contextHighTokens": 250_000,
+            "contextCriticalTokens": 400_000,
+            "enableContextNotice": True,
+        }}
+        with tempfile.TemporaryDirectory() as td:
+            tp = Path(td) / "transcript.jsonl"
+            state: dict = {"reads": {}, "seenCompacts": 0, "ctxNotifiedBucket": ""}
+
+            # Under 120K: silent (first scan caches txSize; repeated call does not mutate state)
+            self._write_transcript(tp, [
+                {"type": "USER_INPUT", "content": "hi"},
+                {"type": "PLANNER_RESPONSE", "input_tokens": 50_000, "cache_read_tokens": 40_000},
+            ])
+            out, changed_first = hooks.handle_pre_invocation({"invocationNum": 0, "transcriptPath": str(tp)}, policy, state, False)
+            self.assertEqual(out, {})
+            self.assertTrue(changed_first)
+            out_cached, changed_cached = hooks.handle_pre_invocation({"invocationNum": 0, "transcriptPath": str(tp)}, policy, state, False)
+            self.assertEqual(out_cached, {})
+            self.assertFalse(changed_cached)
+
+            # 168K (34%): warn user_markdown only, 0 model tokens
+            self._write_transcript(tp, [
+                {"type": "USER_INPUT", "content": "q1"},
+                {"type": "PLANNER_RESPONSE", "input_tokens": 68_000, "cache_read_tokens": 100_000},
+            ])
+            out, _ = hooks.handle_pre_invocation({"invocationNum": 0, "transcriptPath": str(tp)}, policy, state, False)
+            sm = out["injectSteps"][0]["systemMessage"]
+            self.assertEqual(sm["systemMessage"], "")
+            self.assertIn("168K / 500K (34%", sm["metadata"]["user_markdown"])
+
+            # 284K (57%): high user_markdown + 1-time debounced systemMessage
+            self._write_transcript(tp, [
+                {"type": "USER_INPUT", "content": "q1"},
+                {"type": "PLANNER_RESPONSE", "input_tokens": 84_000, "cache_read_tokens": 200_000},
+            ])
+            out1, changed1 = hooks.handle_pre_invocation({"invocationNum": 0, "transcriptPath": str(tp)}, policy, state, False)
+            sm1 = out1["injectSteps"][0]["systemMessage"]
+            self.assertTrue(changed1)
+            self.assertIn("284K / 500K (57%", sm1["metadata"]["user_markdown"])
+            self.assertIn("NEW CHAT", sm1["systemMessage"])
+
+            out2, changed2 = hooks.handle_pre_invocation({"invocationNum": 0, "transcriptPath": str(tp)}, policy, state, False)
+            self.assertFalse(changed2)
+            self.assertEqual(out2["injectSteps"][0]["systemMessage"]["systemMessage"], "")
+
+            # 432K (86%): critical
+            self._write_transcript(tp, [
+                {"type": "USER_INPUT", "content": "q1"},
+                {"type": "PLANNER_RESPONSE", "input_tokens": 132_000, "cache_read_tokens": 300_000},
+            ])
+            out3, changed3 = hooks.handle_pre_invocation({"invocationNum": 0, "transcriptPath": str(tp)}, policy, state, False)
+            sm3 = out3["injectSteps"][0]["systemMessage"]
+            self.assertTrue(changed3)
+            self.assertIn("CRITICAL: 432K / 500K (86%", sm3["metadata"]["user_markdown"])
+            self.assertIn("NEW CHAT", sm3["systemMessage"])
+
+            # F3: >256KB trailing GENERIC output still resolves latest PLANNER_RESPONSE
+            self._write_transcript(tp, [
+                {"type": "USER_INPUT", "content": "q1"},
+                {"type": "PLANNER_RESPONSE", "input_tokens": 90_000, "cache_read_tokens": 60_000},
+                {"type": "GENERIC", "content": "x" * 300_000},
+            ])
+            stats_big = hooks.read_transcript_context(tp)
+            self.assertEqual(stats_big["ctxTokens"], 150_000)
+
+            # Skipped on invocationNum > 0 and subagents
+            self.assertEqual(hooks.handle_pre_invocation({"invocationNum": 1, "transcriptPath": str(tp)}, policy, state, False), ({}, False))
+            self.assertEqual(hooks.handle_pre_invocation({"invocationNum": 0, "transcriptPath": str(tp)}, policy, state, True), ({}, False))
+
+    def test_checkpoint_clears_reads_in_guard_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            target = repo / "app.py"
+            target.write_text("print('ok')\n", encoding="utf-8")
+            tp = root / "transcript.jsonl"
+            self._write_transcript(tp, [
+                {"type": "USER_INPUT", "content": "start"},
+                {"type": "PLANNER_RESPONSE", "input_tokens": 30_000, "cache_read_tokens": 20_000},
+            ])
+            dd = root / "data"
+            env = {"PLUGIN_ROOT": str(PLUGIN_ROOT), "PLUGIN_DATA": str(dd)}
+
+            def run_g(payload: dict) -> dict:
+                proc = run_script("sp-guard.py", [], stdin_data=json.dumps(payload), env=env)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                return json.loads(proc.stdout)
+
+            # Read target -> second read warns
+            run_g({
+                "hookEventName": "PostToolUse", "conversationId": "cmp1", "lastUserInput": "read",
+                "workspacePaths": [str(repo)], "toolCall": {"name": "read_file", "args": {"Path": str(target)}},
+            })
+            warn_out = run_g({
+                "hookEventName": "PreToolUse", "conversationId": "cmp1", "lastUserInput": "read",
+                "workspacePaths": [str(repo)], "toolCall": {"name": "read_file", "args": {"Path": str(target)}},
+            })
+            self.assertIn("Already read", warn_out.get("reason", ""))
+
+            # Append CHECKPOINT -> PreInvocation clears reads and emits compacted 1x critical notice
+            self._write_transcript(tp, [
+                {"type": "USER_INPUT", "content": "start"},
+                {"type": "CHECKPOINT", "content": "summary"},
+                {"type": "PLANNER_RESPONSE", "input_tokens": 30_000, "cache_read_tokens": 20_000},
+            ])
+            pi_out = run_g({
+                "hookEventName": "PreInvocation", "conversationId": "cmp1", "lastUserInput": "after",
+                "invocationNum": 0, "transcriptPath": str(tp), "workspacePaths": [str(repo)],
+            })
+            md = pi_out["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
+            self.assertIn("compacted 1x", md)
+
+            after_out = run_g({
+                "hookEventName": "PreToolUse", "conversationId": "cmp1", "lastUserInput": "after",
+                "workspacePaths": [str(repo)], "toolCall": {"name": "read_file", "args": {"Path": str(target)}},
+            })
+            self.assertEqual(after_out, {"decision": "allow"})
+
+    def test_session_start_mcp_check(self) -> None:
+        hooks = _load_script("sp_session_hooks_t2", "_sp_session_hooks.py")
+        policy = {"limits": {"enableMcpCheck": True, "globalMcpAllowlist": ["cloudflare", "gsheets"]}}
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            plugins_dir = root / "plugins"
+            sp_dir = plugins_dir / "spec-pipeline"
+            sp_dir.mkdir(parents=True)
+
+            def mk_mcp(dirname: str, name: str, disabled: bool) -> None:
+                d = plugins_dir / dirname
+                d.mkdir(parents=True)
+                (d / "mcp_config.json").write_text("{}", encoding="utf-8")
+                (d / "plugin.json").write_text(json.dumps({"name": name, "disabled": disabled}), encoding="utf-8")
+
+            mk_mcp("site-db", "site-db", True)
+            mk_mcp("bar-api", "bar-api", False)
+            mk_mcp("cloudflare", "cloudflare", False)
+            mk_mcp("gsheets", "gsheets", False)
+
+            ws_decl = root / "ws_decl"
+            ws_decl.mkdir()
+            (ws_decl / "AGENTS.md").write_text("# Agents\nMCP: `site-db`, site-api\n", encoding="utf-8")
+            out = hooks.handle_session_start({"workspacePaths": [str(ws_decl)]}, policy, sp_dir, False)
+            sm = out["injectSteps"][0]["systemMessage"]
+            self.assertEqual(sm["systemMessage"], "")
+            md = sm["metadata"]["user_markdown"]
+            self.assertIn("[site-db](customization://site-db)", md)
+            self.assertIn("site-api (not installed)", md)
+            self.assertIn("[bar-api](customization://bar-api)", md)
+            self.assertNotIn("cloudflare", md)
+            self.assertNotIn("gsheets", md)
+
+            # F2: ignore parenthetical prose and inline comments in MCP declaration
+            (ws_decl / "AGENTS.md").write_text("# Agents\nMCP: `site-db` (for local DB) # project note\n", encoding="utf-8")
+            self.assertEqual(hooks.parse_declared_mcp_plugins(ws_decl / "AGENTS.md"), ["site-db"])
+
+            # Silent when no MCP: line declared
+            ws_none = root / "ws_none"
+            ws_none.mkdir()
+            (ws_none / "AGENTS.md").write_text("# Agents\n```md\nMCP: ignored-in-fence\n```\n", encoding="utf-8")
+            self.assertEqual(hooks.handle_session_start({"workspacePaths": [str(ws_none)]}, policy, sp_dir, False), {})
+
+            # Silent when aligned
+            (plugins_dir / "site-db" / "plugin.json").write_text(json.dumps({"name": "site-db", "disabled": False}), encoding="utf-8")
+            (plugins_dir / "bar-api" / "plugin.json").write_text(json.dumps({"name": "bar-api", "disabled": True}), encoding="utf-8")
+            (ws_decl / "AGENTS.md").write_text("# Agents\nMCP: site-db\n", encoding="utf-8")
+            self.assertEqual(hooks.handle_session_start({"workspacePaths": [str(ws_decl)]}, policy, sp_dir, False), {})
+
+    def test_refactor_lens_in_audit_prep(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "src").mkdir()
+            (repo / "src" / "a.js").write_text("const MAX_RETRY = 3;\n", encoding="utf-8")
+            proc = run_script("sp-audit-prep.py", ["digest", str(repo), "--lens", "refactor"])
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("lens=refactor", proc.stdout)
+            self.assertIn("=== dead-code", proc.stdout)
+
+    def test_compare_sessions_separates_post_compact_reads(self) -> None:
+        cmp_path = PLUGIN_ROOT / "benchmarks" / "compare_sessions.py"
+        spec = importlib.util.spec_from_file_location("sp_cmp_v5", cmp_path)
+        assert spec and spec.loader
+        cmp_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cmp_mod)
+        with tempfile.TemporaryDirectory() as td:
+            tp = Path(td) / "conv1" / ".system_generated" / "logs" / "transcript.jsonl"
+            self._write_transcript(tp, [
+                {"type": "USER_INPUT", "content": "<USER_REQUEST>/sp-build Stage-1</USER_REQUEST>"},
+                {"type": "PLANNER_RESPONSE", "input_tokens": 1000, "cache_read_tokens": 0, "tool_calls": [
+                    {"name": "read_file", "args": {"Path": "/tmp/a.py"}},
+                    {"name": "read_file", "args": {"Path": "/tmp/a.py"}},
+                ]},
+                {"type": "CHECKPOINT", "content": "compact"},
+                {"type": "PLANNER_RESPONSE", "input_tokens": 1000, "cache_read_tokens": 0, "tool_calls": [
+                    {"name": "read_file", "args": {"Path": "/tmp/a.py"}},
+                ]},
+            ])
+            row = cmp_mod.parse_transcript(tp)
+            self.assertEqual(row["duplicate_reads"], 1)
+            self.assertEqual(row["post_compact_reads"], 1)
+            self.assertEqual(row["compacts"], 1)
+
+    def test_sp_update_tokens_mode_and_releases(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            brain = Path(td) / "brain"
+            tp = brain / "convA" / ".system_generated" / "logs" / "transcript.jsonl"
+            self._write_transcript(tp, [
+                {"type": "USER_INPUT", "content": "<USER_REQUEST>/sp-sync all</USER_REQUEST>"},
+                {"type": "PLANNER_RESPONSE", "input_tokens": 150_000, "cache_read_tokens": 10_000, "output_tokens": 500, "model": "m1"},
+            ])
+            proc = run_script("sp-update.py", ["--mode", "tokens", "--plugin-root", str(PLUGIN_ROOT), "--brain-dir", str(brain)])
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("sp-verify: PASS", proc.stdout)
+            self.assertIn("`/sp-sync`=1", proc.stdout)
+
+            rel_proc = run_script("sp-update.py", ["--mode", "releases", "--plugin-root", str(PLUGIN_ROOT)])
+            self.assertEqual(rel_proc.returncode, 0, rel_proc.stdout + rel_proc.stderr)
+            self.assertIn("antigravity.google/api/releases.json", rel_proc.stdout)
+
+    def test_wave_runner_reports_tokens_used_when_available(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "docs").mkdir()
+            (repo / "AGENTS.md").write_text("# Agents\nGate-Full: true\n", encoding="utf-8")
+            (repo / "docs" / "PLAN.md").write_text("## Stage-1 [ ] — T\n- `src/a.py`\n", encoding="utf-8")
+            (repo / "src").mkdir()
+            (repo / "src" / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+            async def fake_agent(*_a, **_kw):
+                return {"status": "done", "summary": "ok", "blocker": "", "changed_files": ["src/a.py"]}
+
+            def fake_tokens_used():
+                return {"input_tokens": 1000, "cache_read_tokens": 5000, "output_tokens": 200, "total_tokens": 6200}
+
+            ns = {
+                "args": {"repo_root": str(repo), "plugin_root": str(PLUGIN_ROOT), "auto_commit": "off", "run_final_sync": False, "gate_full": ["true"]},
+                "WORKSPACES": (str(repo),),
+                "log": lambda *_a: None,
+                "phase": lambda *_a: None,
+                "agent": fake_agent,
+                "tokens_used": fake_tokens_used,
+            }
+            src = (PLUGIN_ROOT / "scripts" / "sp-wave-runner.py").read_text(encoding="utf-8")
+            body_lines = [ln for ln in src.splitlines() if ln.strip() != "from __future__ import annotations"]
+            code = "async def __entry():\n" + "\n".join("    " + ln for ln in body_lines) + "\n"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                exec(compile(code, "sp-wave-runner.py", "exec"), ns)
+                asyncio.run(ns["__entry"]())
+            report = json.loads(buf.getvalue())
+            self.assertEqual(report["completed"], ["Stage-1"])
+            self.assertEqual(report["tokensUsed"]["total_tokens"], 6200)
+
+    def test_sp_preflight_cli_mcp_stage_override_required_files_and_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            plugins_dir = root / "plugins"
+            fake_sp = plugins_dir / "spec-pipeline"
+            fake_sp.mkdir(parents=True)
+
+            def mk_mcp(dirname: str, name: str, disabled: bool) -> None:
+                d = plugins_dir / dirname
+                d.mkdir(parents=True)
+                (d / "mcp_config.json").write_text("{}", encoding="utf-8")
+                (d / "plugin.json").write_text(json.dumps({"name": name, "disabled": disabled}), encoding="utf-8")
+
+            mk_mcp("site-db", "site-db", True)
+            mk_mcp("site-hostinger", "site-hostinger", True)
+            mk_mcp("other-client", "other-client", False)
+            mk_mcp("cloudflare", "cloudflare", False)
+
+            repo = root / "client_app"
+            (repo / "src").mkdir(parents=True)
+            (repo / "docs").mkdir(parents=True)
+            (repo / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+            (repo / "AGENTS.md").write_text(
+                "# Agents\n**MCP:** `site-db`\nRequired-Files: .env.local, app/(auth)/page.tsx, ../escape, /etc/passwd\n",
+                encoding="utf-8",
+            )
+            (repo / "app" / "(auth)").mkdir(parents=True)
+            (repo / "app" / "(auth)" / "page.tsx").write_text("export default 1;\n", encoding="utf-8")
+            (repo / "docs" / "PLAN.md").write_text(
+                "## Stage-1 [ ] - Setup\nMCP: site-hostinger\n- `src/app.py`\n",
+                encoding="utf-8",
+            )
+
+            # PF-4: symlink escaping repo_root must not count as existing
+            outside = root / "outside_secret"
+            outside.write_text("HOST_SECRET\n", encoding="utf-8")
+            (repo / ".env.local").symlink_to(outside)
+
+            proc = run_script(
+                "sp-preflight.py",
+                [str(repo), "--stage", "Stage-1", "--plugin-root", str(fake_sp), "--strict"],
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("sp-preflight: WARN", proc.stdout)
+            self.assertIn("[site-db](customization://site-db)", proc.stdout)
+            self.assertIn("[site-hostinger](customization://site-hostinger)", proc.stdout)
+            self.assertIn("[other-client](customization://other-client)", proc.stdout)
+            self.assertNotIn("cloudflare", proc.stdout)
+            self.assertIn("MISSING: .env.local", proc.stdout)
+            self.assertNotIn("app/(auth)/page.tsx", proc.stdout)
+            self.assertNotIn("escape", proc.stdout)
+            self.assertNotIn("/etc/passwd", proc.stdout)
+            self.assertIn("Gate-Full=NONE", proc.stdout)
+
+            # Fix all issues -> READY and --strict exits 0
+            (repo / ".env.local").unlink()
+            (plugins_dir / "site-db" / "plugin.json").write_text(json.dumps({"name": "site-db", "disabled": False}), encoding="utf-8")
+            (plugins_dir / "site-hostinger" / "plugin.json").write_text(json.dumps({"name": "site-hostinger", "disabled": False}), encoding="utf-8")
+            (plugins_dir / "other-client" / "plugin.json").write_text(json.dumps({"name": "other-client", "disabled": True}), encoding="utf-8")
+            (repo / ".env.local").write_text("SECRET=never_read\n", encoding="utf-8")
+            (repo / "AGENTS.md").write_text(
+                "# Agents\n**MCP:** `site-db`\nRequired-Files: .env.local, app/(auth)/page.tsx\nGate-Fast: `true`\nGate-Full: `true`\n",
+                encoding="utf-8",
+            )
+            proc_ok = run_script(
+                "sp-preflight.py",
+                [str(repo), "--stage", "Stage-1", "--plugin-root", str(fake_sp), "--strict"],
+            )
+            self.assertEqual(proc_ok.returncode, 0, proc_ok.stdout + proc_ok.stderr)
+            self.assertIn("sp-preflight: READY", proc_ok.stdout)
+            self.assertNotIn("never_read", proc_ok.stdout)
+
+    def test_pre_invocation_preflight_on_sp_commands_silent_when_ready(self) -> None:
+        hooks = _load_script("sp_session_hooks_pf", "_sp_session_hooks.py")
+        policy = {"limits": {
+            "contextWindowTokens": 500_000,
+            "contextWarnTokens": 120_000,
+            "contextHighTokens": 250_000,
+            "contextCriticalTokens": 400_000,
+            "enableContextNotice": True,
+            "enablePreflightCheck": True,
+            "globalMcpAllowlist": ["cloudflare", "gsheets"],
+        }}
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            plugins_dir = root / "plugins"
+            fake_sp = plugins_dir / "spec-pipeline"
+            fake_sp.mkdir(parents=True)
+            d = plugins_dir / "site-db"
+            d.mkdir(parents=True)
+            (d / "mcp_config.json").write_text("{}", encoding="utf-8")
+            (d / "plugin.json").write_text(json.dumps({"name": "site-db", "disabled": True}), encoding="utf-8")
+
+            repo = root / "repo"
+            repo.mkdir()
+            (repo / "AGENTS.md").write_text("# Agents\nMCP: site-db\nRequired-Files: .env.local\n", encoding="utf-8")
+            tp = root / "transcript.jsonl"
+            self._write_transcript(tp, [
+                {"type": "USER_INPUT", "content": "/sp-build Stage-1"},
+                {"type": "PLANNER_RESPONSE", "input_tokens": 20_000, "cache_read_tokens": 10_000},
+            ])
+            state: dict = {"reads": {}, "seenCompacts": 0, "ctxNotifiedBucket": ""}
+
+            # Regular non-/sp-* message and negated mention: no Pre-Flight trigger
+            out_reg, _ = hooks.handle_pre_invocation(
+                {"invocationNum": 0, "transcriptPath": str(tp), "lastUserInput": "don't run /sp-build yet", "workspacePaths": [str(repo)]},
+                policy, state, False, fake_sp,
+            )
+            self.assertEqual(out_reg, {})
+
+            # /sp-build Stage-1 with disabled MCP & missing .env.local -> emits Pre-Flight notice
+            out_pf, _ = hooks.handle_pre_invocation(
+                {"invocationNum": 0, "transcriptPath": str(tp), "lastUserInput": "/sp-build Stage-1", "workspacePaths": [str(repo)]},
+                policy, state, False, fake_sp,
+            )
+            sm = out_pf["injectSteps"][0]["systemMessage"]
+            self.assertIn("**Pre-Flight check (/sp-build Stage-1):**", sm["metadata"]["user_markdown"])
+            self.assertIn("[site-db](customization://site-db)", sm["metadata"]["user_markdown"])
+            self.assertIn("Missing files: .env.local", sm["metadata"]["user_markdown"])
+            self.assertIn("Pre-Flight check found readiness issues", sm["systemMessage"])
+
+            # Combined with Context >= 120K -> merges into 1 injectSteps entry
+            self._write_transcript(tp, [
+                {"type": "USER_INPUT", "content": "/sp-build Stage-1"},
+                {"type": "PLANNER_RESPONSE", "input_tokens": 60_000, "cache_read_tokens": 90_000},
+            ])
+            out_both, _ = hooks.handle_pre_invocation(
+                {"invocationNum": 0, "transcriptPath": str(tp), "lastUserInput": "/sp-build Stage-1", "workspacePaths": [str(repo)]},
+                policy, state, False, fake_sp,
+            )
+            self.assertEqual(len(out_both["injectSteps"]), 1)
+            both_md = out_both["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
+            self.assertIn("Context: 150K / 500K (30%", both_md)
+            self.assertIn("**Pre-Flight check (/sp-build Stage-1):**", both_md)
+
+            # Ready state (<120K, MCP enabled, file exists) -> silent
+            (d / "plugin.json").write_text(json.dumps({"name": "site-db", "disabled": False}), encoding="utf-8")
+            (repo / ".env.local").write_text("OK=1\n", encoding="utf-8")
+            self._write_transcript(tp, [
+                {"type": "USER_INPUT", "content": "/sp-build Stage-1"},
+                {"type": "PLANNER_RESPONSE", "input_tokens": 20_000, "cache_read_tokens": 10_000},
+            ])
+            out_ready, _ = hooks.handle_pre_invocation(
+                {"invocationNum": 0, "transcriptPath": str(tp), "lastUserInput": "/sp-build Stage-1", "workspacePaths": [str(repo)]},
+                policy, state, False, fake_sp,
+            )
+            self.assertEqual(out_ready, {})
+
+    def test_global_mcp_guard_status_check(self) -> None:
+        hooks = _load_script("sp_session_hooks_gg", "_sp_session_hooks.py")
+        policy = {"limits": {"enableMcpCheck": True, "enablePreflightCheck": True, "globalMcpAllowlist": ["cloudflare"]}}
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_sp = root / "plugins" / "spec-pipeline"
+            fake_sp.mkdir(parents=True)
+            repo = root / "repo"
+            repo.mkdir()
+            (repo / "AGENTS.md").write_text("# Agents\nGate-Fast: `true`\nGate-Full: `true`\n", encoding="utf-8")
+            hooks_file = root / "hooks.json"
+
+            # Missing hooks.json -> not_configured, silent
+            self.assertEqual(hooks.check_global_mcp_guard(fake_sp), "not_configured")
+            self.assertEqual(hooks.handle_session_start({"workspacePaths": [str(repo)]}, policy, fake_sp, False), {})
+
+            # Enabled -> silent on SessionStart, READY + ENABLED in sp-preflight
+            hooks_file.write_text(json.dumps({"mcp-readonly-guard": {"enabled": True}}), encoding="utf-8")
+            self.assertEqual(hooks.check_global_mcp_guard(fake_sp), "enabled")
+            self.assertEqual(hooks.handle_session_start({"workspacePaths": [str(repo)]}, policy, fake_sp, False), {})
+            ok_proc = run_script("sp-preflight.py", [str(repo), "--plugin-root", str(fake_sp), "--strict"])
+            self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
+            self.assertIn("Global Guard: ENABLED (mcp-readonly-guard)", ok_proc.stdout)
+
+            # Disabled -> SessionStart user_markdown warning, PreInvocation warning, sp-preflight WARN exit 1
+            hooks_file.write_text(json.dumps({"mcp-readonly-guard": {"enabled": False}}), encoding="utf-8")
+            self.assertEqual(hooks.check_global_mcp_guard(fake_sp), "disabled")
+            ss_out = hooks.handle_session_start({"workspacePaths": [str(repo)]}, policy, fake_sp, False)
+            sm = ss_out["injectSteps"][0]["systemMessage"]
+            self.assertEqual(sm["systemMessage"], "")
+            self.assertIn("DISABLED", sm["metadata"]["user_markdown"])
+            pi_out, _ = hooks.handle_pre_invocation(
+                {"invocationNum": 0, "lastUserInput": "/sp-build Stage-1", "workspacePaths": [str(repo)]},
+                policy, {"reads": {}, "seenCompacts": 0, "ctxNotifiedBucket": ""}, False, fake_sp,
+            )
+            self.assertIn("DISABLED", pi_out["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"])
+            warn_proc = run_script("sp-preflight.py", [str(repo), "--plugin-root", str(fake_sp), "--strict"])
+            self.assertEqual(warn_proc.returncode, 1, warn_proc.stdout + warn_proc.stderr)
+            self.assertIn("Global Guard: DISABLED (mcp-readonly-guard)", warn_proc.stdout)
 
 
 if __name__ == "__main__":
