@@ -3190,6 +3190,8 @@ class TestV5SessionHooksAndUpdate(unittest.TestCase):
             sm = out["injectSteps"][0]["systemMessage"]
             self.assertEqual(sm["systemMessage"], "")
             self.assertIn("168K / 500K (34%", sm["metadata"]["user_markdown"])
+            self.assertIn("NEW CHAT (or run /compact)", sm["metadata"]["user_markdown"])
+            self.assertNotIn("Fork", sm["metadata"]["user_markdown"])
 
             # 284K (57%): high user_markdown + 1-time debounced systemMessage
             self._write_transcript(tp, [

@@ -35,7 +35,7 @@ Token-disciplined Antigravity plugin: `8` commands (`7` project workflow + `1` p
 Advisory hook in `scripts/_sp_session_hooks.py` (invoked via `sp-guard.py` on `invocationNum == 0`, zero hard blocks):
 
 - `< 120K`: silent.
-- `120K - 249K`: `user_markdown` notice only (`0` model tokens, zero cache loss) showing `X / 500K (pct%)` and suggesting `NEW CHAT` / `Fork`.
+- `120K - 249K`: `user_markdown` notice only (`0` model tokens, zero cache loss) showing `X / 500K (pct%)` and suggesting `NEW CHAT` / `/compact`.
 - `250K - 399K`: `user_markdown` `HIGH` notice + 1-time debounced `systemMessage` telling the model to finish cleanly and hand off to `NEW CHAT`.
 - `>= 400K` or after `/compact`: `CRITICAL` notice + automatic reset of the `reads` dedup log on `CHECKPOINT` so post-compact reads are not flagged as duplicates.
 

@@ -218,7 +218,7 @@ def _build_context_notice(
     else:
         user_md = (
             f"**Context: {ctx_k} / {win_k} ({pct}%{prompts_note})** - "
-            f"optimal limit ({warn_k}) exceeded. Start a NEW CHAT (or Fork) before the next task "
+            f"optimal limit ({warn_k}) exceeded. Start a NEW CHAT (or run /compact) before the next task "
             "to avoid Model-Switch Cold overhead."
         )
     return user_md, sys_msg, state_changed
