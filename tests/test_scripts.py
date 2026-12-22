@@ -759,7 +759,6 @@ class TestPluginMetaAndCohesion(unittest.TestCase):
         self.assertLessEqual(len(vert_bytes), 2200, f"references/verticals.md too big: {len(vert_bytes)} B")
 
         banned = (
-            "/Users/antonvakulov/",
             "Neon High",
             "Neon XHigh",
             "enter_plan_mode",
@@ -771,6 +770,7 @@ class TestPluginMetaAndCohesion(unittest.TestCase):
             "/sp-review",
             ".sync/",
         )
+        local_user_re = re.compile(r"/Users/[A-Za-z0-9._-]+/")
         guided_re = re.compile(r"\bguided\b")
         emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
         for path in PLUGIN_ROOT.rglob("*"):
@@ -780,6 +780,7 @@ class TestPluginMetaAndCohesion(unittest.TestCase):
                 txt = path.read_text(encoding="utf-8", errors="replace")
                 for needle in banned:
                     self.assertNotIn(needle, txt, f"Banned token {needle!r} in {path}")
+                self.assertIsNone(local_user_re.search(txt), f"Local macOS user path in {path}")
                 self.assertIsNone(guided_re.search(txt), f"Stale 'guided' token in {path}")
                 self.assertIsNone(emoji_re.search(txt), f"Emoji character found in {path}")
 

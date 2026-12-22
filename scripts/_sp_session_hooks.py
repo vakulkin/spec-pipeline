@@ -21,12 +21,12 @@ DEFAULT_SESSION_LIMITS: dict[str, Any] = {
     "globalMcpAllowlist": list(DEFAULT_GLOBAL_MCP_ALLOWLIST),
 }
 MCP_LINE_RE = re.compile(
-    r"^\s*(?:[-*]\s+)?(?:\*\*)?(?:Required-MCP|Project-MCP|MCP-Plugins|MCP)(?:\*\*)?\s*:\s*(?:\*\*)?\s*(.+)$"
+    r"^\s*(?:[-*]\s+)?(?:\*\*|`)?(?:Required-MCP|Project-MCP|MCP-Plugins|MCP)(?:\*\*|`)?\s*:\s*(?:\*\*)?\s*(.+)$"
     r"|^\s*(?:[-*]\s+)?\*\*(?:Required-MCP|Project-MCP|MCP-Plugins|MCP):\*\*\s*(.+)$",
     re.IGNORECASE,
 )
 REQ_FILES_DECL_RE = re.compile(
-    r"^\s*(?:[-*]\s+)?(?:\*\*)?(?:Required-Files|Preflight-Files|Required-Configs)(?:\*\*)?\s*:\s*(?:\*\*)?\s*(.+)$"
+    r"^\s*(?:[-*]\s+)?(?:\*\*|`)?(?:Required-Files|Preflight-Files|Required-Configs)(?:\*\*|`)?\s*:\s*(?:\*\*)?\s*(.+)$"
     r"|^\s*(?:[-*]\s+)?\*\*(?:Required-Files|Preflight-Files|Required-Configs):\*\*\s*(.+)$",
     re.IGNORECASE,
 )

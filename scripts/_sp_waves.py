@@ -163,13 +163,13 @@ REPOMAP_MIN_FILES = 4
 PROTECTED_BRANCHES = {"main", "master", "HEAD", ""}
 E2E_SKIP_RE = re.compile(r"(?:\b(?:playwright|cypress|wdio|e2e)\b|test:e2e|:e2e\b)", re.IGNORECASE)
 E2E_STAGE_RE = re.compile(r"(?:\[E2E\]|tests/e2e/|test:e2e|\b(?:playwright|cypress|wdio)\b)", re.IGNORECASE)
-GATE_FAST_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?(?:\*\*)?Gate-Fast(?:\*\*)?\s*:?\s*(?:\*\*)?\s*(.+)$")
+GATE_FAST_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?(?:\*\*|`)?Gate-Fast(?:\*\*|`)?\s*:?\s*(?:\*\*)?\s*(.+)$")
 
 
 def is_e2e_stage(stage: dict[str, Any]) -> bool:
     """True when a stage heading or body explicitly targets browser E2E suites or E2E gates."""
     return bool(E2E_STAGE_RE.search(f"{stage.get('rawHeading', '')}\n{stage.get('body', '')}"))
-GATE_FULL_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?(?:\*\*)?Gate-Full(?:\*\*)?\s*:?\s*(?:\*\*)?\s*(.+)$")
+GATE_FULL_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?(?:\*\*|`)?Gate-Full(?:\*\*|`)?\s*:?\s*(?:\*\*)?\s*(.+)$")
 BACKTICK_CMD_RE = re.compile(r"`([^`]+)`")
 
 
