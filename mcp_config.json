@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "dashboard": {
+      "command": "python3",
+      "args": [
+        "-B",
+        "${PLUGIN_ROOT}/scripts/sp-mcp-dashboard.py",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ],
+      "eager": false
+    }
+  }
+}

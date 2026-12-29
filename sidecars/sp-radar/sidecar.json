@@ -1,0 +1,20 @@
+{
+  "name": "sp-radar",
+  "description": "Weekly read-only AI-dev radar report written to ${PLUGIN_DATA}/radar-latest.md",
+  "builtin": "schedule",
+  "restart_policy": "always",
+  "config": {
+    "cron": "0 9 * * 1",
+    "command": [
+      "python3",
+      "-B",
+      "${PLUGIN_ROOT}/scripts/sp-update.py",
+      "--mode",
+      "radar",
+      "--fetch",
+      "--out-file",
+      "${PLUGIN_DATA}/radar-latest.md"
+    ]
+  },
+  "agent_permissions": []
+}

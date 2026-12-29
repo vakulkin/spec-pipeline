@@ -26,6 +26,45 @@ TIMEOUT_FILES_PER_STEP = 400  # repo size at which external-tool timeouts start 
 TIMEOUT_MAX_FACTOR = 6.0
 
 
+def find_ast_grep(repo_root: Path | None = None) -> str | None:
+    """Locate ast-grep binary, rejecting shadow-utils /usr/bin/sg via --version probe."""
+    nm_bin = (repo_root / "node_modules" / ".bin") if repo_root is not None else None
+    for name in ("ast-grep", "sg"):
+        candidates: list[str] = []
+        if nm_bin is not None:
+            local = nm_bin / name
+            if local.is_file() and os.access(local, os.X_OK):
+                candidates.append(str(local))
+        found = shutil.which(name)
+        if found and found not in candidates:
+            candidates.append(found)
+        for cand in candidates:
+            if name == "ast-grep":
+                return cand
+            try:
+                proc = subprocess.run([cand, "--version"], capture_output=True, text=True, timeout=2, check=False)
+                if proc.returncode == 0 and "ast-grep" in ((proc.stdout or "") + (proc.stderr or "")).lower():
+                    return cand
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+    return None
+
+
+def read_plugin_meta(plugin_dir: Path) -> tuple[str, bool]:
+    """Read (display_name, disabled) from plugin_dir/plugin.json, falling back to directory name."""
+    name = plugin_dir.name
+    disabled = False
+    pj_path = plugin_dir / "plugin.json"
+    if pj_path.is_file():
+        pj = json.loads(pj_path.read_text(encoding="utf-8", errors="replace"))
+        if isinstance(pj, dict):
+            raw_name = str(pj.get("name") or "").strip()
+            if raw_name:
+                name = raw_name
+            disabled = bool(pj.get("disabled", False))
+    return name, disabled
+
+
 def scaled_timeout(base_sec: int, repo_root: Path) -> int:
     """Timeout for external analyzers that grows with repo size: base x clamp(files / 400, 1, 6)."""
     files = _repo_file_count(str(repo_root))
@@ -204,11 +243,11 @@ def _keep_repo_path(rel: str, skip_dirs: set[str]) -> bool:
     return name not in LOCKFILE_NAMES and not any(fnmatch.fnmatch(name, pat) for pat in ARTIFACT_PATTERNS)
 
 
-def list_repo_files(repo_root: Path, skip_dirs: set[str] | None = None, is_git: bool | None = None) -> list[str]:
+def list_repo_files(repo_root: Path, skip_dirs: set[str] | None = None, is_git: bool | None = None, *, allow_subprocess: bool = True) -> list[str]:
     """Sorted POSIX relative file paths: git (.gitignore-aware) -> `rg --files` -> os.walk, always defense-in-depth filtered."""
     skips = set(BASE_SKIP_DIRS if skip_dirs is None else skip_dirs)
     raw: list[str] | None = None
-    if is_git is not False:
+    if allow_subprocess and is_git is not False:
         try:
             proc = subprocess.run(
                 ["git", "-c", "core.quotePath=false", "-C", str(repo_root), "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
@@ -218,7 +257,7 @@ def list_repo_files(repo_root: Path, skip_dirs: set[str] | None = None, is_git: 
                 raw = proc.stdout.decode("utf-8", errors="replace").split("\0")
         except (OSError, subprocess.TimeoutExpired):
             raw = None
-    if raw is None and shutil.which("rg"):
+    if allow_subprocess and raw is None and shutil.which("rg"):
         try:
             proc = subprocess.run(
                 ["rg", "--files", "--sort", "path"], cwd=str(repo_root), capture_output=True, text=True, timeout=15, check=False
@@ -236,9 +275,9 @@ def list_repo_files(repo_root: Path, skip_dirs: set[str] | None = None, is_git: 
     return sorted(r for r in out if _keep_repo_path(r, skips) and (Path(repo_root) / r).is_file())
 
 
-def has_files_with_ext(repo_root: Path, exts: tuple[str, ...], repo_files: list[str] | None = None) -> bool:
+def has_files_with_ext(repo_root: Path, exts: tuple[str, ...], repo_files: list[str] | None = None, *, allow_subprocess: bool = True) -> bool:
     """True when the repo contains at least one real first-party file with one of `exts` (case-insensitive)."""
-    files = repo_files if repo_files is not None else list_repo_files(repo_root, skip_dirs=SKIP_CODE_DIRS)
+    files = repo_files if repo_files is not None else list_repo_files(repo_root, skip_dirs=SKIP_CODE_DIRS, allow_subprocess=allow_subprocess)
     lowered = tuple(e.lower() for e in exts)
     return any(f.lower().endswith(lowered) for f in files)
 
@@ -553,7 +592,8 @@ def run_safe_command(cmd: str, cwd: Path, timeout: int) -> tuple[int, str]:
 
 
 SHELL_SEPARATORS = {"&&", "||", ";", "|", "&", "\n"}
-COMMAND_WRAPPERS = {"env", "command", "builtin", "nohup", "time", "sudo"}
+COMMAND_WRAPPERS = {"env", "command", "builtin", "nohup", "time", "sudo", "rtk"}
+SP_TRIM_OPTS_WITH_ARG = {"--log-dir", "--max-lines", "--max-bytes"}
 SHELL_NAMES = {"bash", "sh", "zsh", "dash", "ksh"}
 
 
@@ -610,5 +650,133 @@ def strip_command_wrappers(seg: list[str]) -> int:
             while idx < len(seg) and seg[idx].startswith("-"):
                 idx += 1
             continue
+        trim_idx: int | None = idx if base == "sp-trim.py" else None
+        if trim_idx is None and (base in ("python", "python3") or base.startswith("python3.")):
+            j = idx + 1
+            while j < len(seg) and seg[j].startswith("-"):
+                if seg[j] == "-m" or seg[j] == "-c":
+                    j = len(seg)
+                    break
+                j += 1
+            if j < len(seg) and Path(seg[j]).name.lower() == "sp-trim.py":
+                trim_idx = j
+        if trim_idx is not None:
+            k = trim_idx + 1
+            if "--" in seg[k:]:
+                idx = seg.index("--", k) + 1
+                continue
+            while k < len(seg) and seg[k].startswith("-"):
+                opt = seg[k]
+                k += 2 if opt in SP_TRIM_OPTS_WITH_ARG else 1
+            idx = k
+            continue
         break
     return idx
+
+
+GIT_GLOBAL_OPTS_WITH_ARG = {"-c", "-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
+GIT_GLOBAL_FLAGS = {
+    "-p", "-P", "--paginate", "--no-pager", "--bare",
+    "--no-replace-objects", "--literal-pathspecs", "--glob-pathspecs",
+    "--noglob-pathspecs", "--icase-pathspecs", "--no-optional-locks",
+}
+NEGATION_PREFIX_RE = re.compile(
+    r"(?:^|[\s,.;:(\[])(?:never|don'?t|do\s+not|avoid|without|no|not|не|нельзя|никогда|запрещено)"
+    r"(?:\s+[^\s,.;:!?\n]+){0,3}\s+$",
+    re.IGNORECASE,
+)
+WORKTREE_WIPE_PATHSPECS = {".", "./", ":/"}  # `git checkout [<ref>] .` discards every uncommitted edit under the pathspec
+MAX_SHELL_DEPTH = 3
+
+
+def detect_destructive_git(cmd: str, _depth: int = 0) -> str | None:
+    """Return canonical destructive git label if cmd (or a `bash -c` sub-script) contains a destructive git invocation."""
+    for seg in split_shell_segments(cmd):
+        idx = strip_command_wrappers(seg)
+        if idx < len(seg) and Path(seg[idx]).name.lower() in SHELL_NAMES:
+            inner = shell_c_script(seg[idx + 1 :])
+            if inner and _depth < MAX_SHELL_DEPTH and (label := detect_destructive_git(inner, _depth + 1)):
+                return label
+            continue
+        if idx >= len(seg) or Path(seg[idx]).name.lower() != "git":
+            continue
+        idx += 1
+
+        while idx < len(seg):
+            tok = seg[idx]
+            if tok in GIT_GLOBAL_OPTS_WITH_ARG:
+                idx += 2
+                continue
+            if any(tok.startswith(opt + "=") for opt in GIT_GLOBAL_OPTS_WITH_ARG):
+                idx += 1
+                continue
+            if tok in GIT_GLOBAL_FLAGS or (tok.startswith("-C") and len(tok) > 2):
+                idx += 1
+                continue
+            break
+
+        if idx >= len(seg):
+            continue
+        sub, rest = seg[idx].lower(), seg[idx + 1 :]
+
+        if sub == "reset" and any(t == "--hard" for t in rest):
+            return "git reset --hard"
+        if sub == "clean":
+            for t in rest:
+                if t == "--force" or (t.startswith("-") and not t.startswith("--") and "f" in t[1:]):
+                    return "git clean -f"
+        if sub == "checkout":
+            if "--" in rest or any(t in ("-f", "--force") for t in rest):
+                return "git checkout --"
+            if any(t in WORKTREE_WIPE_PATHSPECS for t in rest):
+                return "git checkout ."
+        if sub == "restore":
+            staged_only = any(t in ("-S", "--staged") for t in rest) and not any(t in ("-W", "--worktree") for t in rest)
+            if not staged_only:
+                return "git restore"
+        if sub == "branch" and any(t == "-D" for t in rest):
+            return "git branch -D"
+        if sub == "push":
+            for t in rest:
+                if t == "--force-with-lease" or t.startswith("--force-with-lease="):
+                    continue
+                if t in ("-f", "--force") or (not t.startswith("-") and t.startswith("+") and len(t) > 1):
+                    return "git push --force"
+    return None
+
+
+def is_affirmative_opt_in(user_text: str, token: str) -> bool:
+    """Return True if token appears in user_text without an immediate negation prefix."""
+    pattern = re.compile(r"(?<![A-Za-z0-9_/-])" + re.escape(token) + r"(?![A-Za-z0-9_/-])", re.IGNORECASE)
+    for m in pattern.finditer(user_text):
+        prefix = user_text[max(0, m.start() - 32) : m.start()]
+        if not NEGATION_PREFIX_RE.search(prefix):
+            return True
+    return False
+
+
+PROJECT_CODE_RE = re.compile(r"^[A-Z][A-Z0-9]{1,7}$")
+PROJECT_CODE_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?(?:\*\*Project-Code(?::\*\*|\*\*:)|`Project-Code(?::`|`:)|Project-Code:)\s*(.*)$",
+    re.IGNORECASE,
+)
+
+
+def parse_project_code(agents_path: Path) -> tuple[str, str | None]:
+    """Parse optional Project-Code from AGENTS.md outside fenced blocks (single SSoT)."""
+    if not agents_path.is_file():
+        return "", None
+    text, read_err = safe_read_text(agents_path)
+    if text is None:
+        return "", read_err
+    for lineno, raw in strip_fenced_blocks(text.lstrip("\ufeff").splitlines()):
+        m = PROJECT_CODE_LINE_RE.match(raw)
+        if not m:
+            continue
+        val = m.group(1).strip()
+        if len(val) >= 2 and val[0] == "`" and val[-1] == "`":
+            val = val[1:-1]
+        if PROJECT_CODE_RE.match(val):
+            return val, None
+        return "", f"{agents_path.name}:{lineno} invalid Project-Code {val!r} (expected ^[A-Z][A-Z0-9]{{1,7}}$)"
+    return "", None

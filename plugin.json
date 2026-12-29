@@ -1,12 +1,12 @@
 {
   "name": "spec-pipeline",
   "displayName": "Spec Pipeline",
-  "version": "5.0.0",
-  "description": "Contract-first harness (8 commands): Context Governor, Project MCP check, stateless run_workflow wave autopilot with token budgeting, unified 8-vertical /sp-sync audit (incl. refactor lens), /sp-update telemetry & release analyzer, static/secret/dead-code scanners, and safety hooks.",
+  "version": "5.3.0",
+  "description": "Contract-first harness (9 commands): hybrid CLI compression (sp-trim.py / rtk), strict limits.models routing, opt-in Parallel: safe wave autopilot, --mode eval telemetry + optional ast-grep, read-only weekly radar sidecar, lazy MCP App dashboard (ui://spec-pipeline/dashboard.html), runtime read-only sp-cold-eyes, Context Governor & Auto Context Handoff, Project MCP check, /sp-tasks per-repo GitHub Issues tracker, /sp-sync 8-vertical audit, and /sp-update radar.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
+    "/sp-tasks list Show active GitHub Issues for this repository",
     "/sp-sync Run a unified 8-vertical audit and Spec/UI/Code reconciliation",
-    "/sp-build all Run pending PLAN.md waves on autopilot with fresh agents",
-    "/sp-update Analyze token efficiency, plugin self-checks, and Antigravity release delta"
+    "/sp-build all Run pending PLAN.md waves on autopilot with fresh agents"
   ]
 }

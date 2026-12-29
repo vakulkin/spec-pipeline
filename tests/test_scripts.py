@@ -388,6 +388,60 @@ class TestSpVerify(unittest.TestCase):
             self.assertIn("full-scan (1 prod files)", full_p.stdout)
             self.assertIn("src/bad.ts:2 debug dump", full_p.stdout)
 
+    def test_project_code_ssot_parser_and_sp_verify(self) -> None:
+        common = _load_script("sp_common_project_code", "_sp_common.py")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            agents = root / "AGENTS.md"
+            # Missing file -> ("", None)
+            self.assertEqual(common.parse_project_code(agents), ("", None))
+            # Absent Project-Code -> ("", None)
+            agents.write_text("# Agents\n- **Tracker-Deploy:** `standard`\n", encoding="utf-8")
+            self.assertEqual(common.parse_project_code(agents), ("", None))
+            # Fenced code block ignored
+            agents.write_text("# Agents\n```md\nProject-Code: bad-code\n```\n", encoding="utf-8")
+            self.assertEqual(common.parse_project_code(agents), ("", None))
+
+            # Valid forms
+            for content, expected in (
+                ("# Agents\nProject-Code: SP\n", "SP"),
+                ("# Agents\n- **Project-Code:** `PMOTK`\n", "PMOTK"),
+                ("# Agents\n- **Project-Code**: `AGYG`\n", "AGYG"),
+                ("# Agents\nProject-Code: A1234567\n", "A1234567"),
+            ):
+                with self.subTest(valid=expected):
+                    agents.write_text(content, encoding="utf-8")
+                    self.assertEqual(common.parse_project_code(agents), (expected, None))
+
+            # Invalid forms
+            for bad in ("bad-code", "sp", "SP 1", "1ABC", "ABCDEFGHI", "A", ""):
+                with self.subTest(invalid=bad):
+                    agents.write_text(f"# Agents\nProject-Code: {bad}\n", encoding="utf-8")
+                    code, err = common.parse_project_code(agents)
+                    self.assertEqual(code, "")
+                    self.assertIsNotNone(err)
+                    self.assertIn("Project-Code", err or "")
+
+            # sp-verify fails on invalid Project-Code and passes on valid Project-Code
+            agents.write_text("# Agents\nProject-Code: bad-code\n", encoding="utf-8")
+            bad_proc = run_script("sp-verify.py", [str(root), "--strict-budgets"])
+            self.assertNotEqual(bad_proc.returncode, 0, bad_proc.stdout + bad_proc.stderr)
+            self.assertIn("ERR:", bad_proc.stdout)
+            self.assertIn("Project-Code", bad_proc.stdout)
+
+            agents.write_text("# Agents\nProject-Code: SP\n", encoding="utf-8")
+            ok_proc = run_script("sp-verify.py", [str(root), "--strict-budgets"])
+            self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
+            self.assertIn("sp-verify: PASS", ok_proc.stdout)
+
+        # Static SSoT check: only scripts/_sp_common.py defines Project-Code regex/parsing
+        def_files = [
+            p.name
+            for p in sorted(SCRIPTS_DIR.glob("*.py"))
+            if re.search(r"PROJECT_CODE(?:_LINE)?_RE|re\.compile\([^)]*Project-Code", p.read_text(encoding="utf-8"))
+        ]
+        self.assertEqual(def_files, ["_sp_common.py"])
+
 
 class TestSpAuditPrep(unittest.TestCase):
     def test_outline_extracts_spec_invariants_monolith_symbols_and_manifest(self) -> None:
@@ -517,7 +571,7 @@ class TestSpAuditPrep(unittest.TestCase):
             )
             self.assertEqual(ext_proc.returncode, 0, ext_proc.stderr)
             ext_res = json.loads(ext_proc.stdout)["externalScanners"]
-            self.assertEqual({r["tool"] for r in ext_res}, {"jscpd", "gitleaks", "semgrep"})
+            self.assertEqual({r["tool"] for r in ext_res}, {"jscpd", "gitleaks", "semgrep", "sg"})
             self.assertTrue(all(r["status"] == "SKIPPED" for r in ext_res))
 
     def test_anchors_dedup_dead_code_safety_and_semgrep_prioritization(self) -> None:
@@ -707,14 +761,14 @@ class TestSpWaves(unittest.TestCase):
 class TestPluginMetaAndCohesion(unittest.TestCase):
     def test_v4_structure_budgets_and_stale_ref_hygiene(self) -> None:
         pj = json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(pj.get("version"), "5.0.0")
+        self.assertEqual(pj.get("version"), "5.3.0")
         self.assertLessEqual(len(pj.get("suggestedPrompts", [])), 3)
         self.assertFalse((PLUGIN_ROOT / ".DS_Store").exists())
 
         skills = {p.name for p in (PLUGIN_ROOT / "skills").iterdir() if p.is_dir()}
         self.assertEqual(
             skills,
-            {"sp-blueprint", "sp-build", "sp-debug", "sp-discover", "sp-plan", "sp-ship", "sp-sync", "sp-update"},
+            {"sp-blueprint", "sp-build", "sp-debug", "sp-discover", "sp-plan", "sp-ship", "sp-sync", "sp-tasks", "sp-update"},
         )
         agents = {p.name for p in (PLUGIN_ROOT / "agents").iterdir() if p.is_file()}
         self.assertEqual(agents, {"sp-cold-eyes.md", "sp-wave-worker.md"})
@@ -722,12 +776,26 @@ class TestPluginMetaAndCohesion(unittest.TestCase):
         self.assertEqual(
             scripts,
             {
-                "_sp_audit_tools.py", "_sp_common.py", "_sp_context.py", "_sp_repomap.py",
+                "_sp_audit_tools.py", "_sp_common.py", "_sp_context.py", "_sp_harness_audit.py", "_sp_radar.py", "_sp_repomap.py",
                 "_sp_session_hooks.py", "_sp_symbols.py", "_sp_waves.py",
-                "sp-audit-prep.py", "sp-context.py", "sp-guard.py", "sp-preflight.py", "sp-update.py", "sp-verify.py", "sp-wave-runner.py",
+                "migrate-sheets-to-github.py",
+                "sp-audit-prep.py", "sp-context.py", "sp-guard.py", "sp-handoff.py", "sp-mcp-dashboard.py", "sp-preflight.py",
+                "sp-tasks.py", "sp-trim.py", "sp-update.py", "sp-verify.py", "sp-wave-runner.py",
             },
         )
-        self.assertEqual(len(scripts), 14)
+        self.assertEqual(len(scripts), 21)
+
+        harness_mod = _load_script("sp_harness_audit_meta", "_sp_harness_audit.py")
+        mcp_chk = harness_mod._check_mcp_hygiene(PLUGIN_ROOT, config_dir=PLUGIN_ROOT)
+        self.assertEqual(mcp_chk["status"], "PASS", mcp_chk)
+
+        cold_eyes = (PLUGIN_ROOT / "agents" / "sp-cold-eyes.md").read_text(encoding="utf-8")
+        fm_match = re.match(r"^---\s*\n(.*?)\n---", cold_eyes, re.DOTALL)
+        self.assertIsNotNone(fm_match, "sp-cold-eyes.md missing frontmatter")
+        tools_match = re.search(r"^\s*tools\s*:\s*\[([^\]]*)\]", fm_match.group(1), re.MULTILINE)
+        self.assertIsNotNone(tools_match, "sp-cold-eyes.md missing tools allowlist")
+        declared_tools = [t.strip().strip("\"'") for t in tools_match.group(1).split(",") if t.strip()]
+        self.assertEqual(declared_tools, ["read_file", "send_message"])
 
         for removed in (
             "experience",
@@ -758,6 +826,26 @@ class TestPluginMetaAndCohesion(unittest.TestCase):
         vert_bytes = (PLUGIN_ROOT / "references" / "verticals.md").read_bytes()
         self.assertLessEqual(len(vert_bytes), 2200, f"references/verticals.md too big: {len(vert_bytes)} B")
 
+        handoff_path = PLUGIN_ROOT / "references" / "handoff.md"
+        self.assertTrue(handoff_path.is_file(), "references/handoff.md missing")
+        handoff_bytes = handoff_path.read_bytes()
+        self.assertLessEqual(len(handoff_bytes), 2200, f"references/handoff.md too big: {len(handoff_bytes)} B")
+        handoff_txt = handoff_bytes.decode("utf-8")
+        self.assertTrue(all(ord(ch) < 128 for ch in handoff_txt), "references/handoff.md must be ASCII-only")
+        self.assertIn("execute", handoff_txt)
+        self.assertIn("pause", handoff_txt)
+        self.assertIn("120K-199K", handoff_txt)
+        self.assertIn("200K+", handoff_txt)
+        self.assertNotIn("120K-249K", handoff_txt)
+        self.assertNotIn("250K+", handoff_txt)
+        self.assertIn("scripts/sp-handoff.py", handoff_txt)
+        self.assertIn("GitHub Issue", handoff_txt)
+
+        gitignore_lines = [
+            ln.strip() for ln in (PLUGIN_ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+        ]
+        self.assertIn(".vscode/", gitignore_lines, ".gitignore must ignore .vscode/")
+
         banned = (
             "Neon High",
             "Neon XHigh",
@@ -776,7 +864,7 @@ class TestPluginMetaAndCohesion(unittest.TestCase):
         for path in PLUGIN_ROOT.rglob("*"):
             if not path.is_file() or {"tests", "__pycache__", ".git"} & set(path.parts):
                 continue
-            if path.suffix in (".md", ".py", ".js", ".css", ".html", ".json", ".yml", ".svg"):
+            if path.suffix in (".md", ".py", ".js", ".css", ".html", ".json", ".yml", ".svg", ".sh"):
                 txt = path.read_text(encoding="utf-8", errors="replace")
                 for needle in banned:
                     self.assertNotIn(needle, txt, f"Banned token {needle!r} in {path}")
@@ -787,6 +875,290 @@ class TestPluginMetaAndCohesion(unittest.TestCase):
         for path in (PLUGIN_ROOT / "scripts").glob("*.py"):
             loc = len(path.read_text(encoding="utf-8").splitlines())
             self.assertLessEqual(loc, 800, f"{path.name} is {loc} LOC (> 800)")
+
+    def test_deploy_local_script_security_and_behavior(self) -> None:
+        deploy_sh = PLUGIN_ROOT / "scripts" / "deploy-local.sh"
+        self.assertTrue(deploy_sh.is_file(), "scripts/deploy-local.sh missing")
+        self.assertTrue(os.access(deploy_sh, os.X_OK), "scripts/deploy-local.sh must be executable")
+
+        syntax = subprocess.run(["bash", "-n", str(deploy_sh)], capture_output=True, text=True, check=False)
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+
+        src = deploy_sh.read_text(encoding="utf-8")
+        self.assertIn("set -euo pipefail", src)
+        self.assertIn('python3 -B -m unittest discover -s tests -p "test_*.py" -v', src)
+        self.assertIn("python3 -B scripts/sp-verify.py . --strict-budgets --full-scan", src)
+        self.assertIn("SP_SKIP_GATE", src)
+        self.assertIn("$HOME/.gemini/config/plugins/spec-pipeline", src)
+        self.assertIn("$HOME/.gemini/antigravity/sp-data/backups", src)
+        self.assertIn("MAX_BACKUPS=5", src)
+        self.assertIn("rsync", src)
+        self.assertIn("--delete", src)
+        for excl in (
+            "--exclude=.git",
+            "--exclude=.vscode",
+            "--exclude=__pycache__",
+            "--exclude=.pytest_cache",
+            "--exclude=.DS_Store",
+            "--exclude=docs/PLAN.md",
+            "--exclude=.deploy-meta.json",
+        ):
+            self.assertIn(excl, src, f"Missing rsync exclude: {excl}")
+
+        # SEC-005: deploy-local.sh never writes to hooks.json or agy-security-guard
+        for line in src.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("#"):
+                continue
+            if "hooks.json" in stripped or "agy-security-guard" in stripped:
+                self.assertNotRegex(
+                    stripped,
+                    r"\b(cp|mv|rm|rsync|tee|touch|chmod|chown|sed\s+-i)\b|>\s*",
+                    f"Potential write to protected security path in deploy-local.sh: {stripped}",
+                )
+
+        # SEC-005: no hook, python script, or sidecar invokes deploy-local.sh
+        hooks_txt = (PLUGIN_ROOT / "hooks.json").read_text(encoding="utf-8")
+        self.assertNotIn("deploy-local.sh", hooks_txt)
+        for p in (PLUGIN_ROOT / "scripts").glob("*.py"):
+            self.assertNotIn("deploy-local.sh", p.read_text(encoding="utf-8"), p.name)
+        sidecars_dir = PLUGIN_ROOT / "sidecars"
+        if sidecars_dir.is_dir():
+            for p in sidecars_dir.rglob("*"):
+                if p.is_file():
+                    self.assertNotIn("deploy-local.sh", p.read_text(encoding="utf-8"), str(p))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            target = root / "target"
+            backups = root / "backups"
+            env = {
+                **os.environ,
+                "SP_SKIP_GATE": "1",
+                "SP_TARGET_DIR": str(target),
+                "SP_BACKUP_DIR": str(backups),
+            }
+
+            # Unknown CLI args exit 1 (exit 2 is strictly reserved for --check drift)
+            bad_arg = subprocess.run([str(deploy_sh), "--unknown-flag"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(bad_arg.returncode, 1, bad_arg.stderr + bad_arg.stdout)
+
+            # Mutually exclusive flags exit 1
+            conflict = subprocess.run(
+                [str(deploy_sh), "--check", "--rollback"], env=env, capture_output=True, text=True, check=False
+            )
+            self.assertEqual(conflict.returncode, 1, conflict.stderr + conflict.stdout)
+
+            # --check on missing target exits 2 with DRIFT and makes zero writes
+            check_missing = subprocess.run([str(deploy_sh), "--check"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(check_missing.returncode, 2, check_missing.stderr + check_missing.stdout)
+            self.assertIn("DRIFT", check_missing.stdout)
+            self.assertFalse(target.exists(), "--check must not create target")
+            self.assertFalse(backups.exists(), "--check must not create backups")
+
+            # --rollback with no backups exits 1
+            rb_empty = subprocess.run([str(deploy_sh), "--rollback"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(rb_empty.returncode, 1, rb_empty.stderr + rb_empty.stdout)
+
+            # --dry-run creates neither target contents, backups, nor .deploy-meta.json
+            dry = subprocess.run([str(deploy_sh), "--dry-run"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(dry.returncode, 0, dry.stderr + dry.stdout)
+            self.assertFalse(backups.exists(), "--dry-run must not create backups")
+            self.assertFalse((target / "plugin.json").exists(), "--dry-run must not copy files")
+            self.assertFalse((target / ".deploy-meta.json").exists(), "--dry-run must not write .deploy-meta.json")
+
+            # Seed stale file and run 7 consecutive deploys -> retains newest 5 backups
+            target.mkdir(parents=True)
+            stale = target / "stale-file.txt"
+            stale.write_text("old", encoding="utf-8")
+            for i in range(7):
+                run = subprocess.run([str(deploy_sh)], env=env, capture_output=True, text=True, check=False)
+                self.assertEqual(run.returncode, 0, f"deploy #{i + 1} failed: {run.stderr}\n{run.stdout}")
+
+            self.assertTrue((target / "plugin.json").is_file())
+            self.assertTrue((target / "scripts" / "sp-verify.py").is_file())
+            self.assertFalse(stale.exists(), "rsync --delete must remove stale target files")
+            for excl_rel in (".git", ".vscode", "__pycache__", ".pytest_cache", ".DS_Store", "docs/PLAN.md"):
+                self.assertFalse((target / excl_rel).exists(), f"Excluded path synced to target: {excl_rel}")
+
+            kept = sorted(p.name for p in backups.iterdir() if p.is_dir() and p.name.startswith("spec-pipeline-"))
+            self.assertEqual(len(kept), 5, f"Expected 5 retained backups, got {kept}")
+
+            # Verify .deploy-meta.json stamp fields and atomicity (no stray tmp files)
+            meta_path = target / ".deploy-meta.json"
+            self.assertTrue(meta_path.is_file(), ".deploy-meta.json missing after apply")
+            self.assertEqual(list(target.glob(".deploy-meta.json.tmp*")), [])
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            self.assertEqual(set(meta.keys()), {"version", "gitSha", "dirty", "deployedAt", "fileCount"})
+            expected_version = json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"]
+            self.assertEqual(meta["version"], expected_version)
+            self.assertIsInstance(meta["gitSha"], str)
+            self.assertTrue(meta["gitSha"])
+            self.assertIsInstance(meta["dirty"], bool)
+            self.assertIsInstance(meta["deployedAt"], str)
+            self.assertTrue(meta["deployedAt"].endswith("Z"), f"Unexpected deployedAt: {meta['deployedAt']}")
+            actual_file_count = sum(
+                1
+                for _r, _d, files in os.walk(target)
+                for name in files
+                if name != ".deploy-meta.json"
+            )
+            self.assertEqual(meta["fileCount"], actual_file_count)
+
+            # --check when synced exits 0 with SYNCED (ignores .deploy-meta.json) and creates no backups
+            check_ok = subprocess.run([str(deploy_sh), "--check"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(check_ok.returncode, 0, check_ok.stderr + check_ok.stdout)
+            self.assertIn("SYNCED", check_ok.stdout)
+            self.assertEqual(
+                sorted(p.name for p in backups.iterdir() if p.is_dir() and p.name.startswith("spec-pipeline-")),
+                kept,
+            )
+
+            # --check when drifted exits 2 with DRIFT (2 files differ) + file list and makes zero writes
+            (target / "README.md").write_text("drifted content\n", encoding="utf-8")
+            extra_file = target / "extra-drift.txt"
+            extra_file.write_text("unexpected\n", encoding="utf-8")
+            check_drift = subprocess.run([str(deploy_sh), "--check"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(check_drift.returncode, 2, check_drift.stderr + check_drift.stdout)
+            self.assertIn("DRIFT (2 files differ)", check_drift.stdout)
+            self.assertIn("README.md", check_drift.stdout)
+            self.assertIn("extra-drift.txt", check_drift.stdout)
+            self.assertTrue(extra_file.exists(), "--check must be read-only")
+            self.assertEqual((target / "README.md").read_text(encoding="utf-8"), "drifted content\n")
+
+            # --rollback --dry-run does not mutate target
+            rb_dry = subprocess.run(
+                [str(deploy_sh), "--rollback", "--dry-run"], env=env, capture_output=True, text=True, check=False
+            )
+            self.assertEqual(rb_dry.returncode, 0, rb_dry.stderr + rb_dry.stdout)
+            self.assertIn("[dry-run]", rb_dry.stdout)
+            self.assertTrue(extra_file.exists(), "--rollback --dry-run must not mutate target")
+
+            # --rollback restores newest backup cleanly
+            newest_backup = backups / kept[-1]
+            marker = newest_backup / "rollback-marker.txt"
+            marker.write_text("from-backup\n", encoding="utf-8")
+            rb_run = subprocess.run([str(deploy_sh), "--rollback"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(rb_run.returncode, 0, rb_run.stderr + rb_run.stdout)
+            self.assertTrue((target / "rollback-marker.txt").is_file())
+            self.assertEqual((target / "rollback-marker.txt").read_text(encoding="utf-8"), "from-backup\n")
+            self.assertFalse(extra_file.exists(), "--rollback must remove extra target files via --delete")
+
+            # Pre-rsync uchg guard on target/mcp_config.json aborts apply and rollback before mutation
+            target_mcp = target / "mcp_config.json"
+            self.assertTrue(target_mcp.is_file())
+            fake_bin = root / "fake-bin"
+            fake_bin.mkdir()
+            fake_stat = fake_bin / "stat"
+            fake_stat.write_text("#!/usr/bin/env bash\necho 'uchg'\n", encoding="utf-8")
+            fake_stat.chmod(0o755)
+            uchg_env = {**env, "PATH": f"{fake_bin}:{env['PATH']}"}
+            real_uchg_used = False
+            if sys.platform == "darwin":
+                ch_res = subprocess.run(["chflags", "uchg", str(target_mcp)], capture_output=True, text=True, check=False)
+                if ch_res.returncode == 0:
+                    real_uchg_used = True
+                    uchg_env = env
+            try:
+                backups_before = sorted(p.name for p in backups.iterdir() if p.is_dir())
+                for args in ([], ["--rollback"]):
+                    blocked = subprocess.run(
+                        [str(deploy_sh), *args], env=uchg_env, capture_output=True, text=True, check=False
+                    )
+                    self.assertEqual(blocked.returncode, 1, f"uchg guard should exit 1 for {args}: {blocked.stderr}")
+                    self.assertIn("uchg", blocked.stderr)
+                    self.assertIn("chflags nouchg", blocked.stderr)
+                self.assertEqual(
+                    sorted(p.name for p in backups.iterdir() if p.is_dir()),
+                    backups_before,
+                    "uchg guard must abort before creating backups",
+                )
+            finally:
+                if real_uchg_used:
+                    subprocess.run(["chflags", "nouchg", str(target_mcp)], capture_output=True, text=True, check=False)
+
+            # Safety guard rejects hooks.json and agy-security-guard targets
+            for bad_name in ("hooks.json", "agy-security-guard"):
+                bad_target = root / bad_name
+                bad_env = {**env, "SP_TARGET_DIR": str(bad_target)}
+                bad_res = subprocess.run([str(deploy_sh)], env=bad_env, capture_output=True, text=True, check=False)
+                self.assertNotEqual(bad_res.returncode, 0, f"Should reject target {bad_name}")
+                self.assertFalse(bad_target.exists(), f"Should not write to {bad_name}")
+
+    def test_phase1_skills_docs_and_project_code_cohesion(self) -> None:
+        common = _load_script("sp_common_meta", "_sp_common.py")
+        agents_path = PLUGIN_ROOT / "AGENTS.md"
+        self.assertEqual(common.parse_project_code(agents_path), ("SP", None))
+        agents_bytes = agents_path.read_bytes()
+        self.assertLessEqual(len(agents_bytes), 8192, f"AGENTS.md too big: {len(agents_bytes)} B")
+        agents_txt = agents_bytes.decode("utf-8")
+        self.assertFalse(agents_txt.lstrip().startswith("---"))
+        self.assertIn("scripts/deploy-local.sh", agents_txt)
+        radar = _load_script("sp_radar_meta", "_sp_radar.py")
+        self.assertEqual(
+            radar.parse_local_deploy(agents_path),
+            {
+                "cmd": "scripts/deploy-local.sh",
+                "target": "~/.gemini/config/plugins/spec-pipeline",
+                "mode": "dir",
+                "pairs": [],
+            },
+        )
+
+        discover_txt = (PLUGIN_ROOT / "skills" / "sp-discover" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("Project-Code:", discover_txt)
+        self.assertIn('Model="flash"', discover_txt)
+        self.assertIn("<= 25 read_file", discover_txt)
+
+        update_txt = (PLUGIN_ROOT / "skills" / "sp-update" / "SKILL.md").read_text(encoding="utf-8")
+        for needle in ("--mode eval", "--check-models", "--portfolio"):
+            self.assertIn(needle, update_txt, f"skills/sp-update/SKILL.md missing {needle}")
+
+        ship_txt = (PLUGIN_ROOT / "skills" / "sp-ship" / "SKILL.md").read_text(encoding="utf-8")
+        for needle in ("Local-Deploy:", "--check", "SYNCED", "DRIFT(N)", "Installed:", "SEC-005"):
+            self.assertIn(needle, ship_txt, f"skills/sp-ship/SKILL.md missing {needle}")
+
+        required_doc_terms = (
+            "limits.modelRegistry",
+            "200K",
+            "--fetch",
+            "badge",
+            "--check-models",
+            "--portfolio",
+            "guard-state-*.json",
+            "scripts/deploy-local.sh",
+            "Local-Deploy:",
+            "--check",
+            "--rollback",
+            ".deploy-meta.json",
+            "uchg",
+            "Installed",
+            "NEW CHAT",
+            "CONTINUE",
+            "<CODE>_<KEY>",
+            "<code_lc>-<service>",
+            "[<CODE>] <Event>",
+            "<code_lc>_<env>_<date>",
+        )
+        for rel in ("README.md", "docs/GUIDE.md"):
+            txt = (PLUGIN_ROOT / rel).read_text(encoding="utf-8")
+            for needle in required_doc_terms:
+                self.assertIn(needle, txt, f"{rel} missing Phase 1 term: {needle}")
+            self.assertNotIn("120K - 249K", txt, f"{rel} retains stale soft threshold 120K - 249K")
+            self.assertNotIn("250K - 399K", txt, f"{rel} retains stale HIGH threshold 250K - 399K")
+
+        guide_txt = (PLUGIN_ROOT / "docs" / "GUIDE.md").read_text(encoding="utf-8")
+        self.assertIn("<src>:<dest>", guide_txt)
+        spec_bytes = (PLUGIN_ROOT / "docs" / "SPEC.md").read_bytes()
+        self.assertLessEqual(len(spec_bytes), 20480, f"docs/SPEC.md exceeds 20 KB: {len(spec_bytes)} B")
+        spec_txt = spec_bytes.decode("utf-8")
+        for needle in ("BR-024", "BR-025", "Local-Deploy:", ".deploy-meta.json", "uchg"):
+            self.assertIn(needle, spec_txt, f"docs/SPEC.md missing {needle}")
+        dec_bytes = (PLUGIN_ROOT / "docs" / "DECISIONS.md").read_bytes()
+        self.assertLessEqual(len(dec_bytes), 8192, f"docs/DECISIONS.md exceeds 8 KB: {len(dec_bytes)} B")
+        dec_txt = dec_bytes.decode("utf-8")
+        for needle in ("ADR-012", "BR-024", "BR-025"):
+            self.assertIn(needle, dec_txt, f"docs/DECISIONS.md missing {needle}")
 
 
 class WaveGuardsTests(unittest.TestCase):
@@ -902,6 +1274,173 @@ class WaveGuardsTests(unittest.TestCase):
             self.assertEqual(info["fast"], ["composer run test --no-interaction"])
             self.assertFalse(any("unittest" in c for c in info["full"]))
 
+    def test_strict_models_and_parallel_wave_batching(self) -> None:
+        runner_path = PLUGIN_ROOT / "scripts" / "sp-wave-runner.py"
+        code = compile(runner_path.read_text(encoding="utf-8"), str(runner_path), "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+
+        def _exec_runner(run_args: dict, agent_fn, parallel_fn=None) -> tuple[dict, list[str]]:
+            logs: list[str] = []
+            ns = {
+                "__name__": "sp_wave_runner_batch_test",
+                "args": {"plugin_root": str(PLUGIN_ROOT), **run_args},
+                "WORKSPACES": [],
+                "log": logs.append,
+                "phase": lambda *_a, **_k: None,
+                "agent": agent_fn,
+            }
+            if parallel_fn is not None:
+                ns["parallel"] = parallel_fn
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                asyncio.run(eval(code, ns))
+            return json.loads(buf.getvalue()), logs
+
+        # 1. Fail fast on empty/legacy/unknown limits.models without silent flash/pro fallback
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_feature_repo(td)
+            for label, override in (
+                ("empty_worker", {"limits": {"models": {"worker": "   ", "retry": "Gemini Neon (High)", "sync": "Gemini Helium (Medium)"}}}),
+                ("legacy_flash", {"limits": {"models": {"worker": "flash", "retry": "Gemini Neon (High)", "sync": "Gemini Helium (Medium)"}}}),
+                ("unknown_model", {"limits": {"models": {"worker": "bogus-model-99", "retry": "Gemini Neon (High)", "sync": "Gemini Helium (Medium)"}}}),
+                ("non_dict_models", {"limits": {"models": "invalid"}}),
+                ("empty_registry_names", {"limits": {"modelRegistry": {"validDisplayNames": []}}}),
+                ("non_dict_registry", {"limits": {"modelRegistry": "invalid"}}),
+                ("empty_registry_map", {"limits": {"modelRegistry": {"handoffSlugMap": {}}}}),
+            ):
+                dd = Path(td) / label
+                dd.mkdir()
+                (dd / "guard-policy.json").write_text(json.dumps(override), encoding="utf-8")
+                called = False
+
+                async def _never(*_a, **_kw):
+                    nonlocal called
+                    called = True
+                    return {"status": "done", "summary": "x", "blocker": "", "changed_files": []}
+
+                rep, _ = _exec_runner(
+                    {"repo_root": str(repo), "data_dir": str(dd), "gate_full": ["true"], "run_final_sync": False},
+                    _never,
+                )
+                self.assertEqual(rep["haltedReason"], "invalid_model_config", label)
+                self.assertIn("limits.model", rep["haltedDetail"], label)
+                self.assertNotIn("flash", rep["completed"])
+                self.assertFalse(called, label)
+
+            # Explicit legacy arg also fails fast mentioning limits.models
+            rep_arg, _ = _exec_runner(
+                {"repo_root": str(repo), "worker_model": "pro", "gate_full": ["true"], "run_final_sync": False},
+                _make_agent(repo, [], []),
+            )
+            self.assertEqual(rep_arg["haltedReason"], "invalid_model_config")
+            self.assertIn("limits.models", rep_arg["haltedDetail"])
+
+        # 2. parse_plan_stages + group_stage_batches: disjoint batch vs overlap vs non-safe vs fenced Parallel: safe
+        with tempfile.TemporaryDirectory() as td:
+            plan_text = (
+                "# Plan\n\n"
+                "## Stage-1 [ ] A\nParallel: safe\nTarget files:\n- `src/a.py`\n- `tests/test_a.py`\n\n"
+                "## Stage-2 [ ] B\nParallel: safe\nTarget files:\n- `src/b.py`\n- `tests/test_b.py`\n\n"
+                "## Stage-3 [ ] C\nParallel: safe\nTarget files:\n- `src/c.py`\n- `tests/test_b.py`\n\n"
+                "## Stage-4 [ ] D\n```md\nParallel: safe\n```\nTarget files:\n- `src/d.py`\n"
+            )
+            plan = Path(td) / "PLAN.md"
+            plan.write_text(plan_text, encoding="utf-8")
+            parsed = waves.parse_plan_stages(plan)
+            self.assertEqual([s["parallelSafe"] for s in parsed], [True, True, True, False])
+            self.assertEqual(parsed[0]["targetFiles"], ["src/a.py", "tests/test_a.py"])
+
+            # Load only helper functions (without executing await run_waves())
+            from typing import Any
+            tree = ast.parse(runner_path.read_text(encoding="utf-8"), filename=str(runner_path))
+            fn_nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "group_stage_batches"]
+            fn_ns: dict[str, Any] = {"Any": Any}
+            exec(compile(ast.Module(body=fn_nodes, type_ignores=[]), str(runner_path), "exec"), fn_ns)
+            batches = fn_ns["group_stage_batches"](parsed)
+            self.assertEqual([[s["id"] for s in b] for b in batches], [["Stage-1", "Stage-2"], ["Stage-3"], ["Stage-4"]])
+
+            # F-02: Parallel: safe stages missing Target files: must NOT pull prose paths and must stay sequential
+            prose_plan = Path(td) / "PROSE_PLAN.md"
+            prose_plan.write_text(
+                "# Plan\n\n"
+                "## Stage-1 [ ] A\nParallel: safe\nMentions `docs/SPEC.md` and `src/a.py` in prose.\n\n"
+                "## Stage-2 [ ] B\nParallel: safe\nMentions `src/b.py` in prose.\n",
+                encoding="utf-8",
+            )
+            prose_parsed = waves.parse_plan_stages(prose_plan)
+            self.assertEqual([s["targetFiles"] for s in prose_parsed], [[], []])
+            prose_batches = fn_ns["group_stage_batches"](prose_parsed)
+            self.assertEqual([[s["id"] for s in b] for b in prose_batches], [["Stage-1"], ["Stage-2"]])
+
+        # 3. End-to-end concurrent batch runs in workspace="share" via parallel() and runs Gate-Full ONCE before marking [x]
+        with tempfile.TemporaryDirectory() as td:
+            plan_par = (
+                "# Plan\n\n"
+                "## Stage-1 [ ] One\nParallel: safe\nTarget files:\n- `src/a.py`\n\n"
+                "## Stage-2 [ ] Two\nParallel: safe\nTarget files:\n- `src/b.py`\n\n"
+                "## Stage-3 [ ] Three\nTarget files:\n- `src/c.py`\n"
+            )
+            repo = _init_feature_repo(td, plan=plan_par)
+            seen_workspaces: list[tuple[str, str]] = []
+            parallel_calls: list[list[str]] = []
+            gate_calls = {"n": 0}
+
+            async def _par(items, fn):
+                parallel_calls.append([s["id"] for s in items])
+                return list(await asyncio.gather(*(fn(s) for s in items)))
+
+            async def _par_agent(prompt, schema=None, role="", type_name="", workspace="", model=""):
+                seen_workspaces.append((role, workspace))
+                self.assertEqual(model, "Gemini Helium (High)")
+                rel = {"Wave Stage-1": "src/a.py", "Wave Stage-2": "src/b.py", "Wave Stage-3": "src/c.py"}[role]
+                (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+                (repo / rel).write_text("x = 1\n", encoding="utf-8")
+                return {"status": "done", "summary": f"done {rel}", "blocker": "", "changed_files": [rel]}
+
+            def _fake_gate(_repo, _plugin, _cmds, timeout_sec=120):
+                gate_calls["n"] += 1
+                # Before gate passes, Stage-1 and Stage-2 must NOT yet be marked [x]
+                if gate_calls["n"] == 1:
+                    self.assertFalse(waves.verify_stage_marked_done(repo / "docs" / "PLAN.md", "Stage-1"))
+                    self.assertFalse(waves.verify_stage_marked_done(repo / "docs" / "PLAN.md", "Stage-2"))
+                return {"passed": True, "failedCmd": None, "failedSegment": "", "results": [{"cmd": "true", "exitCode": 0, "passed": True, "elapsedSec": 0.01}], "errorTail": ""}
+
+            with mock.patch.object(waves, "run_deterministic_gate", side_effect=_fake_gate):
+                rep, _ = _exec_runner(
+                    {"repo_root": str(repo), "auto_commit": "off", "run_final_sync": False, "allow_no_gate": True},
+                    _par_agent,
+                    parallel_fn=_par,
+                )
+            self.assertIsNone(rep["haltedReason"], rep)
+            self.assertEqual(parallel_calls, [["Stage-1", "Stage-2"]])
+            self.assertEqual(dict(seen_workspaces), {"Wave Stage-1": "share", "Wave Stage-2": "share", "Wave Stage-3": "inherit"})
+            self.assertEqual(gate_calls["n"], 2)  # 1x for Stage-1+Stage-2 batch, 1x for Stage-3
+            self.assertEqual(rep["completed"], ["Stage-1", "Stage-2", "Stage-3"])
+
+        # 4. Failing batch gate leaves all stages in the batch unchecked [ ]
+        with tempfile.TemporaryDirectory() as td:
+            plan_fail = (
+                "# Plan\n\n"
+                "## Stage-1 [ ] One\nParallel: safe\nTarget files:\n- `src/a.py`\n\n"
+                "## Stage-2 [ ] Two\nParallel: safe\nTarget files:\n- `src/b.py`\n"
+            )
+            repo = _init_feature_repo(td, plan=plan_fail)
+
+            async def _fail_agent(prompt, schema=None, role="", type_name="", workspace="", model=""):
+                return {"status": "done", "summary": "ok", "blocker": "", "changed_files": []}
+
+            def _fail_gate(_repo, _plugin, _cmds, timeout_sec=120):
+                return {"passed": False, "failedCmd": "pytest", "failedSegment": "pytest", "results": [{"cmd": "pytest", "exitCode": 1, "passed": False, "elapsedSec": 0.01}], "errorTail": "boom"}
+
+            with mock.patch.object(waves, "run_deterministic_gate", side_effect=_fail_gate):
+                rep_f, _ = _exec_runner(
+                    {"repo_root": str(repo), "max_retries": 0, "auto_commit": "off", "run_final_sync": False, "allow_no_gate": True},
+                    _fail_agent,
+                )
+            self.assertEqual(rep_f["haltedReason"], "Stage-1+Stage-2_gate_failed")
+            self.assertEqual(rep_f["completed"], [])
+            self.assertFalse(waves.verify_stage_marked_done(repo / "docs" / "PLAN.md", "Stage-1"))
+            self.assertFalse(waves.verify_stage_marked_done(repo / "docs" / "PLAN.md", "Stage-2"))
+
 
 def _git(repo: Path, *argv: str) -> None:
     subprocess.run(["git", "-C", str(repo), *argv], capture_output=True, text=True, timeout=15, check=True)
@@ -944,9 +1483,13 @@ class PromptOwnershipAndDiscoveryTests(unittest.TestCase):
         self.assertIn("while not gate_res[\"passed\"] and attempt < max_retries:", src)
         self.assertNotIn("not marked_done", src)
         self.assertNotIn("markedDone", src)
-        gate_halt = src.index("if not gate_res[\"passed\"]:\n            halted_reason = f\"{sid}_gate_failed\"")
+        gate_ret = src.index('return gate_res, fix_res_last, f"{label}_gate_failed"')
+        batch_gate = src.index("await _run_gate_with_retries(batch_label, retry_stage)")
+        batch_halt = src.index("if halted_reason:\n            log(f\"HALT {batch_label}: {halted_detail}\")\n            break", batch_gate)
         self.assertEqual(src.count("waves.mark_stage_done("), 1)
-        self.assertGreater(src.index("waves.mark_stage_done("), gate_halt)
+        mark_idx = src.index("waves.mark_stage_done(")
+        self.assertGreater(mark_idx, gate_ret)
+        self.assertGreater(mark_idx, batch_halt)
         self.assertIn("_plan_mark_failed", src)
         self.assertIn("disabling auto WIP commits", src)
 
@@ -1052,13 +1595,20 @@ class PromptOwnershipAndDiscoveryTests(unittest.TestCase):
 
     def test_readme_matches_scripts_and_defaults(self) -> None:
         readme = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn('worker_model="flash"', readme)
+        self.assertIn("limits.models", readme)
+        self.assertNotIn('worker_model="flash"', readme)
         self.assertNotIn('worker_model="inherit"', readme)
         names = sorted(p.name for p in (PLUGIN_ROOT / "scripts").glob("*.py"))
         self.assertIn(f"`{len(names)}` zero-dep Python scripts", readme)
         self.assertIn(f"Modules (`{len(names)}`)", readme)
         for n in names:
             self.assertIn(f"`{n}`", readme)
+
+        guide = (PLUGIN_ROOT / "docs" / "GUIDE.md").read_text(encoding="utf-8")
+        for needle in ("/schedule", "Orchestrator (Neon)", ".agents/plugins.json", "Project Allowlists"):
+            self.assertIn(needle, guide, f"docs/GUIDE.md missing API-005 keyword: {needle}")
+        self.assertNotIn('Model="flash"', guide)
+        self.assertNotIn('Model="pro"', guide)
 
 
 def _load_script(name: str, filename: str):
@@ -1471,7 +2021,7 @@ class PolyglotParityTests(unittest.TestCase):
             "vue-vite", "php-static", "sqlite-wasm-opfs", "macos-sandbox", "Stack Guardrails", "Experience Cards",
         )
         word_forbidden = ("vitest", "jest", "pytest", "vite", "vue", "react", "php", "wordpress", "wp-content")
-        core = [PLUGIN_ROOT / "rules" / "AGENTS.md", PLUGIN_ROOT / "references" / "verticals.md"]
+        core = [PLUGIN_ROOT / "rules" / "AGENTS.md", PLUGIN_ROOT / "references" / "verticals.md", PLUGIN_ROOT / "references" / "briefing.md"]
         core += sorted((PLUGIN_ROOT / "agents").glob("*.md"))
         core += sorted((PLUGIN_ROOT / "skills").glob("*/SKILL.md"))
         self.assertGreaterEqual(len(core), 12)
@@ -2270,12 +2820,19 @@ class Stage4WaveRunnerParityTests(unittest.TestCase):
                 return "ok"
 
             report, _ = _run_runner(
-                {"repo_root": str(repo), "gate_full": [gate_cmd], "worker_model": "flash", "gate_timeout": 45, "run_final_sync": False},
+                {"repo_root": str(repo), "gate_full": [gate_cmd], "worker_model": "Gemini Helium (High)", "gate_timeout": 45, "run_final_sync": False},
                 agent,
             )
             self.assertIsNone(report["haltedReason"], report)
             self.assertEqual(report["completed"], ["Stage-1"])
-            self.assertEqual(calls, [("Wave Stage-1", "flash"), ("Continue Stage-1", "flash"), ("Fix Stage-1", "pro")])
+            self.assertEqual(
+                calls,
+                [
+                    ("Wave Stage-1", "Gemini Helium (High)"),
+                    ("Continue Stage-1", "Gemini Helium (High)"),
+                    ("Fix Stage-1", "Gemini Neon (High)"),
+                ],
+            )
             self.assertEqual(report["continuations"], 1)
             self.assertEqual(report["retries"], 1)
             self.assertGreaterEqual(report["elapsedSec"], 0.0)
@@ -3150,6 +3707,95 @@ class ContextSignalsAndReadWarningTests(unittest.TestCase):
         guard_txt = (PLUGIN_ROOT / "scripts" / "sp-guard.py").read_text(encoding="utf-8")
         self.assertNotIn("npx vitest run", guard_txt)
 
+    def test_optional_ast_grep_stubbed_and_absent(self) -> None:
+        from _sp_audit_tools import run_ast_grep, run_external_scanners
+        from _sp_context import build_context_pack
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            (repo / "app.py").write_text("def targetWidget():\n    return eval('1')\n", encoding="utf-8")
+            empty_bin = root / "empty_bin"
+            empty_bin.mkdir()
+            stub_bin = root / "stub_bin"
+            stub_bin.mkdir()
+            sg_stub = stub_bin / "sg"
+            sg_stub.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                "if '--version' in sys.argv:\n"
+                "    print('ast-grep 0.30.0')\n"
+                "else:\n"
+                "    print(json.dumps([\n"
+                "        {'file': 'b.py', 'range': {'start': {'line': 5}}, 'text': 'b'},\n"
+                "        {'file': 'app.py', 'range': {'start': {'line': 1}}, 'text': 'eval(1)'},\n"
+                "    ]))\n",
+                encoding="utf-8",
+            )
+            sg_stub.chmod(0o755)
+            shadow_bin = root / "shadow_bin"
+            shadow_bin.mkdir()
+            shadow_sg = shadow_bin / "sg"
+            shadow_sg.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "print('Usage: sg group [[-c] command]', file=sys.stderr)\n"
+                "sys.exit(2)\n",
+                encoding="utf-8",
+            )
+            shadow_sg.chmod(0o755)
+
+            # Absent sg: skipped cleanly across audit tools, sp-audit-prep, and _sp_context
+            with mock.patch.dict(os.environ, {"PATH": str(empty_bin)}, clear=False):
+                absent_res = run_ast_grep(repo)
+                self.assertEqual(absent_res["tool"], "sg")
+                self.assertEqual(absent_res["status"], "SKIPPED")
+                scanners_absent = run_external_scanners(repo, "sec", "", PLUGIN_ROOT)
+                self.assertTrue(any(s["tool"] == "sg" and s["status"] == "SKIPPED" for s in scanners_absent))
+                pack_absent = build_context_pack(repo, "`targetWidget`")
+                self.assertIn("targetWidget", pack_absent)
+                self.assertNotIn("AST hints (sg):", pack_absent)
+
+            proc_out_absent = run_script("sp-audit-prep.py", ["outline", str(repo), "--json"], env={"PATH": str(empty_bin)})
+            self.assertEqual(proc_out_absent.returncode, 0, proc_out_absent.stderr)
+            self.assertFalse(json.loads(proc_out_absent.stdout)["optionalTools"]["sg"])
+
+            # Stubbed sg on PATH (isolated from host ast-grep): detected, sorted deterministically, scoped findings emitted
+            with mock.patch.dict(os.environ, {"PATH": str(stub_bin) + os.pathsep + str(empty_bin)}, clear=False):
+                present_res = run_ast_grep(repo, only_files={"app.py"})
+                self.assertEqual(present_res["tool"], "sg")
+                self.assertEqual(present_res["status"], "VERIFIED")
+                self.assertEqual(present_res["count"], 1)
+                self.assertEqual(present_res["findings"][0]["file"], "app.py")
+                self.assertEqual(present_res["findings"][0]["line"], 2)
+                pack_present = build_context_pack(repo, "`targetWidget`")
+                self.assertIn("AST hints (sg): app.py:2, b.py:6", pack_present)
+
+            # Shadow-utils /usr/bin/sg (non ast-grep --version) must be skipped cleanly (F-04)
+            with mock.patch.dict(os.environ, {"PATH": str(shadow_bin) + os.pathsep + str(empty_bin)}, clear=False):
+                self.assertEqual(run_ast_grep(repo)["status"], "SKIPPED")
+                self.assertNotIn("AST hints (sg):", build_context_pack(repo, "`targetWidget`"))
+            proc_shadow = run_script("sp-audit-prep.py", ["outline", str(repo), "--json"], env={"PATH": str(shadow_bin) + os.pathsep + str(empty_bin)})
+            self.assertEqual(proc_shadow.returncode, 0, proc_shadow.stderr)
+            self.assertFalse(json.loads(proc_shadow.stdout)["optionalTools"]["sg"])
+
+            proc_out_present = run_script(
+                "sp-audit-prep.py",
+                ["outline", str(repo), "--json"],
+                env={"PATH": str(stub_bin) + os.pathsep + os.environ.get("PATH", "")},
+            )
+            self.assertEqual(proc_out_present.returncode, 0, proc_out_present.stderr)
+            self.assertTrue(json.loads(proc_out_present.stdout)["optionalTools"]["sg"])
+
+            proc_cc = run_script(
+                "sp-audit-prep.py",
+                ["crosscut", str(repo), "--lens", "sec"],
+                env={"PATH": str(stub_bin) + os.pathsep + os.environ.get("PATH", "")},
+            )
+            self.assertEqual(proc_cc.returncode, 0, proc_cc.stderr)
+            self.assertIn("sg: VERIFIED (matches=1)", proc_cc.stdout)
+
 
 class TestV5SessionHooksAndUpdate(unittest.TestCase):
     def _write_transcript(self, path: Path, events: list[dict]) -> None:
@@ -3161,9 +3807,11 @@ class TestV5SessionHooksAndUpdate(unittest.TestCase):
         policy = {"limits": {
             "contextWindowTokens": 500_000,
             "contextWarnTokens": 120_000,
-            "contextHighTokens": 250_000,
+            "contextHighTokens": 200_000,
             "contextCriticalTokens": 400_000,
             "enableContextNotice": True,
+            "enableAutoHandoff": True,
+            "models": {"handoff": "Orchestrator (Neon)"},
         }}
         with tempfile.TemporaryDirectory() as td:
             tp = Path(td) / "transcript.jsonl"
@@ -3180,44 +3828,64 @@ class TestV5SessionHooksAndUpdate(unittest.TestCase):
             out_cached, changed_cached = hooks.handle_pre_invocation({"invocationNum": 0, "transcriptPath": str(tp)}, policy, state, False)
             self.assertEqual(out_cached, {})
             self.assertFalse(changed_cached)
+            self.assertEqual(state["ctxNotifiedBucket"], "")
 
-            # 168K (34%): warn user_markdown only, 0 model tokens
+            # 195K (39%): soft warn user_markdown only (below 200K HIGH threshold)
             self._write_transcript(tp, [
                 {"type": "USER_INPUT", "content": "q1"},
-                {"type": "PLANNER_RESPONSE", "input_tokens": 68_000, "cache_read_tokens": 100_000},
+                {"type": "PLANNER_RESPONSE", "input_tokens": 95_000, "cache_read_tokens": 100_000},
             ])
-            out, _ = hooks.handle_pre_invocation({"invocationNum": 0, "transcriptPath": str(tp)}, policy, state, False)
-            sm = out["injectSteps"][0]["systemMessage"]
-            self.assertEqual(sm["systemMessage"], "")
-            self.assertIn("168K / 500K (34%", sm["metadata"]["user_markdown"])
-            self.assertIn("NEW CHAT (or run /compact)", sm["metadata"]["user_markdown"])
+            out_w195, changed_w1 = hooks.handle_pre_invocation({"invocationNum": 0, "transcriptPath": str(tp)}, policy, state, False)
+            sm = out_w195["injectSteps"][0]["systemMessage"]
+            self.assertTrue(changed_w1)
+            self.assertEqual(state["ctxNotifiedBucket"], "warn")
+            self.assertIn("references/handoff.md", sm["systemMessage"])
+            self.assertIn("scripts/sp-handoff.py", sm["systemMessage"])
+            self.assertIn("Orchestrator (Neon)", sm["systemMessage"])
+            self.assertNotIn("--model pro", sm["systemMessage"])
+            self.assertIn("195K / 500K (39%", sm["metadata"]["user_markdown"])
+            self.assertNotIn("HIGH", sm["metadata"]["user_markdown"])
+            self.assertNotIn("CRITICAL", sm["metadata"]["user_markdown"])
             self.assertNotIn("Fork", sm["metadata"]["user_markdown"])
 
-            # 284K (57%): high user_markdown + 1-time debounced systemMessage
+            # Repeated call in warn bucket: systemMessage debounces to ""
+            out_w2, changed_w2 = hooks.handle_pre_invocation({"invocationNum": 0, "transcriptPath": str(tp)}, policy, state, False)
+            self.assertFalse(changed_w2)
+            self.assertEqual(out_w2["injectSteps"][0]["systemMessage"]["systemMessage"], "")
+
+            # 205K (41%): high escalation from warn at 200K threshold -> 1-time debounced immediate handoff systemMessage
             self._write_transcript(tp, [
                 {"type": "USER_INPUT", "content": "q1"},
-                {"type": "PLANNER_RESPONSE", "input_tokens": 84_000, "cache_read_tokens": 200_000},
+                {"type": "PLANNER_RESPONSE", "input_tokens": 105_000, "cache_read_tokens": 100_000},
             ])
             out1, changed1 = hooks.handle_pre_invocation({"invocationNum": 0, "transcriptPath": str(tp)}, policy, state, False)
             sm1 = out1["injectSteps"][0]["systemMessage"]
             self.assertTrue(changed1)
-            self.assertIn("284K / 500K (57%", sm1["metadata"]["user_markdown"])
-            self.assertIn("NEW CHAT", sm1["systemMessage"])
+            self.assertEqual(state["ctxNotifiedBucket"], "high")
+            self.assertIn("HIGH: 205K / 500K (41%", sm1["metadata"]["user_markdown"])
+            self.assertIn("scripts/sp-handoff.py", sm1["systemMessage"])
+            self.assertIn("references/handoff.md", sm1["systemMessage"])
 
             out2, changed2 = hooks.handle_pre_invocation({"invocationNum": 0, "transcriptPath": str(tp)}, policy, state, False)
             self.assertFalse(changed2)
             self.assertEqual(out2["injectSteps"][0]["systemMessage"]["systemMessage"], "")
 
-            # 432K (86%): critical
+            # 400K (80%): critical escalation from high
             self._write_transcript(tp, [
                 {"type": "USER_INPUT", "content": "q1"},
-                {"type": "PLANNER_RESPONSE", "input_tokens": 132_000, "cache_read_tokens": 300_000},
+                {"type": "PLANNER_RESPONSE", "input_tokens": 100_000, "cache_read_tokens": 300_000},
             ])
             out3, changed3 = hooks.handle_pre_invocation({"invocationNum": 0, "transcriptPath": str(tp)}, policy, state, False)
             sm3 = out3["injectSteps"][0]["systemMessage"]
             self.assertTrue(changed3)
-            self.assertIn("CRITICAL: 432K / 500K (86%", sm3["metadata"]["user_markdown"])
-            self.assertIn("NEW CHAT", sm3["systemMessage"])
+            self.assertEqual(state["ctxNotifiedBucket"], "critical")
+            self.assertIn("CRITICAL: 400K / 500K (80%", sm3["metadata"]["user_markdown"])
+            self.assertIn("scripts/sp-handoff.py", sm3["systemMessage"])
+            self.assertIn("references/handoff.md", sm3["systemMessage"])
+
+            out4, changed4 = hooks.handle_pre_invocation({"invocationNum": 0, "transcriptPath": str(tp)}, policy, state, False)
+            self.assertFalse(changed4)
+            self.assertEqual(out4["injectSteps"][0]["systemMessage"]["systemMessage"], "")
 
             # F3: >256KB trailing GENERIC output still resolves latest PLANNER_RESPONSE
             self._write_transcript(tp, [
@@ -3231,6 +3899,87 @@ class TestV5SessionHooksAndUpdate(unittest.TestCase):
             # Skipped on invocationNum > 0 and subagents
             self.assertEqual(hooks.handle_pre_invocation({"invocationNum": 1, "transcriptPath": str(tp)}, policy, state, False), ({}, False))
             self.assertEqual(hooks.handle_pre_invocation({"invocationNum": 0, "transcriptPath": str(tp)}, policy, state, True), ({}, False))
+
+    def test_pre_invocation_auto_handoff_disabled_fallback_and_policy_merge(self) -> None:
+        hooks = _load_script("sp_session_hooks_off", "_sp_session_hooks.py")
+        guard = _load_script("sp_guard_policy_merge", "sp-guard.py")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dd = root / "sp-data"
+            dd.mkdir(parents=True)
+
+            with mock.patch.dict(os.environ, {"PLUGIN_DATA": str(dd)}, clear=False):
+                default_pol = guard.load_policy()
+                self.assertIs(default_pol["limits"]["enableAutoHandoff"], True)
+                self.assertEqual(default_pol["limits"]["contextHighTokens"], 200_000)
+                self.assertEqual(hooks.DEFAULT_SESSION_LIMITS["contextHighTokens"], 200_000)
+                self.assertEqual(
+                    default_pol["limits"]["models"],
+                    {
+                        "worker": "Gemini Helium (High)",
+                        "retry": "Gemini Neon (High)",
+                        "sync": "Gemini Helium (Medium)",
+                        "handoff": "Orchestrator (Neon)",
+                    },
+                )
+
+                (dd / "guard-policy.json").write_text(
+                    json.dumps({"limits": {"enableAutoHandoff": False, "models": {"handoff": "Gemini Helium (Medium)"}}}),
+                    encoding="utf-8",
+                )
+                merged_pol = guard.load_policy()
+                self.assertIs(merged_pol["limits"]["enableAutoHandoff"], False)
+                self.assertEqual(merged_pol["limits"]["models"]["handoff"], "Gemini Helium (Medium)")
+                self.assertEqual(merged_pol["limits"]["models"]["worker"], "Gemini Helium (High)")
+                self.assertEqual(hooks.DEFAULT_SESSION_LIMITS["models"]["handoff"], "Orchestrator (Neon)")
+
+                (dd / "guard-policy.json").write_text(
+                    json.dumps({"limits": {"enableAutoHandoff": "bad", "models": {"handoff": "   "}}}),
+                    encoding="utf-8",
+                )
+                invalid_pol = guard.load_policy()
+                self.assertIs(invalid_pol["limits"]["enableAutoHandoff"], True)
+                self.assertEqual(invalid_pol["limits"]["models"]["handoff"], "Orchestrator (Neon)")
+
+            tp = root / "transcript.jsonl"
+            state: dict = {"reads": {}, "seenCompacts": 0, "ctxNotifiedBucket": ""}
+            policy = merged_pol
+
+            # 168K warn with enableAutoHandoff=False -> empty systemMessage, legacy NEW CHAT user_markdown
+            self._write_transcript(tp, [
+                {"type": "USER_INPUT", "content": "q1"},
+                {"type": "PLANNER_RESPONSE", "input_tokens": 68_000, "cache_read_tokens": 100_000},
+            ])
+            out_w, _ = hooks.handle_pre_invocation({"invocationNum": 0, "transcriptPath": str(tp)}, policy, state, False)
+            sm_w = out_w["injectSteps"][0]["systemMessage"]
+            self.assertEqual(sm_w["systemMessage"], "")
+            self.assertIn("NEW CHAT (or run /compact)", sm_w["metadata"]["user_markdown"])
+            self.assertEqual(state["ctxNotifiedBucket"], "")
+
+            # 284K high -> legacy NEW CHAT systemMessage, debounced
+            self._write_transcript(tp, [
+                {"type": "USER_INPUT", "content": "q1"},
+                {"type": "PLANNER_RESPONSE", "input_tokens": 84_000, "cache_read_tokens": 200_000},
+            ])
+            out_h1, ch_h1 = hooks.handle_pre_invocation({"invocationNum": 0, "transcriptPath": str(tp)}, policy, state, False)
+            sm_h1 = out_h1["injectSteps"][0]["systemMessage"]
+            self.assertTrue(ch_h1)
+            self.assertIn("NEW CHAT", sm_h1["systemMessage"])
+            self.assertNotIn("sp-handoff.py", sm_h1["systemMessage"])
+            out_h2, ch_h2 = hooks.handle_pre_invocation({"invocationNum": 0, "transcriptPath": str(tp)}, policy, state, False)
+            self.assertFalse(ch_h2)
+            self.assertEqual(out_h2["injectSteps"][0]["systemMessage"]["systemMessage"], "")
+
+            # 432K critical -> legacy NEW CHAT systemMessage
+            self._write_transcript(tp, [
+                {"type": "USER_INPUT", "content": "q1"},
+                {"type": "PLANNER_RESPONSE", "input_tokens": 132_000, "cache_read_tokens": 300_000},
+            ])
+            out_c, ch_c = hooks.handle_pre_invocation({"invocationNum": 0, "transcriptPath": str(tp)}, policy, state, False)
+            sm_c = out_c["injectSteps"][0]["systemMessage"]
+            self.assertTrue(ch_c)
+            self.assertIn("NEW CHAT", sm_c["systemMessage"])
+            self.assertNotIn("sp-handoff.py", sm_c["systemMessage"])
 
     def test_checkpoint_clears_reads_in_guard_end_to_end(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -3284,7 +4033,7 @@ class TestV5SessionHooksAndUpdate(unittest.TestCase):
 
     def test_session_start_mcp_check(self) -> None:
         hooks = _load_script("sp_session_hooks_t2", "_sp_session_hooks.py")
-        policy = {"limits": {"enableMcpCheck": True, "globalMcpAllowlist": ["cloudflare", "gsheets"]}}
+        policy = {"limits": {"enableMcpCheck": True, "globalMcpAllowlist": ["cloudflare", "github"]}}
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             plugins_dir = root / "plugins"
@@ -3300,36 +4049,44 @@ class TestV5SessionHooksAndUpdate(unittest.TestCase):
             mk_mcp("site-db", "site-db", True)
             mk_mcp("bar-api", "bar-api", False)
             mk_mcp("cloudflare", "cloudflare", False)
-            mk_mcp("gsheets", "gsheets", False)
+            mk_mcp("github", "github", False)
 
             ws_decl = root / "ws_decl"
             ws_decl.mkdir()
             (ws_decl / "AGENTS.md").write_text("# Agents\nMCP: `site-db`, site-api\n", encoding="utf-8")
             out = hooks.handle_session_start({"workspacePaths": [str(ws_decl)]}, policy, sp_dir, False)
             sm = out["injectSteps"][0]["systemMessage"]
-            self.assertEqual(sm["systemMessage"], "")
+            self.assertIn(f"repo={ws_decl.name}", sm["systemMessage"])
+            self.assertLessEqual(len(sm["systemMessage"].encode("utf-8")), 600)
             md = sm["metadata"]["user_markdown"]
             self.assertIn("[site-db](customization://site-db)", md)
             self.assertIn("site-api (not installed)", md)
             self.assertIn("[bar-api](customization://bar-api)", md)
             self.assertNotIn("cloudflare", md)
-            self.assertNotIn("gsheets", md)
+            self.assertNotIn("github", md)
 
             # F2: ignore parenthetical prose and inline comments in MCP declaration
             (ws_decl / "AGENTS.md").write_text("# Agents\nMCP: `site-db` (for local DB) # project note\n", encoding="utf-8")
             self.assertEqual(hooks.parse_declared_mcp_plugins(ws_decl / "AGENTS.md"), ["site-db"])
 
-            # Silent when no MCP: line declared
+            # No MCP notice when no MCP: line declared (skeleton still emitted for main session)
             ws_none = root / "ws_none"
             ws_none.mkdir()
             (ws_none / "AGENTS.md").write_text("# Agents\n```md\nMCP: ignored-in-fence\n```\n", encoding="utf-8")
-            self.assertEqual(hooks.handle_session_start({"workspacePaths": [str(ws_none)]}, policy, sp_dir, False), {})
+            out_none = hooks.handle_session_start({"workspacePaths": [str(ws_none)]}, policy, sp_dir, False)
+            sm_none = out_none["injectSteps"][0]["systemMessage"]
+            self.assertNotIn("metadata", sm_none)
+            self.assertIn(f"repo={ws_none.name}", sm_none["systemMessage"])
+            self.assertLessEqual(len(sm_none["systemMessage"].encode("utf-8")), 600)
 
-            # Silent when aligned
+            # No MCP notice when aligned (skeleton still emitted for main session)
             (plugins_dir / "site-db" / "plugin.json").write_text(json.dumps({"name": "site-db", "disabled": False}), encoding="utf-8")
             (plugins_dir / "bar-api" / "plugin.json").write_text(json.dumps({"name": "bar-api", "disabled": True}), encoding="utf-8")
             (ws_decl / "AGENTS.md").write_text("# Agents\nMCP: site-db\n", encoding="utf-8")
-            self.assertEqual(hooks.handle_session_start({"workspacePaths": [str(ws_decl)]}, policy, sp_dir, False), {})
+            out_aligned = hooks.handle_session_start({"workspacePaths": [str(ws_decl)]}, policy, sp_dir, False)
+            sm_aligned = out_aligned["injectSteps"][0]["systemMessage"]
+            self.assertNotIn("metadata", sm_aligned)
+            self.assertIn(f"repo={ws_decl.name}", sm_aligned["systemMessage"])
 
     def test_refactor_lens_in_audit_prep(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -3381,6 +4138,60 @@ class TestV5SessionHooksAndUpdate(unittest.TestCase):
             rel_proc = run_script("sp-update.py", ["--mode", "releases", "--plugin-root", str(PLUGIN_ROOT)])
             self.assertEqual(rel_proc.returncode, 0, rel_proc.stdout + rel_proc.stderr)
             self.assertIn("antigravity.google/api/releases.json", rel_proc.stdout)
+
+    def test_sp_update_brain_warning_latest_summary_and_guard_loc(self) -> None:
+        upd = _load_script("sp_update_enh", "sp-update.py")
+        guard = _load_script("sp_guard_reexp", "sp-guard.py")
+        with tempfile.TemporaryDirectory() as td:
+            empty_brain = Path(td) / "empty_brain"
+            empty_brain.mkdir()
+            empty_proc = run_script(
+                "sp-update.py",
+                ["--mode", "tokens", "--plugin-root", str(PLUGIN_ROOT), "--brain-dir", str(empty_brain)],
+            )
+            self.assertEqual(empty_proc.returncode, 0, empty_proc.stdout + empty_proc.stderr)
+            self.assertIn("> Warning: 0 transcripts visible under brain_dir", empty_proc.stdout)
+
+            pop_brain = Path(td) / "pop_brain"
+            tp = pop_brain / "convX" / ".system_generated" / "logs" / "transcript.jsonl"
+            self._write_transcript(tp, [
+                {"type": "USER_INPUT", "content": "<USER_REQUEST>/sp-plan demo</USER_REQUEST>"},
+                {"type": "PLANNER_RESPONSE", "input_tokens": 1000, "cache_read_tokens": 0, "output_tokens": 50, "model": "m1"},
+            ])
+            filt_proc = run_script(
+                "sp-update.py",
+                ["--mode", "tokens", "--repo", "nonexistent-repo-xyz", "--plugin-root", str(PLUGIN_ROOT), "--brain-dir", str(pop_brain)],
+            )
+            self.assertEqual(filt_proc.returncode, 0, filt_proc.stdout + filt_proc.stderr)
+            self.assertIn("(n=0)", filt_proc.stdout)
+            self.assertNotIn("> Warning: 0 transcripts visible under brain_dir", filt_proc.stdout)
+
+        buf = io.StringIO()
+        rel_rep = {
+            "lastUpdate": {"lastCheckedDate": "2026-12-27", "pluginVersion": "5.0.0"},
+            "sources": {"releasesJson": "https://example.test/releases.json", "changelogMd": "https://example.test/changelog.md"},
+            "fetchStatus": "ok",
+            "releases": {
+                "latest": {
+                    "hub": {"version": "2.43.1", "date": "2026-12-24"},
+                    "cli": {"version": "1.5.30", "date": "2026-12-12"},
+                }
+            },
+        }
+        with contextlib.redirect_stdout(buf):
+            upd._print_markdown("releases", None, rel_rep)
+        self.assertIn("- Latest: hub=2.43.1 (2026-12-24), cli=1.5.30 (2026-12-12)", buf.getvalue())
+
+        buf_fallback = io.StringIO()
+        rel_fallback = {**rel_rep, "releases": {"schemaVersion": 1, "products": []}}
+        with contextlib.redirect_stdout(buf_fallback):
+            upd._print_markdown("releases", None, rel_fallback)
+        self.assertIn("- Payload keys:", buf_fallback.getvalue())
+
+        guard_lines = (PLUGIN_ROOT / "scripts" / "sp-guard.py").read_text(encoding="utf-8").splitlines()
+        self.assertLessEqual(len(guard_lines), 760)
+        self.assertEqual(guard.detect_destructive_git("git reset --hard"), "git reset --hard")
+        self.assertTrue(guard.is_affirmative_opt_in("run with /swarm", "/swarm"))
 
     def test_wave_runner_reports_tokens_used_when_available(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -3493,11 +4304,11 @@ class TestV5SessionHooksAndUpdate(unittest.TestCase):
         policy = {"limits": {
             "contextWindowTokens": 500_000,
             "contextWarnTokens": 120_000,
-            "contextHighTokens": 250_000,
+            "contextHighTokens": 200_000,
             "contextCriticalTokens": 400_000,
             "enableContextNotice": True,
             "enablePreflightCheck": True,
-            "globalMcpAllowlist": ["cloudflare", "gsheets"],
+            "globalMcpAllowlist": ["cloudflare", "github"],
         }}
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -3576,24 +4387,28 @@ class TestV5SessionHooksAndUpdate(unittest.TestCase):
             (repo / "AGENTS.md").write_text("# Agents\nGate-Fast: `true`\nGate-Full: `true`\n", encoding="utf-8")
             hooks_file = root / "hooks.json"
 
-            # Missing hooks.json -> not_configured, silent
+            # Missing hooks.json -> not_configured, no user_markdown alert
             self.assertEqual(hooks.check_global_mcp_guard(fake_sp), "not_configured")
-            self.assertEqual(hooks.handle_session_start({"workspacePaths": [str(repo)]}, policy, fake_sp, False), {})
+            ss_missing = hooks.handle_session_start({"workspacePaths": [str(repo)]}, policy, fake_sp, False)
+            self.assertNotIn("metadata", ss_missing["injectSteps"][0]["systemMessage"])
+            self.assertIn(f"repo={repo.name}", ss_missing["injectSteps"][0]["systemMessage"]["systemMessage"])
 
-            # Enabled -> silent on SessionStart, READY + ENABLED in sp-preflight
+            # Enabled -> no user_markdown alert on SessionStart, READY + ENABLED in sp-preflight
             hooks_file.write_text(json.dumps({"mcp-readonly-guard": {"enabled": True}}), encoding="utf-8")
             self.assertEqual(hooks.check_global_mcp_guard(fake_sp), "enabled")
-            self.assertEqual(hooks.handle_session_start({"workspacePaths": [str(repo)]}, policy, fake_sp, False), {})
+            ss_enabled = hooks.handle_session_start({"workspacePaths": [str(repo)]}, policy, fake_sp, False)
+            self.assertNotIn("metadata", ss_enabled["injectSteps"][0]["systemMessage"])
             ok_proc = run_script("sp-preflight.py", [str(repo), "--plugin-root", str(fake_sp), "--strict"])
             self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
             self.assertIn("Global Guard: ENABLED (mcp-readonly-guard)", ok_proc.stdout)
 
-            # Disabled -> SessionStart user_markdown warning, PreInvocation warning, sp-preflight WARN exit 1
+            # Disabled -> SessionStart user_markdown warning + skeleton, PreInvocation warning, sp-preflight WARN exit 1
             hooks_file.write_text(json.dumps({"mcp-readonly-guard": {"enabled": False}}), encoding="utf-8")
             self.assertEqual(hooks.check_global_mcp_guard(fake_sp), "disabled")
             ss_out = hooks.handle_session_start({"workspacePaths": [str(repo)]}, policy, fake_sp, False)
             sm = ss_out["injectSteps"][0]["systemMessage"]
-            self.assertEqual(sm["systemMessage"], "")
+            self.assertIn(f"repo={repo.name}", sm["systemMessage"])
+            self.assertLessEqual(len(sm["systemMessage"].encode("utf-8")), 600)
             self.assertIn("DISABLED", sm["metadata"]["user_markdown"])
             pi_out, _ = hooks.handle_pre_invocation(
                 {"invocationNum": 0, "lastUserInput": "/sp-build Stage-1", "workspacePaths": [str(repo)]},
@@ -3603,6 +4418,3180 @@ class TestV5SessionHooksAndUpdate(unittest.TestCase):
             warn_proc = run_script("sp-preflight.py", [str(repo), "--plugin-root", str(fake_sp), "--strict"])
             self.assertEqual(warn_proc.returncode, 1, warn_proc.stdout + warn_proc.stderr)
             self.assertIn("Global Guard: DISABLED (mcp-readonly-guard)", warn_proc.stdout)
+
+    def test_session_start_skeleton_includes_valid_project_code(self) -> None:
+        hooks = _load_script("sp_session_hooks_code", "_sp_session_hooks.py")
+        policy = {"limits": {"enableMcpCheck": False, "updateReminderDays": 0, "heavyPluginSkillThreshold": 99}}
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "demo"
+            repo.mkdir()
+            fake_sp = Path(td) / "sp"
+            fake_sp.mkdir()
+
+            (repo / "AGENTS.md").write_text("# Agents\n- **Project-Code:** `SP`\n", encoding="utf-8")
+            ss_ok = hooks.handle_session_start({"workspacePaths": [str(repo)]}, policy, fake_sp, False)
+            msg_ok = ss_ok["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("code=SP", msg_ok)
+            self.assertLessEqual(len(msg_ok.encode("utf-8")), 600)
+
+            (repo / "AGENTS.md").write_text("# Agents\nProject-Code: bad-code\n", encoding="utf-8")
+            ss_bad = hooks.handle_session_start({"workspacePaths": [str(repo)]}, policy, fake_sp, False)
+            msg_bad = ss_bad["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertNotIn("code=", msg_bad)
+
+    def test_tracker_plan_header_warning_in_sp_verify(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "docs").mkdir()
+            # No tracker markers and no git remote -> no warning
+            (repo / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+            (repo / "docs" / "PLAN.md").write_text("# Plan\n\n## Stage-1 [ ] Work\n", encoding="utf-8")
+            plain = run_script("sp-verify.py", [str(repo), "--strict-budgets"])
+            self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
+            self.assertNotIn("Task: #<N>", plain.stdout)
+
+            # Tracker-Deploy triggers warning when Task: #<N> missing
+            (repo / "AGENTS.md").write_text("# Agents\n- **Tracker-Deploy:** `standard`\n", encoding="utf-8")
+            missing = run_script("sp-verify.py", [str(repo), "--strict-budgets"])
+            self.assertEqual(missing.returncode, 0, missing.stdout + missing.stderr)
+            self.assertIn("sp-verify: PASS", missing.stdout)
+            self.assertIn("Tracker-Deploy (standard)", missing.stdout)
+
+            # Tracker-Repo triggers warning when Task: #<N> missing
+            (repo / "AGENTS.md").write_text("# Agents\n- **Tracker-Repo:** `acme/demo`\n", encoding="utf-8")
+            missing_repo = run_script("sp-verify.py", [str(repo), "--strict-budgets"])
+            self.assertEqual(missing_repo.returncode, 0, missing_repo.stdout + missing_repo.stderr)
+            self.assertIn("Tracker-Repo (acme/demo)", missing_repo.stdout)
+
+            # Task: #42 clears warning
+            (repo / "docs" / "PLAN.md").write_text("# Task Plan: #42\nTask: #42\n\n## Stage-1 [ ] Work\n", encoding="utf-8")
+            present = run_script("sp-verify.py", [str(repo), "--strict-budgets"])
+            self.assertEqual(present.returncode, 0, present.stdout + present.stderr)
+            self.assertIn("sp-verify: PASS", present.stdout)
+            self.assertNotIn("Task: #<N>", present.stdout)
+
+            # GitHub origin remote triggers warning when AGENTS.md omits tracker keys
+            (repo / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+            (repo / "docs" / "PLAN.md").write_text("# Plan\n\n## Stage-1 [ ] Work\n", encoding="utf-8")
+            subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", "https://github.com/acme/demo.git"], check=True)
+            origin_warn = run_script("sp-verify.py", [str(repo), "--strict-budgets"])
+            self.assertEqual(origin_warn.returncode, 0, origin_warn.stdout + origin_warn.stderr)
+            self.assertIn("GitHub origin remote", origin_warn.stdout)
+
+    def test_sp_tasks_cli_filter_dedup_add_update_ship_and_rest_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mock_path = root / "issues.json"
+            mock_path.write_text(json.dumps([
+                {
+                    "number": 10,
+                    "title": "Clean up woodmart-child functions.php",
+                    "state": "OPEN",
+                    "labels": [{"name": "P1"}, {"name": "status:in-progress"}, {"name": "owner:manual"}],
+                    "body": "Ref: Stage-23\nDue: 2026-12-30\nLegacy-ID: PMOTK-02\n\nTrim legacy hooks.",
+                    "url": "https://github.com/acme/demo/issues/10",
+                    "updatedAt": "2026-12-20T10:00:00Z",
+                },
+                {
+                    "number": 11,
+                    "title": "Verify checkout on staging",
+                    "state": "OPEN",
+                    "labels": [{"name": "P0"}, {"name": "status:staging"}, {"name": "owner:agent"}],
+                    "body": "Ref: Stage-24\n\nCheck cart totals.",
+                    "url": "https://github.com/acme/demo/issues/11",
+                    "updatedAt": "2026-12-21T10:00:00Z",
+                },
+                {
+                    "number": 5,
+                    "title": "Old closed migration",
+                    "state": "CLOSED",
+                    "labels": [{"name": "P2"}, {"name": "owner:manual"}],
+                    "body": "Ref: Stage-1\n\nCompleted migration.",
+                    "url": "https://github.com/acme/demo/issues/5",
+                    "updatedAt": "2026-09-01T10:00:00Z",
+                },
+            ]), encoding="utf-8")
+
+            # Repo with Tracker-Deploy: manual-staging-prod and SSH GitHub origin
+            repo_manual = root / "repo_manual"
+            repo_manual.mkdir()
+            (repo_manual / "AGENTS.md").write_text("# Agents\n- **Tracker-Deploy:** `manual-staging-prod`\n", encoding="utf-8")
+            subprocess.run(["git", "init", str(repo_manual)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo_manual), "remote", "add", "origin", "git@github.com:acme/manual.git"], check=True)
+
+            # Repo with Tracker-Repo override and standard deploy
+            repo_std = root / "repo_std"
+            repo_std.mkdir()
+            (repo_std / "AGENTS.md").write_text("# Agents\n- **Tracker-Repo:** `acme/standard`\n- **Tracker-Deploy:** `standard`\n", encoding="utf-8")
+
+            # Repo with valid Project-Code: SP
+            repo_code = root / "repo_code"
+            repo_code.mkdir()
+            (repo_code / "AGENTS.md").write_text(
+                "# Agents\n- **Tracker-Repo:** `acme/coded`\n- **Project-Code:** `SP`\n", encoding="utf-8"
+            )
+
+            # list hides closed by default and filters by priority/owner/status
+            p_list = run_script("sp-tasks.py", ["--repo", str(repo_manual), "--mock-data", str(mock_path), "list"])
+            self.assertEqual(p_list.returncode, 0, p_list.stderr)
+            self.assertIn("repo=acme/manual shown=2/2 hiddenDone=1", p_list.stdout)
+            self.assertIn("#10 | P1 | In Progress | Manual |", p_list.stdout)
+            self.assertNotIn("#5 |", p_list.stdout)
+
+            p_list_code = run_script("sp-tasks.py", ["--repo", str(repo_code), "--mock-data", str(mock_path), "list"])
+            self.assertEqual(p_list_code.returncode, 0, p_list_code.stderr)
+            self.assertIn("repo=acme/coded code=SP shown=2/2 hiddenDone=1", p_list_code.stdout)
+
+            p_list_all = run_script("sp-tasks.py", ["--repo", str(repo_std), "--mock-data", str(mock_path), "list", "--all"])
+            self.assertEqual(p_list_all.returncode, 0, p_list_all.stderr)
+            self.assertIn("repo=acme/standard shown=3/3 hiddenDone=0", p_list_all.stdout)
+            self.assertNotIn("code=", p_list_all.stdout)
+            self.assertIn("#5 | P2 | Done | Manual |", p_list_all.stdout)
+
+            p_list_filt = run_script("sp-tasks.py", ["--repo", str(repo_std), "--mock-data", str(mock_path), "list", "--priority", "P0", "--owner", "Agent"])
+            self.assertEqual(p_list_filt.returncode, 0, p_list_filt.stderr)
+            self.assertIn("shown=1/1", p_list_filt.stdout)
+            self.assertIn("#11 |", p_list_filt.stdout)
+
+            # get accepts #10 or 10 and parses body meta
+            p_get = run_script("sp-tasks.py", ["--repo", str(repo_std), "--mock-data", str(mock_path), "get", "#10"])
+            self.assertEqual(p_get.returncode, 0, p_get.stderr)
+            rec10 = json.loads(p_get.stdout)
+            self.assertEqual(rec10["taskId"], "#10")
+            self.assertEqual(rec10["ref"], "Stage-23")
+            self.assertEqual(rec10["due"], "2026-12-30")
+            self.assertEqual(rec10["legacyId"], "PMOTK-02")
+            self.assertEqual(rec10["notes"], "Trim legacy hooks.")
+            self.assertEqual(rec10["projectCode"], "")
+
+            p_get_code = run_script("sp-tasks.py", ["--repo", str(repo_code), "--mock-data", str(mock_path), "get", "#10"])
+            self.assertEqual(p_get_code.returncode, 0, p_get_code.stderr)
+            self.assertEqual(json.loads(p_get_code.stdout)["projectCode"], "SP")
+
+            # check-dup matches across open + closed and emits repoIndex
+            p_dup = run_script("sp-tasks.py", [
+                "--repo", str(repo_std), "--mock-data", str(mock_path),
+                "check-dup", "--title", "Cleanup functions.php", "--ref", "Stage-1", "--out-index",
+            ])
+            self.assertEqual(p_dup.returncode, 0, p_dup.stderr)
+            dup_data = json.loads(p_dup.stdout)
+            matched_ids = {m["taskId"] for m in dup_data["matches"]}
+            self.assertIn("#10", matched_ids)
+            self.assertIn("#5", matched_ids)
+            self.assertEqual(len(dup_data["repoIndex"]), 3)
+
+            # prepare-add is read-only and returns labels + command
+            p_padd = run_script("sp-tasks.py", [
+                "--repo", str(repo_std), "--mock-data", str(mock_path),
+                "prepare-add", "--title", "Add rate limit", "--priority", "P0", "--owner", "Agent", "--out-index",
+            ])
+            self.assertEqual(p_padd.returncode, 0, p_padd.stderr)
+            padd = json.loads(p_padd.stdout)
+            self.assertEqual(padd["repo"], "acme/standard")
+            self.assertEqual(padd["labels"], ["P0", "owner:agent"])
+            self.assertIn("sp-tasks.py --repo-slug acme/standard add", padd["command"])
+
+            # Fake gh stub recording calls + simulating GraphQL 403 on write when SP_FAIL_GQL=1
+            gh_log = root / "gh_calls.jsonl"
+            fake_gh = root / "fake_gh.py"
+            _write_exe(fake_gh, (
+                "import json, os, sys\n"
+                "args = sys.argv[1:]\n"
+                "stdin_data = sys.stdin.read() if not sys.stdin.isatty() and '--input' in args else ''\n"
+                "with open(os.environ['GH_LOG'], 'a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps({'args': args, 'stdin': stdin_data}) + '\\n')\n"
+                "if args[:2] == ['issue', 'list']:\n"
+                "    print(open(os.environ['GH_MOCK'], encoding='utf-8').read())\n"
+                "elif args[:2] == ['issue', 'view']:\n"
+                "    num = int(args[2])\n"
+                "    items = json.load(open(os.environ['GH_MOCK'], encoding='utf-8'))\n"
+                "    print(json.dumps(next(i for i in items if i['number'] == num)))\n"
+                "elif args[:2] == ['issue', 'create']:\n"
+                "    if os.environ.get('SP_FAIL_GQL') == '1':\n"
+                "        sys.stderr.write('GraphQL: HTTP 403 Forbidden\\n')\n"
+                "        sys.exit(1)\n"
+                "    print('https://github.com/acme/standard/issues/99')\n"
+                "elif args[:3] == ['api', '-X', 'POST'] and args[3].endswith('/issues'):\n"
+                "    print(json.dumps({'number': 100, 'html_url': 'https://github.com/acme/standard/issues/100'}))\n"
+                "elif args[:2] in (['issue', 'edit'], ['issue', 'close'], ['issue', 'reopen'], ['label', 'create']):\n"
+                "    if os.environ.get('SP_FAIL_GQL') == '1' and args[:2] == ['issue', 'close']:\n"
+                "        sys.stderr.write('HTTP 403 GraphQL write blocked\\n')\n"
+                "        sys.exit(1)\n"
+                "    print('ok')\n"
+                "elif args[:3] == ['api', '-X', 'PATCH']:\n"
+                "    print(json.dumps({'ok': True}))\n"
+                "else:\n"
+                "    sys.stderr.write('unexpected: ' + repr(args))\n"
+                "    sys.exit(2)\n"
+            ))
+
+            env_cli = {**os.environ, "GH_LOG": str(gh_log), "GH_MOCK": str(mock_path), "SP_GH_BIN": str(fake_gh)}
+            # init-labels
+            p_lbl = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS_DIR / "sp-tasks.py"), "--repo", str(repo_std), "init-labels"],
+                capture_output=True, text=True, env=env_cli, check=False,
+            )
+            self.assertEqual(p_lbl.returncode, 0, p_lbl.stderr)
+            self.assertEqual(len(json.loads(p_lbl.stdout)["labels"]), 9)
+
+            # add (CLI path)
+            p_add = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS_DIR / "sp-tasks.py"), "--repo", str(repo_std),
+                 "add", "--title", "Add rate limit", "--priority", "P1", "--owner", "Agent"],
+                capture_output=True, text=True, env=env_cli, check=False,
+            )
+            self.assertEqual(p_add.returncode, 0, p_add.stderr)
+            add_res = json.loads(p_add.stdout)
+            self.assertEqual(add_res["taskId"], "#99")
+            self.assertEqual(add_res["via"], "cli")
+
+            # add (GraphQL 403 -> REST fallback)
+            env_rest = {**env_cli, "SP_FAIL_GQL": "1"}
+            p_add_rest = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS_DIR / "sp-tasks.py"), "--repo", str(repo_std),
+                 "add", "--title", "REST fallback task", "--priority", "P0", "--owner", "Manual", "--notes", "Line 1\nLine 2"],
+                capture_output=True, text=True, env=env_rest, check=False,
+            )
+            self.assertEqual(p_add_rest.returncode, 0, p_add_rest.stderr)
+            add_rest = json.loads(p_add_rest.stdout)
+            self.assertEqual(add_rest["taskId"], "#100")
+            self.assertEqual(add_rest["via"], "rest")
+
+            # update --ship manual-staging-prod keeps In Progress / Staging open
+            p_ship_m1 = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS_DIR / "sp-tasks.py"), "--repo", str(repo_manual), "update", "10", "--ship"],
+                capture_output=True, text=True, env=env_cli, check=False,
+            )
+            self.assertEqual(p_ship_m1.returncode, 0, p_ship_m1.stderr)
+            m1 = json.loads(p_ship_m1.stdout)
+            self.assertEqual(m1["state"], "OPEN")
+            self.assertEqual(m1["status"], "In Progress")
+
+            p_ship_m2 = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS_DIR / "sp-tasks.py"), "--repo", str(repo_manual), "update", "#11", "--ship"],
+                capture_output=True, text=True, env=env_cli, check=False,
+            )
+            self.assertEqual(p_ship_m2.returncode, 0, p_ship_m2.stderr)
+            m2 = json.loads(p_ship_m2.stdout)
+            self.assertEqual(m2["state"], "OPEN")
+            self.assertEqual(m2["status"], "Staging")
+
+            # update --ship standard closes issue and removes status:* (with REST 403 fallback)
+            p_ship_s = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS_DIR / "sp-tasks.py"), "--repo", str(repo_std), "update", "10", "--ship"],
+                capture_output=True, text=True, env=env_rest, check=False,
+            )
+            self.assertEqual(p_ship_s.returncode, 0, p_ship_s.stderr)
+            s_res = json.loads(p_ship_s.stdout)
+            self.assertEqual(s_res["state"], "CLOSED")
+            self.assertEqual(s_res["status"], "Done")
+            self.assertIn("status:in-progress", s_res["removeLabels"])
+            self.assertEqual(s_res["via"], "rest")
+
+            # close removes status:* labels
+            p_cls = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS_DIR / "sp-tasks.py"), "--repo", str(repo_std), "close", "11"],
+                capture_output=True, text=True, env=env_cli, check=False,
+            )
+            self.assertEqual(p_cls.returncode, 0, p_cls.stderr)
+            cls_res = json.loads(p_cls.stdout)
+            self.assertEqual(cls_res["state"], "CLOSED")
+            self.assertIn("status:staging", cls_res["removeLabels"])
+
+            # import dry-run vs --apply
+            plan_file = root / "PLAN.md"
+            plan_file.write_text(
+                "# Plan\n\n## Stage-1 [ ] Old closed migration\n\n## Stage-2 [ ] Build billing export\n",
+                encoding="utf-8",
+            )
+            p_imp_dry = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS_DIR / "sp-tasks.py"), "--repo", str(repo_std), "import", "--plan", str(plan_file)],
+                capture_output=True, text=True, env=env_cli, check=False,
+            )
+            self.assertEqual(p_imp_dry.returncode, 0, p_imp_dry.stderr)
+            imp_dry = json.loads(p_imp_dry.stdout)
+            self.assertEqual(imp_dry["mode"], "dry-run")
+            self.assertEqual(len(imp_dry["skippedDuplicates"]), 1)
+            self.assertEqual(len(imp_dry["toCreate"]), 1)
+
+            p_imp_app = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS_DIR / "sp-tasks.py"), "--repo", str(repo_std), "import", "--plan", str(plan_file), "--apply"],
+                capture_output=True, text=True, env=env_cli, check=False,
+            )
+            self.assertEqual(p_imp_app.returncode, 0, p_imp_app.stderr)
+            imp_app = json.loads(p_imp_app.stdout)
+            self.assertEqual(imp_app["mode"], "apply")
+            self.assertEqual(len(imp_app["created"]), 1)
+
+    def test_autopilot_commit_off_in_agents_skips_wip_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init", "-b", "staging", str(repo)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+            (repo / "AGENTS.md").write_text(
+                "# Agents\n"
+                "- **Autopilot-Commit:** `off`\n"
+                "- **Gate-Fast:** `true`\n"
+                "- **Gate-Full:** `true`\n",
+                encoding="utf-8",
+            )
+            (repo / "app.php").write_text("<?php\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+            before_count = subprocess.run(
+                ["git", "-C", str(repo), "rev-list", "--count", "HEAD"],
+                check=True, capture_output=True, text=True,
+            ).stdout.strip()
+
+            (repo / "app.php").write_text("<?php echo 1;\n", encoding="utf-8")
+            res = waves.maybe_wip_commit(repo, "Stage-1", "test commit off", "auto")
+            self.assertEqual(res["status"], "skipped")
+            self.assertIn("Autopilot-Commit", res["reason"])
+            after_count = subprocess.run(
+                ["git", "-C", str(repo), "rev-list", "--count", "HEAD"],
+                check=True, capture_output=True, text=True,
+            ).stdout.strip()
+            self.assertEqual(before_count, after_count)
+
+            pf = run_script("sp-preflight.py", [str(repo)])
+            self.assertEqual(pf.returncode, 0, pf.stdout + pf.stderr)
+            self.assertIn("auto-commit=off (AGENTS.md)", pf.stdout)
+
+    def test_sp_tasks_update_preserves_legacy_id_and_supports_description_alias(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mock_path = root / "issues.json"
+            mock_path.write_text(json.dumps([
+                {
+                    "number": 7,
+                    "title": "Initial task",
+                    "state": "OPEN",
+                    "labels": [{"name": "P1"}, {"name": "status:in-progress"}, {"name": "owner:agent"}],
+                    "body": "Ref: Stage-1\nLegacy-ID: PMOTK-01\n\nOld desc",
+                    "url": "https://github.com/acme/demo/issues/7",
+                    "updatedAt": "2026-12-20T10:00:00Z",
+                },
+            ]), encoding="utf-8")
+            gh_log = root / "gh_calls.jsonl"
+            fake_gh = root / "fake_gh.py"
+            _write_exe(fake_gh, (
+                "import json, os, sys\n"
+                "args = sys.argv[1:]\n"
+                "with open(os.environ['GH_LOG'], 'a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps(args) + '\\n')\n"
+                "if args[:2] == ['issue', 'view']:\n"
+                "    print(json.dumps(json.load(open(os.environ['GH_MOCK'], encoding='utf-8'))[0]))\n"
+                "elif args[:2] == ['issue', 'edit']:\n"
+                "    print('ok')\n"
+                "else:\n"
+                "    sys.exit(2)\n"
+            ))
+            env = {**os.environ, "GH_LOG": str(gh_log), "GH_MOCK": str(mock_path), "SP_GH_BIN": str(fake_gh)}
+            p = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS_DIR / "sp-tasks.py"), "--repo-slug", "acme/demo",
+                 "update", "7", "--description", "Updated text"],
+                capture_output=True, text=True, env=env, check=False,
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            calls = [json.loads(line) for line in gh_log.read_text(encoding="utf-8").splitlines()]
+            edit_call = next(c for c in calls if c[:2] == ["issue", "edit"])
+            body_val = edit_call[edit_call.index("--body") + 1]
+            self.assertIn("Legacy-ID: PMOTK-01", body_val)
+            self.assertIn("Ref: Stage-1", body_val)
+            self.assertIn("Updated text", body_val)
+
+    def test_sp_tasks_sandbox_pipe_meta_emit_gh_and_auth_diagnostic(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo_std = root / "repo_std"
+            repo_std.mkdir()
+            (repo_std / "AGENTS.md").write_text(
+                "# Agents\n- **Tracker-Repo:** `acme/standard`\n"
+                "- **Tracker-Deploy:** `standard`\n- **Project-Code:** `SP`\n",
+                encoding="utf-8",
+            )
+            repo_manual = root / "repo_manual"
+            repo_manual.mkdir()
+            (repo_manual / "AGENTS.md").write_text(
+                "# Agents\n- **Tracker-Repo:** `acme/manual`\n- **Tracker-Deploy:** `manual-staging-prod`\n",
+                encoding="utf-8",
+            )
+            issue10 = {
+                "number": 10,
+                "title": "Trim hooks",
+                "state": "OPEN",
+                "labels": [{"name": "P1"}, {"name": "status:in-progress"}, {"name": "owner:manual"}],
+                "body": "Ref: Stage-23\nDue: 2026-12-30\nLegacy-ID: PMOTK-02\n\nTrim legacy hooks.",
+                "url": "https://github.com/acme/standard/issues/10",
+                "updatedAt": "2026-12-20T10:00:00Z",
+            }
+            issues_list = [
+                issue10,
+                {
+                    "number": 11,
+                    "title": "Staging task",
+                    "state": "OPEN",
+                    "labels": [{"name": "P0"}, {"name": "status:staging"}, {"name": "owner:agent"}],
+                    "body": "Ref: Stage-2\n\nReady for prod.",
+                    "url": "https://github.com/acme/standard/issues/11",
+                    "updatedAt": "2026-12-21T10:00:00Z",
+                },
+                {
+                    "number": 5,
+                    "title": "Old closed migration",
+                    "state": "CLOSED",
+                    "labels": [{"name": "P2"}, {"name": "owner:manual"}],
+                    "body": "Ref: Stage-1\n\nDone.",
+                    "url": "https://github.com/acme/standard/issues/5",
+                    "updatedAt": "2026-09-01T10:00:00Z",
+                },
+            ]
+            list_json = json.dumps(issues_list)
+            single_json = json.dumps(issue10)
+            missing_gh = str(root / "nonexistent_gh")
+
+            # meta returns repo/deploy/code/commands with zero gh invocation
+            p_meta = run_script("sp-tasks.py", ["--repo", str(repo_std), "--gh-bin", missing_gh, "meta"])
+            self.assertEqual(p_meta.returncode, 0, p_meta.stderr)
+            meta = json.loads(p_meta.stdout)
+            self.assertEqual(meta["repo"], "acme/standard")
+            self.assertEqual(meta["deployMode"], "standard")
+            self.assertEqual(meta["projectCode"], "SP")
+            self.assertEqual(meta["ghBin"], missing_gh)
+            self.assertIn("issue list", meta["listOpenCmd"])
+            self.assertIn("--state all", meta["listAllCmd"])
+            self.assertIn("issue view", meta["viewCmdTemplate"])
+
+            # Piped --input - reads for list, get (single dict), and prepare-add
+            p_list = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS_DIR / "sp-tasks.py"), "--repo", str(repo_std), "--gh-bin", missing_gh, "--input", "-", "list"],
+                input=list_json, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_list.returncode, 0, p_list.stderr)
+            self.assertIn("repo=acme/standard code=SP shown=2/2 hiddenDone=1", p_list.stdout)
+
+            p_get = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS_DIR / "sp-tasks.py"), "--repo", str(repo_std), "--gh-bin", missing_gh, "--input", "-", "get", "#10"],
+                input=single_json, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_get.returncode, 0, p_get.stderr)
+            rec = json.loads(p_get.stdout)
+            self.assertEqual(rec["taskId"], "#10")
+            self.assertEqual(rec["projectCode"], "SP")
+            self.assertEqual(rec["legacyId"], "PMOTK-02")
+
+            p_padd = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS_DIR / "sp-tasks.py"), "--repo", str(repo_std), "--gh-bin", missing_gh, "--input", "-",
+                 "prepare-add", "--title", "Add rate limit", "--priority", "P0", "--owner", "Agent"],
+                input=list_json, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_padd.returncode, 0, p_padd.stderr)
+            padd = json.loads(p_padd.stdout)
+            self.assertIn("sp-tasks.py --repo-slug acme/standard add", padd["command"])
+            self.assertIn("issue create", padd["ghCommand"])
+            self.assertIn("api -X POST", padd["restFallback"]["command"])
+
+            # --emit-gh write plans with zero gh invocations
+            p_lbl = run_script("sp-tasks.py", ["--repo", str(repo_std), "--gh-bin", missing_gh, "--emit-gh", "init-labels"])
+            self.assertEqual(p_lbl.returncode, 0, p_lbl.stderr)
+            lbl_data = json.loads(p_lbl.stdout)
+            self.assertEqual(lbl_data["mode"], "emit-gh")
+            self.assertEqual(len(lbl_data["commands"]), 9)
+            self.assertIn("label create", lbl_data["commands"][0]["command"])
+            self.assertIn("api -X POST", lbl_data["commands"][0]["restFallback"]["command"])
+
+            p_add = run_script("sp-tasks.py", [
+                "--repo", str(repo_std), "--gh-bin", missing_gh, "--emit-gh",
+                "add", "--title", "New", "--priority", "P0", "--owner", "Agent", "--ref", "Stage-1", "--notes", "Body",
+            ])
+            self.assertEqual(p_add.returncode, 0, p_add.stderr)
+            add_data = json.loads(p_add.stdout)
+            self.assertEqual(add_data["mode"], "emit-gh")
+            self.assertIn("issue create", add_data["commands"][0]["command"])
+            self.assertIn("--label P0", add_data["commands"][0]["command"])
+            self.assertIn("api -X POST", add_data["commands"][0]["restFallback"]["command"])
+
+            p_ship_std = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS_DIR / "sp-tasks.py"), "--repo", str(repo_std), "--gh-bin", missing_gh, "--input", "-", "--emit-gh", "update", "10", "--ship"],
+                input=single_json, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_ship_std.returncode, 0, p_ship_std.stderr)
+            ship_std = json.loads(p_ship_std.stdout)
+            self.assertEqual(ship_std["state"], "CLOSED")
+            self.assertEqual(ship_std["status"], "Done")
+            self.assertIn("status:in-progress", ship_std["removeLabels"])
+            joined_std = "\n".join(c["command"] for c in ship_std["commands"])
+            self.assertIn("issue edit", joined_std)
+            self.assertIn("issue close", joined_std)
+            self.assertIn("api -X PATCH", ship_std["restFallback"]["command"])
+
+            p_ship_man = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS_DIR / "sp-tasks.py"), "--repo", str(repo_manual), "--gh-bin", missing_gh, "--input", "-", "--emit-gh", "update", "10", "--ship"],
+                input=single_json, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_ship_man.returncode, 0, p_ship_man.stderr)
+            ship_man = json.loads(p_ship_man.stdout)
+            self.assertEqual(ship_man["state"], "OPEN")
+            self.assertEqual(ship_man["status"], "In Progress")
+            self.assertTrue(ship_man["noOp"])
+            self.assertEqual(ship_man["commands"], [])
+
+            p_upd_desc = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS_DIR / "sp-tasks.py"), "--repo", str(repo_std), "--gh-bin", missing_gh, "--input", "-", "--emit-gh", "update", "10", "--description", "Updated"],
+                input=single_json, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_upd_desc.returncode, 0, p_upd_desc.stderr)
+            upd_desc = json.loads(p_upd_desc.stdout)
+            self.assertIn("Legacy-ID: PMOTK-02", "\n".join(c["command"] for c in upd_desc["commands"]))
+
+            p_cls = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS_DIR / "sp-tasks.py"), "--repo", str(repo_std), "--gh-bin", missing_gh, "--input", "-", "--emit-gh", "close", "11"],
+                input=list_json, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_cls.returncode, 0, p_cls.stderr)
+            cls_data = json.loads(p_cls.stdout)
+            self.assertEqual(cls_data["state"], "CLOSED")
+            self.assertIn("status:staging", cls_data["removeLabels"])
+            joined_cls = "\n".join(c["command"] for c in cls_data["commands"])
+            self.assertIn("issue edit", joined_cls)
+            self.assertIn("issue close", joined_cls)
+
+            plan_file = root / "PLAN.md"
+            plan_file.write_text("# Plan\n\n## Stage-1 [ ] Old closed migration\n\n## Stage-9 [ ] Build billing export\n", encoding="utf-8")
+            p_imp = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS_DIR / "sp-tasks.py"), "--repo", str(repo_std), "--gh-bin", missing_gh, "--input", "-", "--emit-gh", "import", "--plan", str(plan_file), "--apply"],
+                input=list_json, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_imp.returncode, 0, p_imp.stderr)
+            imp_data = json.loads(p_imp.stdout)
+            self.assertEqual(imp_data["mode"], "emit-gh")
+            self.assertEqual(len(imp_data["skippedDuplicates"]), 1)
+            self.assertEqual(len(imp_data["commands"]), 1)
+            self.assertIn("Build billing export", imp_data["commands"][0]["command"])
+
+            # Auth-error diagnostic mentions GH_TOKEN, --input -, and --emit-gh
+            fake_noauth = root / "fake_gh_noauth.py"
+            _write_exe(fake_noauth, "import sys\nsys.stderr.write('To get started with GitHub CLI, please run: gh auth login\\n')\nsys.exit(1)\n")
+            p_noauth = run_script("sp-tasks.py", ["--repo", str(repo_std), "--gh-bin", str(fake_noauth), "list"])
+            self.assertNotEqual(p_noauth.returncode, 0)
+            self.assertIn("GH_TOKEN", p_noauth.stderr)
+            self.assertIn("--input -", p_noauth.stderr)
+            self.assertIn("--emit-gh", p_noauth.stderr)
+
+            # Sibling migrate-sheets-to-github.py: --sheets-json/--github-json/--emit-gh + gsheets auth hint
+            sheets_json = root / "sheets.json"
+            sheets_json.write_text(json.dumps({
+                "Tasks": [
+                    ["Task ID", "Project", "Task", "Priority", "Status", "Owner", "Ref", "Notes", "Due Date", "Updated"],
+                    ["DEMO-01", "DEMO", "Already migrated", "P1", "To Do", "Agent", "", "", "", ""],
+                    ["DEMO-02", "DEMO", "Needs migration", "P0", "In Progress", "Manual", "Stage-2", "Notes", "", ""],
+                ],
+            }), encoding="utf-8")
+            gh_json = root / "gh.json"
+            gh_json.write_text(json.dumps([
+                {"number": 1, "title": "Already migrated", "state": "OPEN", "labels": [], "body": "Legacy-ID: DEMO-01"},
+            ]), encoding="utf-8")
+            p_mig = run_script("migrate-sheets-to-github.py", [
+                "--project", "DEMO", "--repo", "acme/demo",
+                "--sheets-json", str(sheets_json), "--github-json", str(gh_json),
+                "--gh-bin", missing_gh, "--emit-gh",
+            ])
+            self.assertEqual(p_mig.returncode, 0, p_mig.stderr)
+            mig = json.loads(p_mig.stdout)
+            self.assertEqual(mig["mode"], "emit-gh")
+            self.assertEqual(len(mig["initLabelCommands"]), 9)
+            self.assertEqual(len(mig["issueCommands"]), 1)
+            self.assertEqual([x["legacyId"] for x in mig["skippedExisting"]], ["DEMO-01"])
+
+            bin_dir = root / "fake_bin"
+            bin_dir.mkdir()
+            fake_gsheets = bin_dir / "gsheets"
+            _write_exe(fake_gsheets, "import sys\nsys.stderr.write('needs authentication: run gsheets auth login\\n')\nsys.exit(1)\n")
+            cfg_path = root / "tracker.json"
+            cfg_path.write_text(json.dumps({"spreadsheetId": "SID123", "sheets": {"tasks": "Tasks"}}), encoding="utf-8")
+            env_gs = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+            p_gs_err = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS_DIR / "migrate-sheets-to-github.py"),
+                 "--project", "DEMO", "--repo", "acme/demo", "--config", str(cfg_path),
+                 "--github-json", str(gh_json), "--emit-gh"],
+                capture_output=True, text=True, env=env_gs, check=False,
+            )
+            self.assertNotEqual(p_gs_err.returncode, 0)
+            self.assertIn("gsheets readonly read", p_gs_err.stderr)
+            self.assertIn("--sheets-json", p_gs_err.stderr)
+
+    def test_migrate_sheets_to_github_dry_run_apply_and_idempotency(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sheets_mock = root / "sheets.json"
+            sheets_mock.write_text(json.dumps({
+                "Tasks": [
+                    ["Task ID", "Project", "Task", "Priority", "Status", "Owner", "Ref", "Notes", "Due Date", "Updated"],
+                    ["DEMO-01", "DEMO", "Already migrated task", "P1", "To Do", "Agent", "Stage-1", "Old note", "", "2026-12-20"],
+                    ["DEMO-02", "DEMO", "Open task to migrate", "P0", "In Progress", "Manual", "Stage-2", "Migrate me", "2027-01-15", "2026-12-22"],
+                    ["DEMO-03", "DEMO", "Completed task", "P2", "Done", "Agent", "Stage-3", "Finished", "", "2026-12-01"],
+                    ["OTHER-01", "OTHER", "Other project task", "P1", "To Do", "Agent", "", "", "", "2026-12-22"],
+                ],
+            }), encoding="utf-8")
+            gh_mock = root / "gh_existing.json"
+            gh_mock.write_text(json.dumps([
+                {
+                    "number": 1,
+                    "title": "Already migrated task",
+                    "state": "OPEN",
+                    "labels": [{"name": "P1"}, {"name": "owner:agent"}],
+                    "body": "Ref: Stage-1\nLegacy-ID: DEMO-01\n\nOld note",
+                    "url": "https://github.com/acme/demo/issues/1",
+                },
+            ]), encoding="utf-8")
+
+            gh_log = root / "migrate_gh.jsonl"
+            fake_gh = root / "fake_gh.py"
+            _write_exe(fake_gh, (
+                "import json, os, sys\n"
+                "args = sys.argv[1:]\n"
+                "with open(os.environ['GH_LOG'], 'a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps(args) + '\\n')\n"
+                "if args[:2] == ['label', 'create']:\n"
+                "    print('ok')\n"
+                "elif args[:2] == ['issue', 'create']:\n"
+                "    n = int(open(os.environ['GH_SEQ']).read()) if os.path.exists(os.environ['GH_SEQ']) else 20\n"
+                "    open(os.environ['GH_SEQ'], 'w').write(str(n + 1))\n"
+                "    print(f'https://github.com/acme/demo/issues/{n}')\n"
+                "elif args[:2] == ['issue', 'close']:\n"
+                "    print('ok')\n"
+                "else:\n"
+                "    sys.exit(2)\n"
+            ))
+            seq_file = root / "seq.txt"
+            env = {**os.environ, "GH_LOG": str(gh_log), "GH_SEQ": str(seq_file)}
+            base_args = [
+                sys.executable, "-B", str(SCRIPTS_DIR / "migrate-sheets-to-github.py"),
+                "--project", "DEMO", "--repo", "acme/demo",
+                "--mock-sheets", str(sheets_mock), "--mock-github", str(gh_mock),
+                "--gh-bin", str(fake_gh),
+            ]
+
+            # dry-run performs zero gh writes
+            p_dry = subprocess.run(base_args + ["--dry-run"], capture_output=True, text=True, env=env, check=False)
+            self.assertEqual(p_dry.returncode, 0, p_dry.stderr)
+            dry = json.loads(p_dry.stdout)
+            self.assertEqual(dry["mode"], "dry-run")
+            self.assertEqual([x["legacyId"] for x in dry["toCreate"]], ["DEMO-02"])
+            self.assertEqual([x["legacyId"] for x in dry["skippedExisting"]], ["DEMO-01"])
+            self.assertEqual(dry["skippedDone"], ["DEMO-03"])
+            self.assertFalse(gh_log.exists())
+
+            # apply creates labels + DEMO-02 only
+            p_app = subprocess.run(base_args + ["--apply"], capture_output=True, text=True, env=env, check=False)
+            self.assertEqual(p_app.returncode, 0, p_app.stderr)
+            app = json.loads(p_app.stdout)
+            self.assertEqual(app["mode"], "apply")
+            self.assertTrue(app["labelsInitialized"])
+            self.assertEqual([x["legacyId"] for x in app["created"]], ["DEMO-02"])
+            self.assertFalse(app["created"][0]["closed"])
+            calls = [json.loads(line) for line in gh_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(sum(1 for c in calls if c[:2] == ["label", "create"]), 9)
+            create_calls = [c for c in calls if c[:2] == ["issue", "create"]]
+            self.assertEqual(len(create_calls), 1)
+            body_text = create_calls[0][create_calls[0].index("--body") + 1]
+            self.assertIn("Legacy-ID: DEMO-02", body_text)
+            self.assertIn("Due: 2027-01-15", body_text)
+
+            # --include-done --apply creates and closes DEMO-03
+            gh_log.unlink()
+            p_done = subprocess.run(base_args + ["--include-done", "--apply"], capture_output=True, text=True, env=env, check=False)
+            self.assertEqual(p_done.returncode, 0, p_done.stderr)
+            done_res = json.loads(p_done.stdout)
+            self.assertEqual([x["legacyId"] for x in done_res["created"]], ["DEMO-02", "DEMO-03"])
+            self.assertTrue(next(x for x in done_res["created"] if x["legacyId"] == "DEMO-03")["closed"])
+            done_calls = [json.loads(line) for line in gh_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(sum(1 for c in done_calls if c[:2] == ["issue", "close"]), 1)
+
+            # Re-run with DEMO-02 and DEMO-03 now present -> 0 created (idempotent)
+            gh_mock2 = root / "gh_after.json"
+            gh_mock2.write_text(json.dumps([
+                {"number": 1, "title": "Already migrated task", "state": "OPEN", "labels": [], "body": "Legacy-ID: DEMO-01"},
+                {"number": 20, "title": "Open task to migrate", "state": "OPEN", "labels": [], "body": "Legacy-ID: DEMO-02"},
+                {"number": 21, "title": "Completed task", "state": "CLOSED", "labels": [], "body": "Legacy-ID: DEMO-03"},
+            ]), encoding="utf-8")
+            gh_log.unlink()
+            p_idem = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS_DIR / "migrate-sheets-to-github.py"),
+                 "--project", "DEMO", "--repo", "acme/demo",
+                 "--mock-sheets", str(sheets_mock), "--mock-github", str(gh_mock2),
+                 "--gh-bin", str(fake_gh), "--include-done", "--apply"],
+                capture_output=True, text=True, env=env, check=False,
+            )
+            self.assertEqual(p_idem.returncode, 0, p_idem.stderr)
+            idem = json.loads(p_idem.stdout)
+            self.assertEqual(idem["created"], [])
+            self.assertEqual(len(idem["skippedExisting"]), 3)
+
+    def test_sp_verify_warns_on_multiline_gate_without_inline_command(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "AGENTS.md").write_text(
+                "# Agents\n"
+                "- **Gate-Full:**\n"
+                "  - `bash scripts/lint-local.sh`\n",
+                encoding="utf-8",
+            )
+            bad = run_script("sp-verify.py", [str(repo), "--strict-budgets"])
+            self.assertEqual(bad.returncode, 0, bad.stdout + bad.stderr)
+            self.assertIn("Gate-Full has no inline backticked command", bad.stdout)
+
+            (repo / "AGENTS.md").write_text(
+                "# Agents\n"
+                "- **Gate-Full:** `bash scripts/lint-local.sh`\n",
+                encoding="utf-8",
+            )
+            good = run_script("sp-verify.py", [str(repo), "--strict-budgets"])
+            self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
+            self.assertNotIn("has no inline backticked command", good.stdout)
+
+    def test_human_briefing_reference_rules_and_skills(self) -> None:
+        briefing_path = PLUGIN_ROOT / "references" / "briefing.md"
+        self.assertTrue(briefing_path.is_file(), "references/briefing.md missing")
+        raw = briefing_path.read_bytes()
+        self.assertLessEqual(len(raw), 1800, f"references/briefing.md too big: {len(raw)} B")
+        txt = raw.decode("utf-8")
+        self.assertTrue(all(ord(ch) < 128 for ch in txt), "references/briefing.md must be ASCII-only")
+        for token in ("Explain-Mode", "full", "brief", "off", "What", "Why", "Approach", "Nuances"):
+            self.assertIn(token, txt, f"Missing {token!r} in references/briefing.md")
+
+        rules_txt = (PLUGIN_ROOT / "rules" / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertLessEqual(len(rules_txt.encode("utf-8")), 1800)
+        self.assertIn("references/briefing.md", rules_txt)
+        self.assertIn("Explain-Mode", rules_txt)
+
+        for skill in ("sp-plan", "sp-blueprint", "sp-build", "sp-debug", "sp-sync", "sp-ship"):
+            stxt = (PLUGIN_ROOT / "skills" / skill / "SKILL.md").read_text(encoding="utf-8")
+            self.assertIn("references/briefing.md", stxt, f"{skill} missing references/briefing.md")
+
+        worker_txt = (PLUGIN_ROOT / "agents" / "sp-wave-worker.md").read_text(encoding="utf-8")
+        self.assertIn("briefing", worker_txt)
+
+    def test_runner_stage_briefings_retry_merge_and_summary_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            plan = (
+                "# Plan\n\n"
+                "## Stage-1 [ ] First\nTarget files:\n- src/a.ts\n\n"
+                "## Stage-2 [ ] Second\nTarget files:\n- src/b.ts\n"
+            )
+            repo = _init_feature_repo(td, plan=plan)
+            calls: list[str] = []
+            gate_calls = {"n": 0}
+
+            def fake_gate(_repo, _plugin, _cmds, timeout_sec=120):
+                gate_calls["n"] += 1
+                if gate_calls["n"] == 1:
+                    return {
+                        "passed": False,
+                        "failedCmd": "npm test",
+                        "failedSegment": "npm test",
+                        "results": [{"cmd": "npm test", "exitCode": 1, "passed": False, "elapsedSec": 0.1}],
+                        "errorTail": "assertion failed",
+                    }
+                return {
+                    "passed": True,
+                    "failedCmd": None,
+                    "failedSegment": "",
+                    "results": [{"cmd": "npm test", "exitCode": 0, "passed": True, "elapsedSec": 0.1}],
+                    "errorTail": "",
+                }
+
+            async def fake_agent(prompt, schema=None, role="", type_name="", workspace="", model=""):
+                calls.append(role)
+                if role == "Wave Stage-1":
+                    self.assertIn("briefing", prompt)
+                    return {
+                        "status": "done",
+                        "summary": "added guard",
+                        "blocker": "",
+                        "changed_files": ["src/a.ts"],
+                        "briefing": {
+                            "what": "Added input guard before saving.",
+                            "why": "Empty values caused silent corruption.",
+                            "approach": "Validated at boundary instead of callers.",
+                            "nuances": "Legacy rows remain untouched.",
+                        },
+                    }
+                if role == "Fix Stage-1":
+                    return {
+                        "status": "done",
+                        "summary": "handled null input",
+                        "blocker": "",
+                        "changed_files": ["src/a_fix.ts"],
+                    }
+                if role == "Wave Stage-2":
+                    return {
+                        "status": "done",
+                        "summary": "wired helper into caller",
+                        "blocker": "",
+                        "changed_files": ["src/b.ts"],
+                    }
+                return "audit ok"
+
+            with unittest.mock.patch.object(waves, "run_deterministic_gate", side_effect=fake_gate):
+                report, logs = _run_runner(
+                    {"repo_root": str(repo), "auto_commit": "off", "run_final_sync": False, "allow_no_gate": True},
+                    fake_agent,
+                )
+
+            self.assertEqual(report["completed"], ["Stage-1", "Stage-2"])
+            briefings = report.get("stageBriefings")
+            self.assertIsInstance(briefings, list)
+            self.assertEqual(len(briefings), 2)
+
+            b1 = briefings[0]
+            self.assertEqual(b1["stage"], "Stage-1")
+            self.assertEqual(b1["what"], "Added input guard before saving.")
+            self.assertEqual(b1["why"], "Empty values caused silent corruption.")
+            self.assertEqual(b1["approach"], "Validated at boundary instead of callers.")
+            self.assertIn("Legacy rows remain untouched.", b1["nuances"])
+            self.assertIn("Retry fix: handled null input", b1["nuances"])
+            self.assertIn("src/a_fix.ts", b1["changedFiles"])
+
+            b2 = briefings[1]
+            self.assertEqual(b2["stage"], "Stage-2")
+            self.assertEqual(b2["what"], "wired helper into caller")
+            self.assertEqual(b2["why"], "")
+            self.assertEqual(b2["approach"], "")
+
+            self.assertTrue(any(ln.startswith("BRIEFING Stage-1: Added input guard before saving.") for ln in logs))
+            self.assertTrue(any(ln.startswith("BRIEFING Stage-2: wired helper into caller") for ln in logs))
+
+    def test_smart_next_footer_in_briefing_rules_and_all_skills(self) -> None:
+        briefing_raw = (PLUGIN_ROOT / "references" / "briefing.md").read_bytes()
+        self.assertLessEqual(len(briefing_raw), 1800)
+        briefing_txt = briefing_raw.decode("utf-8")
+        self.assertIn("Also useful now:", briefing_txt)
+        for token in ("NEW CHAT", "CONTINUE", "persisted", "GitHub Issue", "handed off", "anchor", "chat-only"):
+            self.assertIn(token, briefing_txt, f"Missing {token!r} in references/briefing.md")
+
+        rules_raw = (PLUGIN_ROOT / "rules" / "AGENTS.md").read_bytes()
+        self.assertLessEqual(len(rules_raw), 1800)
+        rules_txt = rules_raw.decode("utf-8")
+        self.assertIn("Also useful now:", rules_txt)
+        for token in ("NEW CHAT", "CONTINUE", "persisted", "handed off", "anchor"):
+            self.assertIn(token, rules_txt, f"Missing {token!r} in rules/AGENTS.md")
+
+        # [UNIT] Stage-2/3 budget ceilings and Next: persistence contract checks across all 9 skills
+        skills = ("sp-discover", "sp-blueprint", "sp-plan", "sp-build", "sp-debug", "sp-sync", "sp-ship", "sp-tasks", "sp-update")
+        skill_texts: dict[str, str] = {}
+        for skill in skills:
+            raw = (PLUGIN_ROOT / "skills" / skill / "SKILL.md").read_bytes()
+            self.assertLessEqual(len(raw), 24000, f"{skill} exceeds 24000 B ceiling")
+            txt = raw.decode("utf-8")
+            self.assertLessEqual(len(txt.splitlines()), 500, f"{skill} exceeds 500 L ceiling")
+            self.assertIn("Also useful now:", txt, f"{skill} missing 'Also useful now:'")
+            skill_texts[skill] = txt
+
+        disc_tail = skill_texts["sp-discover"].splitlines()[-1]
+        self.assertIn("STATUS: ZERO AMBIGUITY LOCKED", disc_tail)
+        self.assertIn("Next: Chat: CONTINUE", disc_tail)
+        self.assertNotIn("End with `Next: Chat: NEW CHAT`", disc_tail)
+        for token in (">= 120K", "scripts/sp-handoff.py", "GitHub Issue `#<N>`", "Chat: NEW CHAT", "anchor", "/sp-blueprint", "/sp-plan", "/sp-tasks add"):
+            self.assertIn(token, disc_tail, f"sp-discover locked footer missing {token!r}")
+
+        bp_tail = skill_texts["sp-blueprint"].splitlines()[-1]
+        for token in ("Next: Chat: NEW CHAT", "persisted", "docs/SPEC.md", "docs/DECISIONS.md", "anchor", "/sp-plan [scope]"):
+            self.assertIn(token, bp_tail, f"sp-blueprint footer missing {token!r}")
+
+        plan_tail = skill_texts["sp-plan"].splitlines()[-1]
+        for token in ("Next: Chat: NEW CHAT", "persisted", "docs/PLAN.md", "anchor", "/sp-build all", "/sp-build Stage-1"):
+            self.assertIn(token, plan_tail, f"sp-plan footer missing {token!r}")
+
+        build_lines = skill_texts["sp-build"].splitlines()
+        post_runner_line = next(ln for ln in build_lines if "Post-Runner Handoff" in ln)
+        wave_end_line = next(ln for ln in build_lines if "End-of-Wave Verify" in ln)
+        for token in ("Next: Chat: NEW CHAT", "persisted", "docs/PLAN.md", "runner report", "anchor", "/sp-debug", "/sp-build <halted-stage>", "/sp-ship"):
+            self.assertIn(token, post_runner_line, f"sp-build post-runner footer missing {token!r}")
+        for token in ("Next: Chat: NEW CHAT", "persisted", "docs/PLAN.md", "GitHub Issue `#<N>`", "anchor", "/sp-build Stage-(N+1)", "/sp-ship", "/sp-plan #<N>"):
+            self.assertIn(token, wave_end_line, f"sp-build wave-end footer missing {token!r}")
+
+        tasks_tail = skill_texts["sp-tasks"].splitlines()[-1]
+        for token in ("Chat: CONTINUE", "unpersisted", "prepare-add", "apply", "Chat: NEW CHAT", "persisted", "/sp-plan #<N>"):
+            self.assertIn(token, tasks_tail, f"sp-tasks footer missing {token!r}")
+
+        # [UNIT] Stage-3 Next: persistence contract checks for debug, sync, ship, and update skills
+        debug_lines = skill_texts["sp-debug"].splitlines()
+        debug_retry_line = next(ln for ln in debug_lines if "Retry Stop-Loss" in ln)
+        for token in (">= 120K", "scripts/sp-handoff.py", "Chat: NEW CHAT", "Chat: CONTINUE", "anchor"):
+            self.assertIn(token, debug_retry_line, f"sp-debug retry stop-loss missing {token!r}")
+        debug_pre_apply_line = next(ln for ln in debug_lines if "Resolve contract forks" in ln)
+        for token in ("Next: Chat: CONTINUE", "Run: apply", "unpersisted"):
+            self.assertIn(token, debug_pre_apply_line, f"sp-debug Phase 1 pre-apply missing {token!r}")
+        debug_tail = debug_lines[-1]
+        for token in ("Next: Chat: NEW CHAT", "persisted", "Run: /sp-ship", "anchor"):
+            self.assertIn(token, debug_tail, f"sp-debug Phase 2 footer missing {token!r}")
+
+        sync_lines = skill_texts["sp-sync"].splitlines()
+        sync_findings_line = next(ln for ln in sync_lines if "Re-verify `P0/P1`" in ln)
+        for token in ("<= 5", "Next: Chat: CONTINUE", "Run: apply", "unpersisted", "docs/PLAN.md", "Next: Chat: NEW CHAT", "Run: /sp-build all", "anchor"):
+            self.assertIn(token, sync_findings_line, f"sp-sync findings line missing {token!r}")
+        sync_tail = sync_lines[-1]
+        for token in ("Next: Chat: NEW CHAT", "persisted", "Run: /sp-ship", "anchor"):
+            self.assertIn(token, sync_tail, f"sp-sync post-apply footer missing {token!r}")
+
+        ship_tail = skill_texts["sp-ship"].splitlines()[-1]
+        for token in (
+            "Next: Chat: CONTINUE",
+            "Run: apply",
+            "Next: Chat: NEW CHAT",
+            "/sp-plan #<N>",
+            "When `BLOCKED`",
+            "/sp-tasks add",
+            "scripts/sp-handoff.py",
+            "anchor",
+            "never mix implementation fixes into the `/sp-ship` chat",
+        ):
+            self.assertIn(token, ship_tail, f"sp-ship footer missing {token!r}")
+
+        update_tail = skill_texts["sp-update"].splitlines()[-1]
+        for token in (
+            "Next: Chat: CONTINUE",
+            "Run: apply",
+            "/sp-tasks add",
+            "unpersisted",
+            ">= 120K",
+            "scripts/sp-handoff.py",
+            "Next: Chat: NEW CHAT",
+            "persisted",
+            "no edits are proposed",
+            "anchor",
+        ):
+            self.assertIn(token, update_tail, f"sp-update footer missing {token!r}")
+
+    def test_session_start_update_reminder(self) -> None:
+        from datetime import date, timedelta
+
+        hooks = _load_script("sp_session_hooks_upd", "_sp_session_hooks.py")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sp_dir = root / "plugins" / "spec-pipeline"
+            (sp_dir / "config").mkdir(parents=True)
+            ws = root / "ws"
+            ws.mkdir()
+
+            policy = {"limits": {"enableMcpCheck": False, "updateReminderDays": 14}}
+            # Missing last-update.json -> no user_markdown reminder
+            out_miss = hooks.handle_session_start({"workspacePaths": [str(ws)]}, policy, sp_dir, False)
+            self.assertNotIn("metadata", out_miss["injectSteps"][0]["systemMessage"])
+            self.assertIn(f"repo={ws.name}", out_miss["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+            # Fresh check (5 days ago) -> no user_markdown reminder
+            fresh = (date.today() - timedelta(days=5)).isoformat()
+            (sp_dir / "config" / "last-update.json").write_text(json.dumps({"lastCheckedDate": fresh}), encoding="utf-8")
+            out_fresh = hooks.handle_session_start({"workspacePaths": [str(ws)]}, policy, sp_dir, False)
+            self.assertNotIn("metadata", out_fresh["injectSteps"][0]["systemMessage"])
+
+            # Stale check (20 days ago) -> user_markdown reminder + skeleton
+            stale = (date.today() - timedelta(days=20)).isoformat()
+            (sp_dir / "config" / "last-update.json").write_text(json.dumps({"lastCheckedDate": stale}), encoding="utf-8")
+            out = hooks.handle_session_start({"workspacePaths": [str(ws)]}, policy, sp_dir, False)
+            sm = out["injectSteps"][0]["systemMessage"]
+            self.assertIn(f"repo={ws.name}", sm["systemMessage"])
+            self.assertLessEqual(len(sm["systemMessage"].encode("utf-8")), 600)
+            self.assertIn("/sp-update", sm["metadata"]["user_markdown"])
+            self.assertIn("20d ago", sm["metadata"]["user_markdown"])
+
+            # Disabled via updateReminderDays: 0 -> no user_markdown reminder
+            disabled_policy = {"limits": {"enableMcpCheck": False, "updateReminderDays": 0}}
+            out_dis = hooks.handle_session_start({"workspacePaths": [str(ws)]}, disabled_policy, sp_dir, False)
+            self.assertNotIn("metadata", out_dis["injectSteps"][0]["systemMessage"])
+
+    def test_session_start_update_reminder_prefers_plugin_data(self) -> None:
+        from datetime import date, timedelta
+
+        hooks = _load_script("sp_session_hooks_upd_pd", "_sp_session_hooks.py")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sp_dir = root / "plugins" / "spec-pipeline"
+            (sp_dir / "config").mkdir(parents=True)
+            dd = root / "sp-data"
+            dd.mkdir(parents=True)
+            ws = root / "ws"
+            ws.mkdir()
+
+            policy = {"limits": {"enableMcpCheck": False, "updateReminderDays": 14}}
+            fresh = (date.today() - timedelta(days=3)).isoformat()
+            stale_18 = (date.today() - timedelta(days=18)).isoformat()
+            stale_25 = (date.today() - timedelta(days=25)).isoformat()
+
+            with mock.patch.dict(os.environ, {"PLUGIN_DATA": str(dd)}, clear=False):
+                # Newer sp-data fresh date beats older bundled stale date -> no reminder
+                (sp_dir / "config" / "last-update.json").write_text(json.dumps({"lastCheckedDate": stale_25}), encoding="utf-8")
+                (dd / "last-update.json").write_text(json.dumps({"lastCheckedDate": fresh}), encoding="utf-8")
+                out1 = hooks.handle_session_start({"workspacePaths": [str(ws)]}, policy, sp_dir, False)
+                self.assertNotIn("metadata", out1["injectSteps"][0]["systemMessage"])
+
+                # Newer bundled fresh date beats older sp-data stale date -> no reminder
+                (sp_dir / "config" / "last-update.json").write_text(json.dumps({"lastCheckedDate": fresh}), encoding="utf-8")
+                (dd / "last-update.json").write_text(json.dumps({"lastCheckedDate": stale_25}), encoding="utf-8")
+                out2 = hooks.handle_session_start({"workspacePaths": [str(ws)]}, policy, sp_dir, False)
+                self.assertNotIn("metadata", out2["injectSteps"][0]["systemMessage"])
+
+                # Both stale: newer sp-data date (18d ago) wins over older bundled date (25d ago)
+                (sp_dir / "config" / "last-update.json").write_text(json.dumps({"lastCheckedDate": stale_25}), encoding="utf-8")
+                (dd / "last-update.json").write_text(json.dumps({"lastCheckedDate": stale_18}), encoding="utf-8")
+                out = hooks.handle_session_start({"workspacePaths": [str(ws)]}, policy, sp_dir, False)
+                md = out["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
+                self.assertIn("18d ago", md)
+
+    def test_sp_update_count_commands_filters_noise_and_subagents(self) -> None:
+        upd = _load_script("sp_update_cnt", "sp-update.py")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tp_main = root / "main.jsonl"
+            self._write_transcript(tp_main, [
+                {"type": "USER_INPUT", "content": "<USER_REQUEST>/sp-plan PMOTK-99</USER_REQUEST>"},
+                {"type": "USER_INPUT", "content": "<USER_REQUEST>Please explain what /sp-ship did earlier and check /sp-tasks-</USER_REQUEST>"},
+                {"type": "USER_INPUT", "content": 'Please run this.\n<SKILL>The user requested you read and use the "sp-debug" skill.</SKILL>'},
+                {"type": "USER_INPUT", "content": "<USER_REQUEST>/sp-sync all</USER_REQUEST>"},
+            ])
+            counts = upd._count_commands(tp_main)
+            self.assertEqual(dict(counts), {"/sp-plan": 1, "/sp-debug": 1, "/sp-sync": 1})
+
+            tp_sub = root / "sub.jsonl"
+            self._write_transcript(tp_sub, [
+                {"type": "USER_INPUT", "content": "You are a subagent running /sp-build Stage-1"},
+                {"type": "USER_INPUT", "content": "<USER_REQUEST>/sp-build Stage-1</USER_REQUEST>"},
+            ])
+            self.assertEqual(dict(upd._count_commands(tp_sub)), {})
+
+    def test_sp_radar_parsers_delta_filtering_and_state_precedence(self) -> None:
+        radar = _load_script("sp_radar_u", "_sp_radar.py")
+
+        rss_xml = """<rss version="2.0"><channel><title>Feed</title>
+        <item><title>MCP Tool Annotations</title><link>https://example.test/1</link>
+        <pubDate>Tue, 29 Dec 2026 10:00:00 GMT</pubDate><description>&lt;p&gt;New mcp spec&lt;/p&gt;</description></item>
+        <item><title>Old Post</title><link>https://example.test/old</link>
+        <pubDate>Sun, 01 Nov 2026 10:00:00 GMT</pubDate><description>Old stuff</description></item>
+        </channel></rss>"""
+        rss_items, _ = radar.parse_feed_items(rss_xml, "rss", {})
+        self.assertEqual(len(rss_items), 2)
+        self.assertEqual(rss_items[0]["date"], "2026-12-29")
+        self.assertEqual(rss_items[0]["summary"], "New mcp spec")
+
+        atom_xml = """<feed xmlns="http://www.w3.org/2005/Atom">
+        <entry><title>Harness Loops</title><link rel="alternate" href="https://example.test/a1"/>
+        <updated>2026-12-28T12:00:00Z</updated><summary>Agent harness notes</summary></entry>
+        </feed>"""
+        atom_items, _ = radar.parse_feed_items(atom_xml, "atom", {})
+        self.assertEqual(len(atom_items), 1)
+        self.assertEqual(atom_items[0]["url"], "https://example.test/a1")
+        self.assertEqual(atom_items[0]["date"], "2026-12-28")
+
+        rel_json = json.dumps({
+            "latest": {"hub": {"version": "2.44.0", "date": "2026-12-28"}, "cli": {"version": "1.6.0", "date": "2026-12-27"}},
+            "releases": [{"product": "hub", "version": "2.44.0", "date": "2026-12-28", "url": "/changelog", "description": "Radar launch"}],
+        })
+        json_items, meta = radar.parse_feed_items(rel_json, "json", {})
+        self.assertEqual(meta["latestAppVersion"], "2.44.0")
+        self.assertEqual(json_items[0]["url"], "https://antigravity.google/changelog")
+
+        md_txt = "## v1.2.0 (2026-12-28)\n- Added hook timeout\n## Undated Section A\n- A\n## Undated Section B\n- B\n## Undated Section C\n- C\n"
+        md_items, _ = radar.parse_feed_items(md_txt, "markdown", {"url": "https://example.test/cl"})
+        self.assertEqual(md_items[0]["date"], "2026-12-28")
+        self.assertIn("#v1-2-0-2026-12-28", md_items[0]["url"])
+
+        filtered = radar.filter_delta_items(
+            rss_items, since_date="2026-12-01", seen_urls=set(), keywords=["mcp"], max_items=5, fetch_method="rss"
+        )
+        self.assertEqual([it["url"] for it in filtered], ["https://example.test/1"])
+        self.assertEqual(
+            radar.filter_delta_items(rss_items, since_date="2026-12-01", seen_urls={"https://example.test/1"}, keywords=["mcp"]),
+            [],
+        )
+        self.assertEqual(
+            radar.filter_delta_items([{"title": "cmpxchg", "url": "https://example.test/x", "date": "2026-12-29", "summary": ""}], since_date="2026-12-01", seen_urls=set(), keywords=["mcp"]),
+            [],
+        )
+        dateless_md = radar.filter_delta_items(md_items[1:], since_date="2026-12-01", seen_urls=set(), keywords=[], max_items=5, fetch_method="markdown")
+        self.assertEqual(len(dateless_md), 2)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pr = root / "plugin"
+            (pr / "config").mkdir(parents=True)
+            (pr / "config" / "last-update.json").write_text(json.dumps({"lastCheckedDate": "2026-12-20", "pluginVersion": "5.0.0"}), encoding="utf-8")
+            dd = root / "sp-data"
+
+            st0, p0 = radar.load_update_state(pr, data_dir=dd)
+            self.assertEqual(st0["lastCheckedDate"], "2026-12-20")
+            self.assertEqual(Path(p0), pr / "config" / "last-update.json")
+
+            saved = radar.save_update_state(
+                {"lastCheckedDate": "2026-12-28", "seenUrls": ["u1", "u1", "u2"], "lastAntigravityAppVersion": "2.44.0"},
+                data_dir=dd,
+            )
+            self.assertEqual(saved, dd / "last-update.json")
+            st1, p1 = radar.load_update_state(pr, data_dir=dd)
+            self.assertEqual(st1["lastCheckedDate"], "2026-12-28")
+            self.assertEqual(st1["seenUrls"], ["u1", "u2"])
+            self.assertEqual(Path(p1), dd / "last-update.json")
+
+            (pr / "config" / "last-update.json").write_text(json.dumps({"lastCheckedDate": "2026-12-30"}), encoding="utf-8")
+            st2, p2 = radar.load_update_state(pr, data_dir=dd)
+            self.assertEqual(st2["lastCheckedDate"], "2026-12-30")
+            self.assertEqual(Path(p2), pr / "config" / "last-update.json")
+
+    def test_sp_harness_audit_checks_ceilings_tools_and_mcp(self) -> None:
+        audit = _load_script("sp_harness_audit_u", "_sp_harness_audit.py")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pr = root / "plugin"
+            cfg = root / "cfg"
+            (pr / "rules").mkdir(parents=True)
+            (pr / "skills" / "demo").mkdir(parents=True)
+            (pr / "agents").mkdir(parents=True)
+            (pr / "scripts").mkdir(parents=True)
+            cfg.mkdir(parents=True)
+
+            (pr / "rules" / "AGENTS.md").write_text("# Rules\n", encoding="utf-8")
+            (pr / "skills" / "demo" / "SKILL.md").write_text("---\nname: demo\ndescription: Short desc\n---\nBody\n", encoding="utf-8")
+            (pr / "agents" / "sp-cold-eyes.md").write_text("---\ntools: [read_file]\n---\n", encoding="utf-8")
+            (pr / "hooks.json").write_text(json.dumps({"hooks": {"PreToolUse": [{"command": "python3 sp-guard.py", "timeout": 10}]}}), encoding="utf-8")
+            (pr / "scripts" / "ok.py").write_text("x = 1\n", encoding="utf-8")
+            (cfg / "mcp_config.json").write_text(json.dumps({"mcpServers": {"srv": {"serverUrl": "https://x", "timeoutSeconds": 10, "eager": False}}}), encoding="utf-8")
+
+            res_ok = audit.run_harness_audit(pr, config_dir=cfg)
+            self.assertEqual(res_ok["failCount"], 0)
+            self.assertEqual(res_ok["warnCount"], 0)
+            self.assertEqual(res_ok["passCount"], 6)
+
+            (pr / "agents" / "sp-cold-eyes.md").write_text("---\ntools: [read_file, edit_file, bogus_tool]\n---\n", encoding="utf-8")
+            (pr / "hooks.json").write_text(json.dumps({"hooks": {"PreToolUse": [{"command": "BypassSandbox", "timeout": 45}]}}), encoding="utf-8")
+            (cfg / "mcp_config.json").write_text(json.dumps({"mcpServers": {"srv": {"url": "https://x", "eager": True}}}), encoding="utf-8")
+            (pr / "scripts" / "big.py").write_text("\n" * 805, encoding="utf-8")
+
+            res_bad = audit.run_harness_audit(pr, config_dir=cfg)
+            by_id = {c["id"]: c for c in res_bad["checks"]}
+            self.assertEqual(by_id["agents-tools-and-readonly"]["status"], "FAIL")
+            self.assertEqual(by_id["script-loc-budget"]["status"], "FAIL")
+            self.assertEqual(by_id["hooks-hygiene"]["status"], "WARN")
+            self.assertIn("BypassSandbox", by_id["hooks-hygiene"]["detail"])
+            self.assertEqual(by_id["mcp-hygiene"]["status"], "WARN")
+            self.assertIn("eager=true", by_id["mcp-hygiene"]["detail"])
+
+        live_audit = audit.run_harness_audit(PLUGIN_ROOT, config_dir=Path("/nonexistent-cfg-dir-xyz"))
+        self.assertEqual(live_audit["failCount"], 0)
+
+    def test_sp_update_modes_mark_checked_and_sandbox_warning(self) -> None:
+        upd = _load_script("sp_update_v51", "sp-update.py")
+        bundled_cfg = PLUGIN_ROOT / "config" / "last-update.json"
+        bundled_before = bundled_cfg.read_text(encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            empty_brain = root / "empty_brain"
+            empty_brain.mkdir()
+            data_dir = root / "sp-data"
+
+            audit_proc = run_script(
+                "sp-update.py",
+                ["--mode", "audit", "--plugin-root", str(PLUGIN_ROOT), "--brain-dir", str(empty_brain)],
+            )
+            self.assertEqual(audit_proc.returncode, 0, audit_proc.stdout + audit_proc.stderr)
+            self.assertIn("> Warning: 0 transcripts visible under brain_dir", audit_proc.stdout)
+            self.assertIn("### Harness Audit (", audit_proc.stdout)
+            self.assertIn("0 FAIL)", audit_proc.stdout)
+            self.assertNotIn("## Antigravity & AI-Dev Radar", audit_proc.stdout)
+
+            radar_proc = run_script(
+                "sp-update.py",
+                [
+                    "--mode", "radar",
+                    "--plugin-root", str(PLUGIN_ROOT),
+                    "--data-dir", str(data_dir),
+                    "--since", "2026-12-01",
+                    "--mark-checked",
+                    "--json",
+                ],
+            )
+            self.assertEqual(radar_proc.returncode, 0, radar_proc.stdout + radar_proc.stderr)
+            payload = json.loads(radar_proc.stdout)
+            self.assertEqual(payload["mode"], "radar")
+            self.assertIsNone(payload["tokens"])
+            self.assertEqual(payload["releases"]["sinceDate"], "2026-12-01")
+            self.assertEqual(Path(payload["stateSavedTo"]), data_dir / "last-update.json")
+            self.assertTrue((data_dir / "last-update.json").is_file())
+            self.assertEqual(bundled_cfg.read_text(encoding="utf-8"), bundled_before)
+
+            with mock.patch("os.listdir", side_effect=PermissionError("sandbox blocked")):
+                rep = upd.collect_tokens_report(PLUGIN_ROOT, empty_brain, latest=5, repo="", with_tests=False)
+            self.assertIn("brain_dir unreadable in sandbox", rep["brainWarning"])
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                upd._print_markdown("tokens", rep, None)
+            self.assertIn("> Warning: brain_dir unreadable in sandbox", buf.getvalue())
+
+    def _make_skill_plugin(self, plugins_dir: Path, name: str, skill_count: int, disabled: bool = False) -> Path:
+        pdir = plugins_dir / name
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "plugin.json").write_text(json.dumps({"name": name, "disabled": disabled}), encoding="utf-8")
+        for i in range(skill_count):
+            sd = pdir / "skills" / f"skill-{i:02d}"
+            sd.mkdir(parents=True, exist_ok=True)
+            (sd / "SKILL.md").write_text(f"---\nname: skill-{i:02d}\ndescription: Demo\n---\n", encoding="utf-8")
+        return pdir
+
+    def test_session_start_skeleton_budget_fields_and_subagent_skip(self) -> None:
+        hooks = _load_script("sp_session_hooks_skel", "_sp_session_hooks.py")
+        self.assertEqual(hooks.DEFAULT_SESSION_LIMITS["heavyPluginSkillThreshold"], 8)
+        limits = dict(hooks.DEFAULT_SESSION_LIMITS)
+        hooks.merge_session_policy_limits({"heavyPluginSkillThreshold": 12}, limits)
+        self.assertEqual(limits["heavyPluginSkillThreshold"], 12)
+        for bad_val in (0, -3, False, True, "10"):
+            hooks.merge_session_policy_limits({"heavyPluginSkillThreshold": bad_val}, limits)
+            self.assertEqual(limits["heavyPluginSkillThreshold"], 12)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            plugins_dir = root / "plugins"
+            sp_dir = self._make_skill_plugin(plugins_dir, "spec-pipeline", 9)
+            self._make_skill_plugin(plugins_dir, "mega-kit", 10)
+            self._make_skill_plugin(plugins_dir, "small-kit", 7)
+            self._make_skill_plugin(plugins_dir, "off-kit", 12, disabled=True)
+
+            ws = root / "demo-app"
+            ws.mkdir()
+            subprocess.run(["git", "init", "-b", "feature-x", str(ws)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(ws), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(ws), "config", "user.name", "Test"], check=True)
+            (ws / "docs").mkdir()
+            (ws / "docs" / "PLAN.md").write_text(
+                "## Stage-1 [x] Done\n- `a.py`\n## Stage-2 [ ] Next\n- `b.py`\n## Stage-3 [ ] Last\n- `c.py`\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(ws), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(ws), "commit", "-m", "init"], check=True, capture_output=True)
+            (ws / "dirty.txt").write_text("changed\n", encoding="utf-8")
+
+            policy = {"limits": {**hooks.DEFAULT_SESSION_LIMITS, "enableMcpCheck": False, "updateReminderDays": 0}}
+            out = hooks.handle_session_start({"workspacePaths": [str(ws)]}, policy, sp_dir, False)
+            self.assertEqual(len(out["injectSteps"]), 1)
+            msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertLessEqual(len(msg.encode("utf-8")), 600)
+            self.assertIn("repo=demo-app", msg)
+            self.assertIn("branch=feature-x", msg)
+            self.assertIn("dirty=1", msg)
+            self.assertIn("pending=2", msg)
+            self.assertIn("mega-kit", msg)
+            self.assertIn(".agents/plugins.json", msg)
+            self.assertNotIn("spec-pipeline", msg)
+            self.assertNotIn("small-kit", msg)
+            self.assertNotIn("off-kit", msg)
+
+            # Subagent/worker emits {}
+            self.assertEqual(hooks.handle_session_start({"workspacePaths": [str(ws)]}, policy, sp_dir, True), {})
+
+            # F-10: root PLAN.md fallback when docs/PLAN.md is absent
+            root_plan_ws = root / "root-plan-app"
+            root_plan_ws.mkdir()
+            (root_plan_ws / "PLAN.md").write_text("## Stage-1 [ ] Solo\n- `x.py`\n", encoding="utf-8")
+            rp_out = hooks.handle_session_start({"workspacePaths": [str(root_plan_ws)]}, policy, sp_dir, False)
+            self.assertIn("pending=1", rp_out["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+            # Truncation guard keeps skeleton strictly <= 600 B even with dozens of heavy plugins
+            for idx in range(30):
+                self._make_skill_plugin(plugins_dir, f"very-long-global-plugin-name-{idx:02d}", 10)
+            big_out = hooks.handle_session_start({"workspacePaths": [str(ws)]}, policy, sp_dir, False)
+            big_msg = big_out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertLessEqual(len(big_msg.encode("utf-8")), 600)
+            self.assertIn(".agents/plugins.json", big_msg)
+
+        loc = len((PLUGIN_ROOT / "scripts" / "_sp_session_hooks.py").read_text(encoding="utf-8").splitlines())
+        self.assertLessEqual(loc, 785)
+
+    def test_heavy_unused_plugins_audit_and_preflight(self) -> None:
+        audit = _load_script("sp_harness_audit_hp", "_sp_harness_audit.py")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            plugins_dir = root / "plugins"
+            sp_dir = self._make_skill_plugin(plugins_dir, "spec-pipeline", 9)
+            (sp_dir / "rules").mkdir()
+            (sp_dir / "rules" / "AGENTS.md").write_text("# Rules\n", encoding="utf-8")
+            self._make_skill_plugin(plugins_dir, "cloudflare", 10)
+            self._make_skill_plugin(plugins_dir, "small-kit", 7)
+            self._make_skill_plugin(plugins_dir, "disabled-heavy", 12, disabled=True)
+
+            ws = root / "repo"
+            ws.mkdir()
+            (ws / "AGENTS.md").write_text("# Agents\nGate-Fast: `true`\nGate-Full: `true`\n", encoding="utf-8")
+
+            # Unused 10-skill cloudflare triggers WARN in audit and preflight
+            found = audit.detect_unused_heavy_plugins(ws, sp_dir, threshold=8)
+            self.assertEqual([h["plugin"] for h in found], ["cloudflare"])
+            res_warn = audit.run_harness_audit(sp_dir, config_dir=root / "no-cfg", workspace_root=ws)
+            by_id = {c["id"]: c for c in res_warn["checks"]}
+            self.assertEqual(by_id["heavy-unused-plugins"]["status"], "WARN")
+            self.assertIn("cloudflare", by_id["heavy-unused-plugins"]["detail"])
+            self.assertIn(".agents/plugins.json", by_id["heavy-unused-plugins"]["detail"])
+
+            pf_warn = run_script("sp-preflight.py", [str(ws), "--plugin-root", str(sp_dir), "--strict"])
+            self.assertEqual(pf_warn.returncode, 1, pf_warn.stdout + pf_warn.stderr)
+            self.assertIn("sp-preflight: WARN", pf_warn.stdout)
+            self.assertIn("cloudflare", pf_warn.stdout)
+            self.assertIn(".agents/plugins.json", pf_warn.stdout)
+
+            pf_json = run_script("sp-preflight.py", [str(ws), "--plugin-root", str(sp_dir), "--json"])
+            report = json.loads(pf_json.stdout)
+            self.assertEqual([h["plugin"] for h in report["heavyPlugins"]], ["cloudflare"])
+
+            # Marker file wrangler.toml clears the warning
+            (ws / "wrangler.toml").write_text("name = 'demo'\n", encoding="utf-8")
+            self.assertEqual(audit.detect_unused_heavy_plugins(ws, sp_dir, threshold=8), [])
+            res_marker = audit.run_harness_audit(sp_dir, config_dir=root / "no-cfg", workspace_root=ws)
+            self.assertEqual({c["id"]: c for c in res_marker["checks"]}["heavy-unused-plugins"]["status"], "PASS")
+            pf_ok = run_script("sp-preflight.py", [str(ws), "--plugin-root", str(sp_dir), "--strict"])
+            self.assertEqual(pf_ok.returncode, 0, pf_ok.stdout + pf_ok.stderr)
+            self.assertIn("sp-preflight: READY", pf_ok.stdout)
+
+            # Removing marker and excluding via .agents/plugins.json also clears the warning
+            (ws / "wrangler.toml").unlink()
+            (ws / ".agents").mkdir()
+            (ws / ".agents" / "plugins.json").write_text(json.dumps({"exclude": ["cloudflare"]}), encoding="utf-8")
+            self.assertEqual(audit.detect_unused_heavy_plugins(ws, sp_dir, threshold=8), [])
+            pf_exc = run_script("sp-preflight.py", [str(ws), "--plugin-root", str(sp_dir), "--strict"])
+            self.assertEqual(pf_exc.returncode, 0, pf_exc.stdout + pf_exc.stderr)
+
+    def test_workspace_rules_audit_valid_malformed_and_oversized(self) -> None:
+        audit = _load_script("sp_harness_audit_wr", "_sp_harness_audit.py")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pr = root / "plugins" / "spec-pipeline"
+            (pr / "rules").mkdir(parents=True)
+            (pr / "rules" / "AGENTS.md").write_text("# Rules\n", encoding="utf-8")
+            ws = root / "ws"
+            ws.mkdir()
+
+            # No .agents/rules/ -> PASS
+            res_none = audit.run_harness_audit(pr, config_dir=root / "no-cfg", workspace_root=ws)
+            self.assertEqual({c["id"]: c for c in res_none["checks"]}["workspace-rules"]["status"], "PASS")
+
+            rules_dir = ws / ".agents" / "rules"
+            rules_dir.mkdir(parents=True)
+            (rules_dir / "py.md").write_text("---\nglobs: \"**/*.py\"\n---\nUse type hints.\n", encoding="utf-8")
+            (rules_dir / "ts.md").write_text("---\nglobs:\n  - \"src/**/*.ts\"\n---\nStrict TS.\n", encoding="utf-8")
+            (rules_dir / "review.md").write_text("---\ntrigger: model_decision\ndescription: Review guide\n---\nCheck edge cases.\n", encoding="utf-8")
+            res_ok = audit.run_harness_audit(pr, config_dir=root / "no-cfg", workspace_root=ws)
+            self.assertEqual({c["id"]: c for c in res_ok["checks"]}["workspace-rules"]["status"], "PASS")
+
+            # Malformed frontmatter -> WARN naming file
+            (rules_dir / "broken.md").write_text("---\nglobs: \"*.js\"\nunclosed frontmatter\n", encoding="utf-8")
+            res_bad_fm = audit.run_harness_audit(pr, config_dir=root / "no-cfg", workspace_root=ws)
+            chk_fm = {c["id"]: c for c in res_bad_fm["checks"]}["workspace-rules"]
+            self.assertIn(chk_fm["status"], ("WARN", "FAIL"))
+            self.assertIn("broken.md", chk_fm["detail"])
+
+            # Missing globs / trigger: model_decision -> WARN naming file
+            (rules_dir / "broken.md").unlink()
+            (rules_dir / "unscoped.md").write_text("---\ndescription: Always on\n---\nOops.\n", encoding="utf-8")
+            res_unscoped = audit.run_harness_audit(pr, config_dir=root / "no-cfg", workspace_root=ws)
+            chk_un = {c["id"]: c for c in res_unscoped["checks"]}["workspace-rules"]
+            self.assertIn(chk_un["status"], ("WARN", "FAIL"))
+            self.assertIn("unscoped.md", chk_un["detail"])
+
+            # Oversized (> 24000 B) -> FAIL naming file
+            (rules_dir / "unscoped.md").unlink()
+            (rules_dir / "huge.md").write_text("---\ntrigger: model_decision\n---\n" + ("x" * 24050), encoding="utf-8")
+            res_big = audit.run_harness_audit(pr, config_dir=root / "no-cfg", workspace_root=ws)
+            chk_big = {c["id"]: c for c in res_big["checks"]}["workspace-rules"]
+            self.assertEqual(chk_big["status"], "FAIL")
+            self.assertIn("huge.md", chk_big["detail"])
+
+    def test_sp_update_eval_history_deltas_and_out_file_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pr = root / "plugin"
+            (pr / "config").mkdir(parents=True)
+            (pr / "benchmarks").mkdir(parents=True)
+            (pr / "benchmarks" / "compare_sessions.py").write_text(
+                (PLUGIN_ROOT / "benchmarks" / "compare_sessions.py").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            (pr / "plugin.json").write_text(json.dumps({"name": "spec-pipeline", "version": "5.2.0"}), encoding="utf-8")
+            bundled_path = pr / "config" / "last-update.json"
+            bundled_raw = json.dumps({"lastCheckedDate": "2026-12-20", "pluginVersion": "5.0.0"})
+            bundled_path.write_text(bundled_raw, encoding="utf-8")
+            (pr / "config" / "update-sources.json").write_text(json.dumps({"sources": []}), encoding="utf-8")
+
+            brain = root / "brain"
+            self._write_transcript(
+                brain / "s1" / ".system_generated" / "logs" / "transcript.jsonl",
+                [
+                    {"type": "USER_INPUT", "content": "<USER_REQUEST>/sp-build Stage-1</USER_REQUEST>"},
+                    {"type": "PLANNER_RESPONSE", "input_tokens": 10000, "cache_read_tokens": 0, "output_tokens": 100, "model": "m1"},
+                    {"type": "PLANNER_RESPONSE", "input_tokens": 40000, "cache_read_tokens": 0, "output_tokens": 100, "model": "m2"},
+                ],
+            )
+            dd = root / "sp-data"
+
+            p1 = run_script("sp-update.py", ["--mode", "eval", "--plugin-root", str(pr), "--brain-dir", str(brain), "--data-dir", str(dd)])
+            self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
+            self.assertIn("## Eval Telemetry Snapshot", p1.stdout)
+            self.assertIn("| tokens/task |", p1.stdout)
+            self.assertIn("| Cold% |", p1.stdout)
+            self.assertIn("| msC% |", p1.stdout)
+            self.assertIn("| avgTurns |", p1.stdout)
+            self.assertIn("| retries |", p1.stdout)
+
+            # Add a retry session before second run so delta changes
+            self._write_transcript(
+                brain / "s2" / ".system_generated" / "logs" / "transcript.jsonl",
+                [
+                    {"type": "USER_INPUT", "content": "Fix deterministic verification failure after `Stage-1`"},
+                    {"type": "PLANNER_RESPONSE", "input_tokens": 10000, "cache_read_tokens": 0, "output_tokens": 50, "model": "m1"},
+                ],
+            )
+            p2 = run_script("sp-update.py", ["--mode", "eval", "--plugin-root", str(pr), "--brain-dir", str(brain), "--data-dir", str(dd)])
+            self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+            self.assertIn("entries=2", p2.stdout)
+            self.assertIn("+1", p2.stdout)
+
+            hist_path = dd / "eval-history.jsonl"
+            lines = [ln for ln in hist_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 2)
+            required_keys = {"timestamp", "pluginVersion", "sessions", "tokensPerTask", "coldPct", "msCPct", "avgTurns", "retries"}
+            row1, row2 = json.loads(lines[0]), json.loads(lines[1])
+            self.assertTrue(required_keys.issubset(row1.keys()))
+            self.assertEqual(row1["pluginVersion"], "5.2.0")
+            self.assertEqual(row1["sessions"], 1)
+            self.assertEqual(row1["retries"], 0)
+            self.assertEqual(row2["sessions"], 2)
+            self.assertEqual(row2["retries"], 1)
+            # config/last-update.json untouched
+            self.assertEqual(bundled_path.read_text(encoding="utf-8"), bundled_raw)
+
+            # SEC-001: --out-file inside plugin root rejected
+            bad_out = run_script("sp-update.py", ["--mode", "radar", "--plugin-root", str(pr), "--data-dir", str(dd), "--out-file", str(pr / "radar-bad.md")])
+            self.assertNotEqual(bad_out.returncode, 0)
+            self.assertFalse((pr / "radar-bad.md").exists())
+
+            # --out-file outside plugin root succeeds
+            good_out_path = dd / "radar-latest.md"
+            good_out = run_script("sp-update.py", ["--mode", "radar", "--plugin-root", str(pr), "--data-dir", str(dd), "--out-file", str(good_out_path)])
+            self.assertEqual(good_out.returncode, 0, good_out.stdout + good_out.stderr)
+            self.assertTrue(good_out_path.is_file())
+            self.assertIn("## Antigravity & AI-Dev Radar", good_out_path.read_text(encoding="utf-8"))
+
+    def test_sp_update_live_model_drift_check_unreachable_and_csrf_scrub(self) -> None:
+        import errno
+        import http.client
+        import http.server
+        import socket
+        import threading
+
+        secret = "csrf-secret-value-987654"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pr = root / "plugin"
+            (pr / "config").mkdir(parents=True)
+            (pr / "rules").mkdir(parents=True)
+            (pr / "skills" / "demo").mkdir(parents=True)
+            (pr / "benchmarks").mkdir(parents=True)
+            (pr / "scripts").mkdir(parents=True)
+            (pr / "plugin.json").write_text(json.dumps({"name": "spec-pipeline", "version": "5.3.0"}), encoding="utf-8")
+            (pr / "rules" / "AGENTS.md").write_text("# Rules\n", encoding="utf-8")
+            (pr / "skills" / "demo" / "SKILL.md").write_text("---\nname: demo\ndescription: Short\n---\nBody\n", encoding="utf-8")
+            (pr / "scripts" / "ok.py").write_text("x = 1\n", encoding="utf-8")
+            (pr / "config" / "last-update.json").write_text(json.dumps({"lastCheckedDate": "2026-12-20", "pluginVersion": "5.3.0"}), encoding="utf-8")
+            (pr / "config" / "update-sources.json").write_text(json.dumps({"sources": []}), encoding="utf-8")
+            (pr / "benchmarks" / "compare_sessions.py").write_text(
+                (PLUGIN_ROOT / "benchmarks" / "compare_sessions.py").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            policy = {
+                "schema": "spec-pipeline-guard-policy",
+                "limits": {
+                    "models": {
+                        "worker": "Gemini Helium (High)",
+                        "retry": "Gemini Neon (High)",
+                        "sync": "Gemini Helium (Medium)",
+                        "handoff": "Orchestrator (Neon)",
+                    },
+                    "modelRegistry": {
+                        "validDisplayNames": [
+                            "Gemini Helium (High)",
+                            "Gemini Helium (Medium)",
+                            "Gemini Neon (High)",
+                            "Orchestrator (Neon)",
+                        ],
+                        "handoffSlugMap": {
+                            "Gemini Helium (High)": "gemini-helium-high",
+                            "Gemini Helium (Medium)": "gemini-helium-medium",
+                            "Gemini Neon (High)": "gemini-neon-high",
+                            "Orchestrator (Neon)": "orchestrator-neon",
+                        },
+                    },
+                },
+            }
+            (pr / "config" / "guard-policy.json").write_text(json.dumps(policy), encoding="utf-8")
+            empty_brain = root / "empty-brain"
+            empty_brain.mkdir()
+            dd = root / "sp-data"
+
+            recorded: list[dict] = []
+            resp_holder = {
+                "code": 400,
+                "body": {
+                    "code": "invalid_argument",
+                    "message": f"unknown model (tok={secret}); available models: gemini-helium-high, gemini-neon-high, gemini-brand-new",
+                },
+            }
+
+            class Handler(http.server.BaseHTTPRequestHandler):
+                def do_POST(self) -> None:  # noqa: N802
+                    length = int(self.headers.get("Content-Length") or 0)
+                    raw = self.rfile.read(length).decode("utf-8", errors="replace")
+                    recorded.append({
+                        "path": self.path,
+                        "proto": self.headers.get("Connect-Protocol-Version"),
+                        "csrf": self.headers.get("x-antigravity-csrf-token"),
+                        "body": json.loads(raw) if raw else {},
+                    })
+                    payload = json.dumps(resp_holder["body"]).encode("utf-8")
+                    self.send_response(int(resp_holder["code"]))
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+
+                def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                    return
+
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            port = srv.server_address[1]
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                addr = f"127.0.0.1:{port}"
+                env = {"ANTIGRAVITY_CSRF_TOKEN": secret, "ANTIGRAVITY_LS_ADDRESS": ""}
+                loopback_blocked = False
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=1):
+                        pass
+                except OSError as exc:
+                    if exc.errno in (errno.EPERM, errno.EACCES):
+                        loopback_blocked = True
+
+                upd_mod = _load_script("sp_update_live_models_int", "sp-update.py")
+
+                def _invoke_update(args: list[str], env_map: dict[str, str]) -> subprocess.CompletedProcess[str]:
+                    if not loopback_blocked:
+                        return run_script("sp-update.py", args, env=env_map)
+
+                    def _socketpair_connect(conn: http.client.HTTPConnection) -> None:
+                        client_sock, server_sock = socket.socketpair()
+                        conn.sock = client_sock
+                        threading.Thread(
+                            target=srv.process_request,
+                            args=(server_sock, ("127.0.0.1", 0)),
+                            daemon=True,
+                        ).start()
+
+                    out_buf, err_buf = io.StringIO(), io.StringIO()
+                    with (
+                        mock.patch.dict(os.environ, env_map, clear=False),
+                        mock.patch.object(http.client.HTTPConnection, "connect", _socketpair_connect),
+                        contextlib.redirect_stdout(out_buf),
+                        contextlib.redirect_stderr(err_buf),
+                    ):
+                        rc = upd_mod.main(args)
+                    return subprocess.CompletedProcess(["sp-update.py", *args], rc, out_buf.getvalue(), err_buf.getvalue())
+
+                p_drift = _invoke_update(
+                    ["--check-models", "--json", "--plugin-root", str(pr), "--data-dir", str(dd), "--ls-address", addr],
+                    env,
+                )
+                self.assertEqual(p_drift.returncode, 0, p_drift.stdout + p_drift.stderr)
+                self.assertNotIn(secret, p_drift.stdout)
+                self.assertNotIn(secret, p_drift.stderr)
+                self.assertTrue(recorded)
+                self.assertEqual(recorded[-1]["path"], "/product.v1.ConversationService/CreateConversation")
+                self.assertEqual(recorded[-1]["proto"], "1")
+                self.assertEqual(recorded[-1]["csrf"], secret)
+                self.assertEqual(recorded[-1]["body"].get("model"), "__sp_invalid_model_probe__")
+
+                data = json.loads(p_drift.stdout)
+                mc = data["modelCheck"]
+                self.assertTrue(mc["reachable"])
+                self.assertTrue(mc["drift"])
+                self.assertEqual(mc["status"], "FAIL")
+                stale_models = " ".join(mc["staleModels"])
+                self.assertIn("handoff=Orchestrator (Neon)", stale_models)
+                self.assertIn("sync=Gemini Helium (Medium)", stale_models)
+                stale_reg = " ".join(mc["staleRegistry"])
+                self.assertIn("Orchestrator (Neon)", stale_reg)
+                self.assertIn("orchestrator-neon", stale_reg)
+                self.assertEqual(mc["missingFromRegistry"], ["gemini-brand-new"])
+
+                # --mode audit includes live model drift check without breaking harness audit pass count
+                p_audit = _invoke_update(
+                    ["--mode", "audit", "--plugin-root", str(pr), "--brain-dir", str(empty_brain), "--data-dir", str(dd), "--ls-address", addr],
+                    env,
+                )
+                self.assertEqual(p_audit.returncode, 0, p_audit.stdout + p_audit.stderr)
+                self.assertIn("## Live Model Drift Check", p_audit.stdout)
+                self.assertIn("handoff=Orchestrator (Neon)", p_audit.stdout)
+                self.assertIn("### Harness Audit (", p_audit.stdout)
+                self.assertIn("0 FAIL)", p_audit.stdout)
+                self.assertNotIn(secret, p_audit.stdout)
+                self.assertNotIn(secret, p_audit.stderr)
+
+                # Clean match when all configured slugs are returned
+                resp_holder["body"] = {
+                    "code": "invalid_argument",
+                    "message": "unknown model; available models: gemini-helium-high, gemini-helium-medium, gemini-neon-high, orchestrator-neon",
+                }
+                p_clean = _invoke_update(
+                    ["--check-models", "--json", "--plugin-root", str(pr), "--data-dir", str(dd), "--ls-address", addr],
+                    env,
+                )
+                self.assertEqual(p_clean.returncode, 0, p_clean.stdout + p_clean.stderr)
+                mc_clean = json.loads(p_clean.stdout)["modelCheck"]
+                self.assertEqual(mc_clean["status"], "PASS")
+                self.assertFalse(mc_clean["drift"])
+                self.assertEqual(mc_clean["staleModels"], [])
+                self.assertEqual(mc_clean["staleRegistry"], [])
+                self.assertEqual(mc_clean["missingFromRegistry"], [])
+
+                # Unset ANTIGRAVITY_LS_ADDRESS skips cleanly
+                p_unset = run_script(
+                    "sp-update.py",
+                    ["--check-models", "--json", "--plugin-root", str(pr), "--data-dir", str(dd)],
+                    env=env,
+                )
+                self.assertEqual(p_unset.returncode, 0, p_unset.stdout + p_unset.stderr)
+                mc_unset = json.loads(p_unset.stdout)["modelCheck"]
+                self.assertEqual(mc_unset["status"], "SKIP")
+                self.assertFalse(mc_unset["reachable"])
+                self.assertNotIn(secret, p_unset.stdout + p_unset.stderr)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                thread.join(timeout=3)
+
+            # Unbound loopback port skips cleanly
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.bind(("127.0.0.1", 0))
+                dead_port = sock.getsockname()[1]
+            p_dead = run_script(
+                "sp-update.py",
+                ["--check-models", "--json", "--plugin-root", str(pr), "--data-dir", str(dd), "--ls-address", f"127.0.0.1:{dead_port}"],
+                env={"ANTIGRAVITY_CSRF_TOKEN": secret, "ANTIGRAVITY_LS_ADDRESS": ""},
+            )
+            self.assertEqual(p_dead.returncode, 0, p_dead.stdout + p_dead.stderr)
+            mc_dead = json.loads(p_dead.stdout)["modelCheck"]
+            self.assertEqual(mc_dead["status"], "SKIP")
+            self.assertFalse(mc_dead["reachable"])
+            self.assertNotIn(secret, p_dead.stdout + p_dead.stderr)
+
+    def test_live_models_trailing_error_id_and_real_policy_slugs(self) -> None:
+        import urllib.error
+
+        audit = _load_script("sp_harness_audit_errid", "_sp_harness_audit.py")
+        cases = [
+            (
+                "unknown model; available models: gemini-helium-high, gemini-helium-tiered-high (error ID: 130a7d829e8645de8734ab4e28a27b8d)",
+                ["gemini-helium-high", "gemini-helium-tiered-high"],
+            ),
+            (
+                "available models: gemini-4-neon-high, gemini-helium-tiered-high (error ID: abc).",
+                ["gemini-4-neon-high", "gemini-helium-tiered-high"],
+            ),
+            (
+                "available models: gemini-4-neon-high, gemini-helium-tiered-high (request ID: req-1)",
+                ["gemini-4-neon-high", "gemini-helium-tiered-high"],
+            ),
+            (
+                "available models: gemini-4-neon-high, gemini-helium-tiered-high [error ID: brk-1]",
+                ["gemini-4-neon-high", "gemini-helium-tiered-high"],
+            ),
+            (
+                "available models: gemini-4-neon-high, gemini-helium-tiered-high; error ID: semi-1",
+                ["gemini-4-neon-high", "gemini-helium-tiered-high"],
+            ),
+            (
+                "available models: gemini-4-neon-high, gemini-helium-tiered-high (error ID: a, trace ID: b)",
+                ["gemini-4-neon-high", "gemini-helium-tiered-high"],
+            ),
+            (
+                "available models: Gemini Helium (High), Gemini Neon (High) (error ID: xyz-9)",
+                ["Gemini Helium (High)", "Gemini Neon (High)"],
+            ),
+        ]
+        for raw, expected in cases:
+            self.assertEqual(audit._extract_available_models(raw), expected, raw)
+
+        live_slugs = [
+            "claude-opus-5-5-high",
+            "claude-opus-5-5-low",
+            "claude-opus-5-5-medium",
+            "claude-sonnet-5-5-high",
+            "claude-sonnet-5-5-low",
+            "claude-sonnet-5-5-medium",
+            "gemini-3.5-flash-lite",
+            "gemini-3.8-flash-tiered",
+            "gemini-4-carbon-high",
+            "gemini-4-carbon-low",
+            "gemini-4-carbon-medium",
+            "gemini-4-hydrogen-high",
+            "gemini-4-hydrogen-low",
+            "gemini-4-hydrogen-medium",
+            "gemini-4-hydrogen-tiered-high",
+            "gemini-4-hydrogen-tiered-xhigh",
+            "gemini-4-hydrogen-xhigh",
+            "gemini-4-neon-high",
+            "gemini-4-neon-low",
+            "gemini-4-neon-medium",
+            "gemini-4-neon-xhigh",
+            "gemini-helium-high",
+            "gemini-helium-low",
+            "gemini-helium-medium",
+            "gemini-helium-tiered-high",
+        ]
+        body = json.dumps({
+            "code": "invalid_argument",
+            "message": f"unknown model; available models: {', '.join(live_slugs)} (error ID: 130a7d829e8645de8734ab4e28a27b8d)",
+        }).encode("utf-8")
+
+        class _ErrOpener:
+            def open(self, *_a, **_kw):
+                raise urllib.error.HTTPError(
+                    "http://127.0.0.1:9/product.v1.ConversationService/CreateConversation",
+                    400,
+                    "Bad Request",
+                    None,  # type: ignore[arg-type]
+                    io.BytesIO(body),
+                )
+
+        with tempfile.TemporaryDirectory() as td, mock.patch("urllib.request.build_opener", return_value=_ErrOpener()):
+            mc = audit.check_live_models(PLUGIN_ROOT, data_dir=Path(td), ls_address="127.0.0.1:9", csrf_token="tok")
+
+        self.assertTrue(mc["reachable"])
+        self.assertEqual(mc["staleModels"], [])
+        self.assertEqual(mc["staleRegistry"], [])
+        self.assertEqual(mc["status"], "WARN")
+        self.assertIn("gemini-helium-tiered-high", mc["availableModels"])
+        self.assertNotIn("gemini-helium-tiered-high", mc["missingFromRegistry"])
+        for field in ("availableModels", "missingFromRegistry"):
+            for item in mc[field]:
+                self.assertNotIn("error ID", item)
+
+    def test_sp_update_guard_state_pruning_and_readonly_portfolio(self) -> None:
+        import time
+
+        audit = _load_script("sp_harness_audit_s4", "_sp_harness_audit.py")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pr = root / "plugin"
+            (pr / "config").mkdir(parents=True)
+            (pr / "rules").mkdir(parents=True)
+            (pr / "skills" / "demo").mkdir(parents=True)
+            (pr / "benchmarks").mkdir(parents=True)
+            (pr / "plugin.json").write_text(json.dumps({"name": "spec-pipeline", "version": "5.3.0"}), encoding="utf-8")
+            (pr / "rules" / "AGENTS.md").write_text("# Rules\n", encoding="utf-8")
+            (pr / "skills" / "demo" / "SKILL.md").write_text("---\nname: demo\ndescription: Short\n---\nBody\n", encoding="utf-8")
+            (pr / "benchmarks" / "compare_sessions.py").write_text(
+                (PLUGIN_ROOT / "benchmarks" / "compare_sessions.py").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            empty_brain = root / "empty-brain"
+            empty_brain.mkdir()
+
+            dd = root / "sp-data"
+            guard_dir = dd / "guard"
+            guard_dir.mkdir(parents=True)
+            now = time.time()
+            old_ts = now - (40 * 86400)
+            fresh_ts = now - (2 * 86400)
+            unrelated_ts = now - (45 * 86400)
+
+            old_files = [
+                dd / "guard-state-old.json",
+                dd / "guard-state-old.lock",
+                guard_dir / "conv-old.json",
+                guard_dir / "conv-old.lock",
+            ]
+            for p in old_files:
+                p.write_text("{}", encoding="utf-8")
+                os.utime(p, (old_ts, old_ts))
+
+            fresh_files = [
+                dd / "guard-state-fresh.json",
+                guard_dir / "conv-fresh.json",
+            ]
+            for p in fresh_files:
+                p.write_text("{}", encoding="utf-8")
+                os.utime(p, (fresh_ts, fresh_ts))
+
+            unrelated = dd / "last-update.json"
+            unrelated.write_text('{"lastCheckedDate": "2026-11-01"}', encoding="utf-8")
+            os.utime(unrelated, (unrelated_ts, unrelated_ts))
+
+            p_prune = run_script(
+                "sp-update.py",
+                ["--mode", "audit", "--plugin-root", str(pr), "--brain-dir", str(empty_brain), "--data-dir", str(dd), "--json"],
+                env={"ANTIGRAVITY_LS_ADDRESS": ""},
+            )
+            self.assertEqual(p_prune.returncode, 0, p_prune.stdout + p_prune.stderr)
+            pruned = json.loads(p_prune.stdout)["prunedGuardStates"]
+            self.assertEqual(pruned["deletedCount"], 4)
+            self.assertEqual(pruned["keptCount"], 2)
+            for p in old_files:
+                self.assertFalse(p.exists(), f"Expected old state deleted: {p}")
+            for p in fresh_files:
+                self.assertTrue(p.exists(), f"Expected fresh state kept: {p}")
+            self.assertTrue(unrelated.exists(), "Unrelated last-update.json must not be pruned")
+
+            # SEC-001: never prune inside plugin root
+            (pr / "guard-state-inside.json").write_text("{}", encoding="utf-8")
+            os.utime(pr / "guard-state-inside.json", (old_ts, old_ts))
+            refused = audit.prune_stale_guard_states(pr, pr)
+            self.assertEqual(refused["deletedCount"], 0)
+            self.assertTrue(refused["skipped"])
+            self.assertTrue((pr / "guard-state-inside.json").exists())
+
+            # Read-only --portfolio across local repos
+            repos_root = root / "repos"
+            alpha = repos_root / "repo-alpha"
+            (alpha / "docs").mkdir(parents=True)
+            (alpha / "AGENTS.md").write_text(
+                "# Alpha\n- **Project-Code:** `ALPHA`\n- **Tracker-Deploy:** `manual-staging-prod`\n"
+                "- **Gate-Fast:** `pytest -q`\n- **Gate-Full:** `pytest`\n",
+                encoding="utf-8",
+            )
+            (alpha / "docs" / "PLAN.md").write_text(
+                "# Plan\n## Stage-1 [x] Done\n- a.py\n## Stage-2 [ ] Next\n- b.py\n",
+                encoding="utf-8",
+            )
+            beta = repos_root / "repo-beta"
+            beta.mkdir(parents=True)
+            (beta / "AGENTS.md").write_text(
+                "# Beta\n- **Project-Code:** bad-code\n- **Tracker-Deploy:** standard\n",
+                encoding="utf-8",
+            )
+
+            def _snapshot(base: Path) -> dict[str, bytes]:
+                return {
+                    fp.relative_to(base).as_posix(): fp.read_bytes()
+                    for fp in sorted(base.rglob("*"))
+                    if fp.is_file()
+                }
+
+            before = _snapshot(repos_root)
+            p_port_json = run_script("sp-update.py", ["--portfolio", "--portfolio-roots", str(repos_root), "--json"])
+            self.assertEqual(p_port_json.returncode, 0, p_port_json.stdout + p_port_json.stderr)
+            port = json.loads(p_port_json.stdout)["portfolio"]
+            self.assertEqual(port["repoCount"], 2)
+            by_name = {r["name"]: r for r in port["repos"]}
+            r_alpha = by_name["repo-alpha"]
+            self.assertEqual(r_alpha["projectCode"], "ALPHA")
+            self.assertEqual(r_alpha["projectCodeError"], "")
+            self.assertEqual(r_alpha["trackerDeploy"], "manual-staging-prod")
+            self.assertEqual(r_alpha["gates"]["fast"], ["pytest -q"])
+            self.assertEqual(r_alpha["gates"]["full"], ["pytest"])
+            self.assertEqual(
+                r_alpha["plan"],
+                {"exists": True, "path": "docs/PLAN.md", "done": 1, "pending": 1, "total": 2, "status": "in-progress"},
+            )
+            r_beta = by_name["repo-beta"]
+            self.assertEqual(r_beta["projectCode"], "")
+            self.assertTrue(r_beta["projectCodeError"])
+            self.assertEqual(r_beta["trackerDeploy"], "standard")
+            self.assertEqual(r_beta["plan"]["status"], "none")
+
+            p_port_md = run_script("sp-update.py", ["--portfolio", "--portfolio-roots", str(repos_root)])
+            self.assertEqual(p_port_md.returncode, 0, p_port_md.stdout + p_port_md.stderr)
+            self.assertIn("## Portfolio Status", p_port_md.stdout)
+            self.assertIn("ALPHA", p_port_md.stdout)
+            self.assertIn("manual-staging-prod", p_port_md.stdout)
+            self.assertIn("1/2", p_port_md.stdout)
+            self.assertIn("bad-code", p_port_md.stdout)
+
+            self.assertEqual(_snapshot(repos_root), before)
+
+    def test_radar_plugin_version_refresh_without_touching_bundled(self) -> None:
+        radar = _load_script("sp_radar_ver", "_sp_radar.py")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pr = root / "plugin"
+            (pr / "config").mkdir(parents=True)
+            (pr / "plugin.json").write_text(json.dumps({"name": "spec-pipeline", "version": "5.2.0"}), encoding="utf-8")
+            bundled_path = pr / "config" / "last-update.json"
+            bundled_raw = json.dumps({"lastCheckedDate": "2026-12-20", "pluginVersion": "5.0.0"})
+            bundled_path.write_text(bundled_raw, encoding="utf-8")
+            (pr / "config" / "update-sources.json").write_text(json.dumps({"sources": []}), encoding="utf-8")
+            dd = root / "sp-data"
+            dd.mkdir()
+            (dd / "last-update.json").write_text(json.dumps({"lastCheckedDate": "2026-12-25", "pluginVersion": "5.0.0"}), encoding="utf-8")
+
+            self.assertEqual(radar.resolve_plugin_version(pr), "5.2.0")
+            st, _ = radar.load_update_state(pr, data_dir=dd)
+            self.assertEqual(st["pluginVersion"], "5.2.0")
+
+            proc = run_script("sp-update.py", ["--mode", "radar", "--plugin-root", str(pr), "--data-dir", str(dd), "--mark-checked"])
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            saved = json.loads((dd / "last-update.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["pluginVersion"], "5.2.0")
+            self.assertEqual(bundled_path.read_text(encoding="utf-8"), bundled_raw)
+
+    def test_radar_sidecar_schema_and_readonly_permissions(self) -> None:
+        sidecar_path = PLUGIN_ROOT / "sidecars" / "sp-radar" / "sidecar.json"
+        self.assertTrue(sidecar_path.is_file(), "sidecars/sp-radar/sidecar.json missing")
+        raw = sidecar_path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        self.assertEqual(data.get("builtin"), "schedule")
+        self.assertEqual(data.get("restart_policy"), "always")
+        cfg = data.get("config") or {}
+        self.assertEqual(cfg.get("cron"), "0 9 * * 1")
+        cmd_tokens = cfg.get("command") or []
+        cmd_str = " ".join(cmd_tokens) if isinstance(cmd_tokens, list) else str(cmd_tokens)
+        self.assertIn("sp-update.py", cmd_str)
+        self.assertIn("--fetch", cmd_tokens)
+        self.assertIn("--mode radar --fetch", cmd_str)
+        self.assertIn("--out-file ${PLUGIN_DATA}/radar-latest.md", cmd_str)
+        self.assertNotIn("~/.gemini/config/plugins/spec-pipeline", raw)
+        perms = data.get("agent_permissions") or []
+        self.assertEqual(perms, [])
+        for p in perms:
+            p_str = str(p)
+            self.assertNotIn("write_file(", p_str)
+            self.assertNotIn("edit_file(", p_str)
+            self.assertNotIn("command(", p_str)
+
+    def test_session_start_unseen_radar_badge_and_helper_extraction(self) -> None:
+        radar = _load_script("sp_radar_badge", "_sp_radar.py")
+        hooks = _load_script("sp_session_hooks_badge", "_sp_session_hooks.py")
+        self.assertTrue(callable(getattr(radar, "build_update_reminder", None)))
+        self.assertTrue(callable(getattr(radar, "build_unseen_radar_badge", None)))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pr = root / "plugins" / "spec-pipeline"
+            (pr / "config").mkdir(parents=True)
+            bundled_path = pr / "config" / "last-update.json"
+            bundled_raw = json.dumps({"lastCheckedDate": "2026-12-20", "seenUrls": []})
+            bundled_path.write_text(bundled_raw, encoding="utf-8")
+            dd = root / "sp-data"
+            dd.mkdir()
+            ws = root / "ws"
+            ws.mkdir()
+
+            policy = {"limits": {"enableMcpCheck": False, "updateReminderDays": 0}}
+            before_files = sorted(str(p.relative_to(pr)) for p in pr.rglob("*"))
+
+            with mock.patch.dict(os.environ, {"PLUGIN_DATA": str(dd)}, clear=False):
+                # Missing radar-latest.md -> silent
+                self.assertEqual(radar.build_unseen_radar_badge(pr), "")
+                out_none = hooks.handle_session_start({"workspacePaths": [str(ws)]}, policy, pr, False)
+                self.assertNotIn("metadata", out_none["injectSteps"][0]["systemMessage"])
+
+                radar_md = "\n".join([
+                    "## Antigravity & AI-Dev Radar",
+                    "- Last checked: `2026-12-20`",
+                    "- Releases JSON: https://example.test/releases.json",
+                    "",
+                    "#### Feed A (2 new)",
+                    "- [2026-12-26] [Release One](https://example.test/r1) - first item",
+                    "- [2026-12-27] [Release Two](https://example.test/r2) - second item",
+                    "- [2026-12-26] [Release One Dup](https://example.test/r1) - duplicate url",
+                    "",
+                    "#### Broken Feed [ERROR]",
+                    "- URLError: failed fetching https://example.test/err - [Err Link](https://example.test/err-link)",
+                    "",
+                    "### Search-Only Sources",
+                    "- `s1` (Src): https://example.test/search | query: `test`",
+                    "- [Search Item](https://example.test/search-item)",
+                    "",
+                ])
+                (dd / "radar-latest.md").write_text(radar_md, encoding="utf-8")
+
+                # Unseen items -> main SessionStart emits zero-token user_markdown badge
+                out = hooks.handle_session_start({"workspacePaths": [str(ws)]}, policy, pr, False)
+                sm = out["injectSteps"][0]["systemMessage"]
+                self.assertLessEqual(len(sm["systemMessage"].encode("utf-8")), 600)
+                self.assertNotIn("radar-latest.md", sm["systemMessage"])
+                md = sm["metadata"]["user_markdown"]
+                self.assertIn("2 unseen items", md)
+                self.assertIn("radar-latest.md", md)
+                self.assertIn("/sp-update", md)
+
+                # Subagent/worker emits {}
+                self.assertEqual(hooks.handle_session_start({"workspacePaths": [str(ws)]}, policy, pr, True), {})
+
+                # Partially seen via seenUrls -> singular noun
+                (dd / "last-update.json").write_text(
+                    json.dumps({"lastCheckedDate": "2026-12-20", "seenUrls": ["https://example.test/r1"]}),
+                    encoding="utf-8",
+                )
+                badge_one = radar.build_unseen_radar_badge(pr)
+                self.assertIn("1 unseen item", badge_one)
+                self.assertNotIn("items", badge_one)
+
+                # All seen via seenUrls -> silent
+                (dd / "last-update.json").write_text(
+                    json.dumps({"lastCheckedDate": "2026-12-20", "seenUrls": ["https://example.test/r1", "https://example.test/r2"]}),
+                    encoding="utf-8",
+                )
+                self.assertEqual(radar.build_unseen_radar_badge(pr), "")
+                out_seen = hooks.handle_session_start({"workspacePaths": [str(ws)]}, policy, pr, False)
+                self.assertNotIn("metadata", out_seen["injectSteps"][0]["systemMessage"])
+
+                # All seen via newer lastCheckedDate -> silent
+                (dd / "last-update.json").write_text(
+                    json.dumps({"lastCheckedDate": "2026-12-28", "seenUrls": []}),
+                    encoding="utf-8",
+                )
+                self.assertEqual(radar.build_unseen_radar_badge(pr), "")
+                out_newer = hooks.handle_session_start({"workspacePaths": [str(ws)]}, policy, pr, False)
+                self.assertNotIn("metadata", out_newer["injectSteps"][0]["systemMessage"])
+
+                # Undated item shows until added to seenUrls
+                (dd / "radar-latest.md").write_text(
+                    "#### Feed U (1 new)\n- [Undated Note](https://example.test/u1) - info\n",
+                    encoding="utf-8",
+                )
+                (dd / "last-update.json").write_text(
+                    json.dumps({"lastCheckedDate": "2026-12-28", "seenUrls": []}),
+                    encoding="utf-8",
+                )
+                self.assertIn("1 unseen item", radar.build_unseen_radar_badge(pr))
+                (dd / "last-update.json").write_text(
+                    json.dumps({"lastCheckedDate": "2026-12-28", "seenUrls": ["https://example.test/u1"]}),
+                    encoding="utf-8",
+                )
+                self.assertEqual(radar.build_unseen_radar_badge(pr), "")
+
+            # SEC-001: plugin root never mutated
+            after_files = sorted(str(p.relative_to(pr)) for p in pr.rglob("*"))
+            self.assertEqual(before_files, after_files)
+            self.assertEqual(bundled_path.read_text(encoding="utf-8"), bundled_raw)
+
+        hooks_loc = len((PLUGIN_ROOT / "scripts" / "_sp_session_hooks.py").read_text(encoding="utf-8").splitlines())
+        self.assertLess(hooks_loc, 770)
+
+    def test_refactor_characterization_model_limits_plugin_meta_and_radar_items(self) -> None:
+        handoff = _load_script("sp_handoff_char", "sp-handoff.py")
+        audit = _load_script("sp_audit_char", "_sp_harness_audit.py")
+        hooks = _load_script("sp_hooks_char", "_sp_session_hooks.py")
+        radar = _load_script("sp_radar_char", "_sp_radar.py")
+
+        # F-05: HandoffError contract on malformed/non-dict limits.models in $PLUGIN_DATA
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            plugin_root = root / "plugins" / "spec-pipeline"
+            (plugin_root / "config").mkdir(parents=True)
+            (plugin_root / "config" / "guard-policy.json").write_text(
+                json.dumps({
+                    "limits": {
+                        "models": {"handoff": "Orchestrator (Neon)"},
+                        "modelRegistry": {
+                            "validDisplayNames": ["Orchestrator (Neon)"],
+                            "handoffSlugMap": {"Orchestrator (Neon)": "orchestrator-neon"},
+                        },
+                    }
+                }),
+                encoding="utf-8",
+            )
+            self.assertEqual(handoff.resolve_handoff_model(plugin_root), "orchestrator-neon")
+            for label, payload in (
+                ("bad_json", "{not-json"),
+                ("non_dict_limits", json.dumps({"limits": []})),
+                ("non_dict_models", json.dumps({"limits": {"models": "bad"}})),
+            ):
+                dd = root / label
+                dd.mkdir()
+                (dd / "guard-policy.json").write_text(payload, encoding="utf-8")
+                with self.assertRaises(handoff.HandoffError, msg=label) as ctx:
+                    handoff.resolve_handoff_model(plugin_root, data_dir=dd)
+                self.assertIn("limits.models", str(ctx.exception), label)
+
+            # F-06: sibling plugin metadata (valid name+disabled, missing plugin.json fallback, invalid JSON skip)
+            ws = root / "ws"
+            ws.mkdir()
+            def _mk_plugin(dirname: str, pj: str | None, skill_count: int = 8, with_mcp: bool = True) -> None:
+                pdir = root / "plugins" / dirname
+                for i in range(skill_count):
+                    sd = pdir / "skills" / f"s{i}"
+                    sd.mkdir(parents=True)
+                    (sd / "SKILL.md").write_text("---\ndescription: x\n---\n", encoding="utf-8")
+                if with_mcp:
+                    (pdir / "mcp_config.json").write_text('{"mcpServers":{}}', encoding="utf-8")
+                if pj is not None:
+                    (pdir / "plugin.json").write_text(pj, encoding="utf-8")
+
+            _mk_plugin("alpha-dir", json.dumps({"name": "Alpha", "disabled": True}))
+            _mk_plugin("beta-dir", None)
+            _mk_plugin("gamma-bad", "{broken")
+
+            heavy = audit.detect_unused_heavy_plugins(ws, plugin_root, threshold=8)
+            self.assertEqual([h["plugin"] for h in heavy], ["beta-dir"])
+            self.assertEqual(heavy[0]["name"], "beta-dir")
+
+            mcp_plugins = hooks._scan_installed_mcp_plugins(plugin_root.parent)
+            self.assertEqual(
+                mcp_plugins,
+                [
+                    {"dir": "alpha-dir", "name": "Alpha", "disabled": True},
+                    {"dir": "beta-dir", "name": "beta-dir", "disabled": False},
+                ],
+            )
+
+        # F-07: RSS and Atom parsers emit identical item dict schema
+        rss = (
+            "<rss><channel><item><title>R</title><link>https://example.com/r</link>"
+            "<pubDate>Mon, 28 Dec 2026 10:00:00 GMT</pubDate><description>Hello</description>"
+            "<category>ai</category></item></channel></rss>"
+        )
+        atom = (
+            '<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>A</title>'
+            '<link href="https://example.com/a" rel="alternate"/>'
+            '<updated>2026-12-28T10:00:00Z</updated><summary>World</summary>'
+            '<category term="dev"/></entry></feed>'
+        )
+        r_item = radar._parse_rss(rss)[0]
+        a_item = radar._parse_atom(atom)[0]
+        self.assertEqual(set(r_item.keys()), {"title", "url", "date", "summary", "_matchText"})
+        self.assertEqual(set(a_item.keys()), {"title", "url", "date", "summary", "_matchText"})
+        self.assertEqual(r_item["date"], "2026-12-28")
+        self.assertEqual(a_item["date"], "2026-12-28")
+        self.assertEqual(r_item["_matchText"], "R Hello ai")
+        self.assertEqual(a_item["_matchText"], "A World dev")
+
+
+class TestSpHandoff(unittest.TestCase):
+    def test_sp_handoff_create_archive_dry_run_and_security(self) -> None:
+        import errno
+        import http.client
+        import socket
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        calls: list[dict[str, object]] = []
+        state = {"archive_status": 200, "create_status": 200, "echo_token": False}
+        secret_token = "-".join(("mock", "csrf", "probe"))
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length).decode("utf-8")
+                body = json.loads(raw) if raw else {}
+                calls.append({
+                    "path": self.path,
+                    "content_type": self.headers.get("Content-Type"),
+                    "connect": self.headers.get("Connect-Protocol-Version"),
+                    "csrf": self.headers.get("x-antigravity-csrf-token"),
+                    "body": body,
+                })
+                if self.path == "/product.v1.ConversationService/CreateConversation":
+                    if state["create_status"] != 200:
+                        msg = f"forbidden token={secret_token}" if state["echo_token"] else "forbidden"
+                        self.send_response(state["create_status"])
+                        self.end_headers()
+                        self.wfile.write(msg.encode("utf-8"))
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"conversationId": "conv-new-123"}).encode("utf-8"))
+                    return
+                if self.path == "/product.v1.ConversationService/UpdateConversation":
+                    if state["archive_status"] != 200:
+                        self.send_response(state["archive_status"])
+                        self.end_headers()
+                        self.wfile.write(b"archive failed")
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            addr = f"127.0.0.1:{srv.server_address[1]}"
+            loopback_blocked = False
+            try:
+                with socket.create_connection(("127.0.0.1", srv.server_address[1]), timeout=1):
+                    pass
+            except OSError as exc:
+                if exc.errno in (errno.EPERM, errno.EACCES):
+                    loopback_blocked = True
+
+            handoff_mod = _load_script("sp_handoff_int", "sp-handoff.py")
+
+            def _invoke_http(args: list[str], env_map: dict[str, str]) -> subprocess.CompletedProcess[str]:
+                if not loopback_blocked:
+                    return run_script("sp-handoff.py", args, env=env_map)
+
+                def _socketpair_connect(conn: http.client.HTTPConnection) -> None:
+                    client_sock, server_sock = socket.socketpair()
+                    conn.sock = client_sock
+                    threading.Thread(
+                        target=srv.process_request,
+                        args=(server_sock, ("127.0.0.1", 0)),
+                        daemon=True,
+                    ).start()
+
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, env_map, clear=False),
+                    mock.patch.object(http.client.HTTPConnection, "connect", _socketpair_connect),
+                    contextlib.redirect_stdout(out_buf),
+                    contextlib.redirect_stderr(err_buf),
+                ):
+                    rc = handoff_mod.main(args)
+                return subprocess.CompletedProcess(["sp-handoff.py", *args], rc, out_buf.getvalue(), err_buf.getvalue())
+
+            with tempfile.TemporaryDirectory() as td:
+                prompt_file = Path(td) / "prompt.md"
+                prompt_file.write_text("Resume Stage-3 from scripts/sp-handoff.py:10", encoding="utf-8")
+                base_env = {
+                    "ANTIGRAVITY_LS_ADDRESS": addr,
+                    "ANTIGRAVITY_CSRF_TOKEN": secret_token,
+                    "ANTIGRAVITY_PROJECT_ID": "proj-abc",
+                    "ANTIGRAVITY_CONVERSATION_ID": "conv-old-001",
+                }
+
+                if loopback_blocked:
+                    sb = run_script("sp-handoff.py", ["--title", "SandboxProbe", "--prompt", "hi"], env=base_env)
+                    self.assertNotEqual(sb.returncode, 0)
+                    self.assertIn("BypassSandbox=true", sb.stderr)
+                    self.assertNotIn(secret_token, sb.stdout + sb.stderr)
+                    calls.clear()
+
+                # 1. Create + archive success with --prompt-file and --tag dedupe
+                p1 = _invoke_http(
+                    ["--title", "Next Wave", "--prompt-file", str(prompt_file), "--tag", "build", "--tag", "handoff", "--tag", "build", "--archive-source"],
+                    base_env,
+                )
+                self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
+                self.assertEqual(p1.stdout.strip(), "[Next Wave](conversation://conv-new-123)")
+                self.assertNotIn(secret_token, p1.stdout + p1.stderr)
+                self.assertEqual(len(calls), 2)
+                c_create, c_arch = calls[0], calls[1]
+                self.assertEqual(c_create["path"], "/product.v1.ConversationService/CreateConversation")
+                self.assertEqual(c_create["content_type"], "application/json")
+                self.assertEqual(c_create["connect"], "1")
+                self.assertEqual(c_create["csrf"], secret_token)
+                self.assertEqual(
+                    c_create["body"],
+                    {
+                        "title": "Next Wave",
+                        "model": "gemini-4-neon-high",
+                        "tags": ["build", "handoff"],
+                        "prompt": [{"text": "Resume Stage-3 from scripts/sp-handoff.py:10"}],
+                        "projectId": "proj-abc",
+                    },
+                )
+                self.assertEqual(c_arch["path"], "/product.v1.ConversationService/UpdateConversation")
+                self.assertEqual(c_arch["body"], {"conversationId": "conv-old-001", "annotations": {"archived": True}})
+
+                # 2. Archive partial failure -> exit 0 with clickable link + warning
+                calls.clear()
+                state["archive_status"] = 500
+                p2 = _invoke_http(
+                    ["--title", "Keep Link", "--prompt", "hi", "--archive-source"],
+                    base_env,
+                )
+                self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+                self.assertEqual(p2.stdout.strip(), "[Keep Link](conversation://conv-new-123)")
+                self.assertTrue(p2.stderr.strip())
+                self.assertNotIn(secret_token, p2.stdout + p2.stderr)
+
+                # 3. Dry-run never hits server and never leaks token
+                calls.clear()
+                p3 = run_script(
+                    "sp-handoff.py",
+                    ["--title", "Dry", "--prompt", "check", "--dry-run", "--json"],
+                    env=base_env,
+                )
+                self.assertEqual(p3.returncode, 0, p3.stdout + p3.stderr)
+                self.assertEqual(len(calls), 0)
+                self.assertNotIn(secret_token, p3.stdout + p3.stderr)
+                dry_obj = json.loads(p3.stdout)
+                self.assertTrue(dry_obj.get("dryRun"))
+                self.assertEqual(dry_obj["body"]["model"], "gemini-4-neon-high")
+
+                # 4. HTTP 403 -> non-zero, scrubbed token, BypassSandbox=true hint
+                state["create_status"] = 403
+                state["echo_token"] = True
+                p4 = _invoke_http(
+                    ["--title", "Blocked", "--prompt", "go"],
+                    base_env,
+                )
+                self.assertNotEqual(p4.returncode, 0)
+                self.assertIn("BypassSandbox=true", p4.stderr)
+                self.assertNotIn(secret_token, p4.stdout + p4.stderr)
+
+                # 5. Non-loopback ls_address rejection
+                calls.clear()
+                for bad_addr in ("192.168.1.5:8080", "http://127.0.0.1:8080", "localhost:8080/x", "localhost:70000", "localhost:8080 bad"):
+                    p5 = run_script(
+                        "sp-handoff.py",
+                        ["--title", "Bad", "--prompt", "go", "--ls-address", bad_addr],
+                        env=base_env,
+                    )
+                    self.assertNotEqual(p5.returncode, 0, f"Accepted invalid address: {bad_addr}")
+                self.assertEqual(len(calls), 0)
+
+                # 6. Missing env error
+                clean_env = {k: v for k, v in os.environ.items() if not k.startswith("ANTIGRAVITY_")}
+                p6 = subprocess.run(
+                    [sys.executable, "-B", str(SCRIPTS_DIR / "sp-handoff.py"), "--title", "NoEnv", "--prompt", "go"],
+                    capture_output=True, text=True, timeout=15, env=clean_env, check=False,
+                )
+                self.assertNotEqual(p6.returncode, 0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_sp_handoff_strict_model_config_and_narrowed_http_error_catch(self) -> None:
+        import urllib.error
+
+        handoff_src = (SCRIPTS_DIR / "sp-handoff.py").read_text(encoding="utf-8")
+        self.assertNotIn("except Exception:", handoff_src)
+        self.assertIn("except (OSError, ValueError):", handoff_src)
+
+        handoff_mod = _load_script("sp_handoff_strict_t", "sp-handoff.py")
+        secret_tok = "tok-super-secret-42"
+
+        class _BrokenReader:
+            def read(self) -> bytes:
+                raise OSError(f"read failed {secret_tok}")
+
+            def close(self) -> None:
+                return
+
+        class _FakeOpener:
+            def open(self, *_a, **_kw):
+                raise urllib.error.HTTPError("http://127.0.0.1:9/x", 500, "err", None, _BrokenReader())  # type: ignore[arg-type]
+
+        with mock.patch("urllib.request.build_opener", return_value=_FakeOpener()):
+            with self.assertRaises(handoff_mod.HandoffError) as ctx:
+                handoff_mod.post_connect_json(f"http://127.0.0.1:9/{secret_tok}", secret_tok, {})
+        self.assertIn("HTTP 500", str(ctx.exception))
+        self.assertNotIn(secret_tok, str(ctx.exception))
+
+        # 400-char HTTPError body preserves full text without 200-char truncation while scrubbing CSRF token
+        long_prefix = "A" * 180
+        long_tail = "Z" * 190
+        long_body = f"{long_prefix} tok={secret_tok} {long_tail} tail={secret_tok}"
+        self.assertGreater(len(long_body), 400)
+
+        class _LongBodyReader:
+            def read(self) -> bytes:
+                return long_body.encode("utf-8")
+
+            def close(self) -> None:
+                return
+
+        class _LongBodyOpener:
+            def open(self, *_a, **_kw):
+                raise urllib.error.HTTPError("http://127.0.0.1:9/x", 400, "bad", None, _LongBodyReader())  # type: ignore[arg-type]
+
+        with mock.patch("urllib.request.build_opener", return_value=_LongBodyOpener()):
+            with self.assertRaises(handoff_mod.HandoffError) as long_ctx:
+                handoff_mod.post_connect_json("http://127.0.0.1:9/x", secret_tok, {})
+        long_err = str(long_ctx.exception)
+        self.assertIn(long_prefix, long_err)
+        self.assertIn(long_tail, long_err)
+        self.assertIn("tok=[REDACTED]", long_err)
+        self.assertIn("tail=[REDACTED]", long_err)
+        self.assertNotIn(secret_tok, long_err)
+
+        # Strict limits.models & limits.modelRegistry fail-fast without silent pro/flash fallback
+        with tempfile.TemporaryDirectory() as td:
+            for label, override in (
+                ("empty", {"limits": {"models": {"handoff": "  "}}}),
+                ("legacy_pro", {"limits": {"models": {"handoff": "pro"}}}),
+                ("unknown", {"limits": {"models": {"handoff": "nope-model"}}}),
+                ("non_dict", {"limits": {"models": ["bad"]}}),
+                ("empty_names", {"limits": {"modelRegistry": {"validDisplayNames": []}}}),
+                ("empty_map", {"limits": {"modelRegistry": {"handoffSlugMap": {}}}}),
+                ("unmapped", {"limits": {"models": {"handoff": "Unmapped Display"}, "modelRegistry": {"validDisplayNames": ["Unmapped Display"], "handoffSlugMap": {"Other": "other-slug"}}}}),
+            ):
+                dd = Path(td) / label
+                dd.mkdir()
+                (dd / "guard-policy.json").write_text(json.dumps(override), encoding="utf-8")
+                err_buf = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, {"PLUGIN_ROOT": str(PLUGIN_ROOT), "PLUGIN_DATA": str(dd)}, clear=False),
+                    contextlib.redirect_stderr(err_buf),
+                ):
+                    rc = handoff_mod.main(["--title", "T", "--prompt", "hi", "--dry-run"])
+                self.assertEqual(rc, 1, label)
+                self.assertIn("limits.model", err_buf.getvalue(), label)
+
+            # Missing limits.modelRegistry in plugin_root fails fast
+            bare_root = Path(td) / "bare_root"
+            (bare_root / "config").mkdir(parents=True)
+            (bare_root / "config" / "guard-policy.json").write_text(
+                json.dumps({"limits": {"models": {"handoff": "Orchestrator (Neon)"}}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(handoff_mod.HandoffError) as miss_ctx:
+                handoff_mod.resolve_handoff_model(bare_root)
+            self.assertIn("limits.modelRegistry", str(miss_ctx.exception))
+
+            # Explicit override in $PLUGIN_DATA handoffSlugMap emits mapped custom slug
+            custom_dd = Path(td) / "custom_slug"
+            custom_dd.mkdir()
+            (custom_dd / "guard-policy.json").write_text(
+                json.dumps({"limits": {"modelRegistry": {"handoffSlugMap": {"Orchestrator (Neon)": "neon-orch-v2"}}}}),
+                encoding="utf-8",
+            )
+            out_buf = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"PLUGIN_ROOT": str(PLUGIN_ROOT), "PLUGIN_DATA": str(custom_dd)}, clear=False),
+                contextlib.redirect_stdout(out_buf),
+            ):
+                rc_custom = handoff_mod.main(["--title", "T", "--prompt", "hi", "--dry-run", "--json"])
+            self.assertEqual(rc_custom, 0)
+            self.assertEqual(json.loads(out_buf.getvalue())["body"]["model"], "neon-orch-v2")
+
+            # Explicit invalid --model fails fast
+            err_buf2 = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"PLUGIN_ROOT": str(PLUGIN_ROOT)}, clear=False),
+                contextlib.redirect_stderr(err_buf2),
+            ):
+                rc2 = handoff_mod.main(["--title", "T", "--prompt", "hi", "--model", "pro", "--dry-run"])
+            self.assertEqual(rc2, 1)
+            self.assertIn("limits.models", err_buf2.getvalue())
+
+
+class TestSpTrimAndPreToolOverwrite(unittest.TestCase):
+    def test_sp_trim_cli_bounds_exit_code_log_and_traversal_reject(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            log_dir = root / "scratch" / "cmd-logs"
+            noisy = root / "noisy.py"
+            noisy.write_text(
+                "import sys\n"
+                "for i in range(1, 301):\n"
+                "    print(f'line-{i:03d} ' + 'x' * 40)\n"
+                "print('stderr-marker', file=sys.stderr)\n"
+                "sys.exit(7)\n",
+                encoding="utf-8",
+            )
+            proc = run_script(
+                "sp-trim.py",
+                ["--log-dir", str(log_dir), "--max-lines", "80", "--max-bytes", "6144", "--", sys.executable, "-B", str(noisy)],
+            )
+            self.assertEqual(proc.returncode, 7)
+            out_lines = proc.stdout.splitlines()
+            self.assertLessEqual(len(out_lines), 80)
+            self.assertLessEqual(len(proc.stdout.encode("utf-8")), 6144)
+
+            logs = list(log_dir.glob("*.log"))
+            self.assertEqual(len(logs), 1)
+            log_path = logs[0]
+            self.assertIn(str(log_path), proc.stdout)
+            saved = log_path.read_text(encoding="utf-8")
+            self.assertIn("line-001", saved)
+            self.assertIn("line-300", saved)
+            self.assertIn("stderr-marker", saved)
+
+            # Traversal in --log-dir must be rejected without creating files or running command.
+            marker = root / "should_not_exist.txt"
+            bad_log_dir = str(log_dir / ".." / "escaped")
+            bad = run_script(
+                "sp-trim.py",
+                ["--log-dir", bad_log_dir, "--", sys.executable, "-c", f"open({str(marker)!r}, 'w').write('x')"],
+            )
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertFalse(marker.exists())
+            self.assertFalse((root / "scratch" / "escaped").exists())
+
+            # Crafted command token with .. must still resolve strictly inside resolved --log-dir.
+            (root / "sub").mkdir()
+            crafted_dir = root / "crafted_logs"
+            crafted_cmd = str(root / "sub" / ".." / "noisy.py")
+            crafted = run_script(
+                "sp-trim.py",
+                ["--log-dir", str(crafted_dir), "--", sys.executable, "-B", crafted_cmd],
+            )
+            self.assertEqual(crafted.returncode, 7)
+            crafted_logs = list(crafted_dir.glob("*.log"))
+            self.assertEqual(len(crafted_logs), 1)
+            self.assertEqual(crafted_logs[0].resolve().parent, crafted_dir.resolve())
+
+    def test_pre_tool_overwrite_rtk_trim_off_skips_and_wait_ms(self) -> None:
+        guard = _load_script("sp_guard_v52", "sp-guard.py")
+        trim_mod = _load_script("sp_trim_v52", "sp-trim.py")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            art_dir = root / "artifacts"
+            fake_bin = root / "bin"
+            fake_bin.mkdir(parents=True)
+            rtk_stub = fake_bin / "rtk"
+            rtk_stub.write_text("#!/bin/sh\necho rtk:$*\n", encoding="utf-8")
+            rtk_stub.chmod(0o755)
+
+            base_limits = {
+                "enableCliCompression": True,
+                "cliCompressionMode": "hybrid",
+                "autoSyncWaitMs": 10000,
+                "heavyPluginSkillThreshold": 8,
+            }
+
+            # 1. hybrid + rtk on PATH
+            with mock.patch("shutil.which", side_effect=lambda name: str(rtk_stub) if name == "rtk" else None):
+                ow_diff = trim_mod.build_pre_tool_overwrite({"CommandLine": "git diff --stat"}, base_limits, PLUGIN_ROOT, str(art_dir))
+                self.assertEqual(ow_diff.get("CommandLine"), "rtk git diff --stat")
+                self.assertEqual(ow_diff.get("WaitMsBeforeAsync"), 10000)
+
+                ow_unit = trim_mod.build_pre_tool_overwrite(
+                    {"CommandLine": "python3 -B -m unittest"}, base_limits, PLUGIN_ROOT, str(art_dir)
+                )
+                self.assertIn("sp-trim.py", ow_unit.get("CommandLine", ""))
+                self.assertIn(str(art_dir / "scratch" / "cmd-logs"), ow_unit.get("CommandLine", ""))
+                self.assertTrue(ow_unit.get("CommandLine", "").endswith("-- python3 -B -m unittest"))
+
+                # 2. trim mode overrides rtk even when rtk is on PATH
+                ow_trim_mode = trim_mod.build_pre_tool_overwrite(
+                    {"CommandLine": "git status"}, {**base_limits, "cliCompressionMode": "trim"}, PLUGIN_ROOT, str(art_dir)
+                )
+                self.assertIn("sp-trim.py", ow_trim_mode.get("CommandLine", ""))
+                self.assertNotIn("rtk ", ow_trim_mode.get("CommandLine", ""))
+
+            # 3. hybrid + no rtk on PATH -> falls back to sp-trim.py
+            with mock.patch("shutil.which", return_value=None):
+                ow_no_rtk = trim_mod.build_pre_tool_overwrite(
+                    {"CommandLine": "git status"}, base_limits, PLUGIN_ROOT, str(art_dir)
+                )
+                self.assertIn("sp-trim.py", ow_no_rtk.get("CommandLine", ""))
+                self.assertTrue(ow_no_rtk.get("CommandLine", "").endswith("-- git status"))
+
+            # 4. off mode and enableCliCompression=false omit CommandLine
+            for disabled_lim in (
+                {**base_limits, "cliCompressionMode": "off"},
+                {**base_limits, "enableCliCompression": False},
+            ):
+                ow_off = trim_mod.build_pre_tool_overwrite(
+                    {"CommandLine": "git status"}, disabled_lim, PLUGIN_ROOT, str(art_dir)
+                )
+                self.assertNotIn("CommandLine", ow_off)
+                self.assertEqual(ow_off.get("WaitMsBeforeAsync"), 10000)
+
+            # 5. INV-003 skips: pipes, redirections, subshells, heredocs, substitutions, chains, mutations
+            with mock.patch("shutil.which", return_value=str(rtk_stub)):
+                for skip_cmd in (
+                    "git status | grep foo",
+                    "git diff > diff.patch",
+                    "cat < input.txt",
+                    "(git status)",
+                    "cat <<EOF",
+                    "echo $(git status)",
+                    "echo `git status`",
+                    "git status && ls",
+                    "git status || ls",
+                    "git status; ls",
+                    "git commit -m 'msg'",
+                    "rm -rf /tmp/nonexistent",
+                ):
+                    ow_skip = trim_mod.build_pre_tool_overwrite(
+                        {"CommandLine": skip_cmd}, base_limits, PLUGIN_ROOT, str(art_dir)
+                    )
+                    self.assertNotIn("CommandLine", ow_skip, f"INV-003 violated for: {skip_cmd}")
+
+            # 6. WaitMsBeforeAsync rules (BR-005)
+            ow_low = trim_mod.build_pre_tool_overwrite(
+                {"CommandLine": "echo hi", "WaitMsBeforeAsync": 5000}, base_limits, PLUGIN_ROOT, str(art_dir)
+            )
+            self.assertEqual(ow_low.get("WaitMsBeforeAsync"), 10000)
+
+            ow_high = trim_mod.build_pre_tool_overwrite(
+                {"CommandLine": "echo hi", "WaitMsBeforeAsync": 12000}, base_limits, PLUGIN_ROOT, str(art_dir)
+            )
+            self.assertNotIn("WaitMsBeforeAsync", ow_high)
+
+            ow_daemon = trim_mod.build_pre_tool_overwrite(
+                {"CommandLine": "echo hi", "IsDaemon": True, "WaitMsBeforeAsync": 5000}, base_limits, PLUGIN_ROOT, str(art_dir)
+            )
+            self.assertNotIn("WaitMsBeforeAsync", ow_daemon)
+
+            # 7. End-to-end sp-guard.py load_policy + PreToolUse subprocess
+            dd = root / "data"
+            with mock.patch.dict(os.environ, {"PLUGIN_ROOT": str(PLUGIN_ROOT), "PLUGIN_DATA": str(dd)}):
+                pol = guard.load_policy()
+                self.assertTrue(pol["limits"]["enableCliCompression"])
+                self.assertEqual(pol["limits"]["cliCompressionMode"], "hybrid")
+                self.assertEqual(pol["limits"]["autoSyncWaitMs"], 10000)
+                self.assertEqual(pol["limits"]["heavyPluginSkillThreshold"], 8)
+
+            proc = run_script(
+                "sp-guard.py",
+                [],
+                stdin_data=json.dumps({
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "trim1",
+                    "lastUserInput": "run tests",
+                    "artifactDirectoryPath": str(art_dir),
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": "python3 -B -m unittest", "WaitMsBeforeAsync": 5000}},
+                }),
+                env={"PLUGIN_ROOT": str(PLUGIN_ROOT), "PLUGIN_DATA": str(dd)},
+            )
+            self.assertEqual(proc.returncode, 0)
+            res = json.loads(proc.stdout)
+            self.assertEqual(res.get("decision"), "allow")
+            self.assertIn("sp-trim.py", res.get("overwrite", {}).get("CommandLine", ""))
+            self.assertEqual(res.get("overwrite", {}).get("WaitMsBeforeAsync"), 10000)
+
+    def test_sp_trim_max_bytes_strict_cap_and_guard_wrapped_commands(self) -> None:
+        guard = _load_script("sp_guard_wrap_reg", "sp-guard.py")
+        trim_mod = _load_script("sp_trim_cap_reg", "sp-trim.py")
+
+        # F-01: early return with max_lines=1 and oversized footer must stay <= max_bytes
+        long_log = Path("/tmp/very-long-log-filename-for-regression-cap-check.log")
+        summary = trim_mod.format_bounded_summary("x\n" * 20, 7, long_log, max_lines=1, max_bytes=64)
+        self.assertLessEqual(len(summary.encode("utf-8")), 64)
+        self.assertTrue(summary.endswith("\n"))
+
+        # H4: wrapped rtk and sp-trim.py commands must still classify test kind, sp-verify, and destructive git
+        for cmd, expected in (
+            ("rtk pytest", "full"),
+            ("rtk pytest tests/test_a.py", "targeted"),
+            ("rtk npm test", "full"),
+            ("python3 -B scripts/sp-trim.py --log-dir /tmp/logs -- pytest", "full"),
+            ("python3 -B scripts/sp-trim.py --log-dir /tmp/logs -- npm test -- tests/a.spec.ts", "targeted"),
+            ("scripts/sp-trim.py --log-dir /tmp/logs -- python3 -B -m unittest tests/test_scripts.py -k Foo", "targeted"),
+        ):
+            self.assertEqual(guard.detect_test_command_kind(cmd), expected, cmd)
+
+        self.assertTrue(guard._ran_sp_verify("python3 -B scripts/sp-trim.py --log-dir /tmp/logs -- python3 -B scripts/sp-verify.py ."))
+        self.assertIsNotNone(guard.detect_destructive_git("rtk git reset --hard"))
+        self.assertIsNotNone(guard.detect_destructive_git("python3 -B scripts/sp-trim.py --log-dir /tmp/logs -- git reset --hard"))
+
+        # PostToolUse state updates on wrapped commands
+        state_full = {"fullTestRuns": 0, "dirtySinceTargetedTest": True}
+        guard.handle_post_tool_use(
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "rtk pytest"}}},
+            state_full,
+        )
+        self.assertEqual(state_full["fullTestRuns"], 1)
+        self.assertFalse(state_full["dirtySinceTargetedTest"])
+
+        state_targeted = {"fullTestRuns": 1, "dirtySinceTargetedTest": True}
+        guard.handle_post_tool_use(
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "python3 -B scripts/sp-trim.py --log-dir /tmp/logs -- pytest tests/test_a.py"}}},
+            state_targeted,
+        )
+        self.assertFalse(state_targeted["dirtySinceTargetedTest"])
+
+
+class TestSpMcpDashboard(unittest.TestCase):
+    def test_mcp_config_and_hygiene(self) -> None:
+        cfg_path = PLUGIN_ROOT / "mcp_config.json"
+        self.assertTrue(cfg_path.is_file(), "mcp_config.json missing")
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        servers = cfg.get("mcpServers")
+        self.assertIsInstance(servers, dict)
+        self.assertEqual(len(servers), 1)
+        srv = next(iter(servers.values()))
+        self.assertIs(srv.get("eager"), False)
+        self.assertEqual(srv.get("command"), "python3")
+        self.assertEqual(
+            srv.get("args"),
+            ["-B", "${PLUGIN_ROOT}/scripts/sp-mcp-dashboard.py", "--data-dir", "${PLUGIN_DATA}"],
+        )
+        self.assertNotIn("url", srv)
+        self.assertNotIn("httpUrl", srv)
+        harness_mod = _load_script("sp_harness_audit_mcp", "_sp_harness_audit.py")
+        chk = harness_mod._check_mcp_hygiene(PLUGIN_ROOT, config_dir=PLUGIN_ROOT)
+        self.assertEqual(chk["status"], "PASS", chk)
+        self.assertIn("1 mcp_config.json", chk["detail"])
+
+    def test_dashboard_html_csp_theme_and_handshake(self) -> None:
+        html_path = PLUGIN_ROOT / "assets" / "dashboard.html"
+        self.assertTrue(html_path.is_file(), "assets/dashboard.html missing")
+        raw = html_path.read_bytes()
+        self.assertLessEqual(len(raw), 25 * 1024, f"dashboard.html too large: {len(raw)} B")
+        html_txt = raw.decode("utf-8")
+        self.assertIn(
+            'content="default-src \'none\'; style-src \'unsafe-inline\'; script-src \'unsafe-inline\';"',
+            html_txt,
+        )
+        for forbidden in ("http://", "https://", "//", "fetch(", "XMLHttpRequest", "WebSocket"):
+            self.assertNotIn(forbidden, html_txt, f"Forbidden token {forbidden!r} in dashboard.html")
+        for required in (
+            "ui/initialize",
+            "ui/notifications/initialized",
+            "ui/notifications/host-context-changed",
+            "ui/notifications/tool-result",
+            "sp_refresh_dashboard",
+            "tools/call",
+            'data-theme="light"',
+            'data-theme="dark"',
+            "--color-background-primary",
+            "--color-text-primary",
+            "--font-sans",
+            "event.source !== window.parent",
+        ):
+            self.assertIn(required, html_txt, f"Missing {required!r} in dashboard.html")
+
+    def test_stdio_jsonrpc_roundtrip_and_security(self) -> None:
+        script_path = PLUGIN_ROOT / "scripts" / "sp-mcp-dashboard.py"
+        loc = len(script_path.read_text(encoding="utf-8").splitlines())
+        self.assertLessEqual(loc, 420, f"sp-mcp-dashboard.py is {loc} LOC (> 420)")
+        tree = ast.parse(script_path.read_text(encoding="utf-8"))
+        stdlib = set(sys.stdlib_module_names)
+        allowed_local = {"_sp_common", "_sp_harness_audit", "_sp_radar"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".")[0]
+                    self.assertIn(top, stdlib | allowed_local)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                top = node.module.split(".")[0]
+                self.assertIn(top, stdlib | allowed_local)
+
+        import shutil
+
+        synthetic_token = "csrf-secret-test-9f8e7d6c"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            plugins_dir = root / "plugins"
+            fake_plugin_root = plugins_dir / "spec-pipeline"
+            shutil.copytree(PLUGIN_ROOT / "scripts", fake_plugin_root / "scripts")
+            shutil.copytree(PLUGIN_ROOT / "assets", fake_plugin_root / "assets")
+            shutil.copytree(PLUGIN_ROOT / "config", fake_plugin_root / "config")
+            shutil.copy2(PLUGIN_ROOT / "plugin.json", fake_plugin_root / "plugin.json")
+
+            heavy = plugins_dir / "mega-cloud"
+            for i in range(9):
+                sd = heavy / "skills" / f"s{i}"
+                sd.mkdir(parents=True, exist_ok=True)
+                (sd / "SKILL.md").write_text("---\ndescription: x\n---\n", encoding="utf-8")
+
+            ws = root / "repo"
+            (ws / "docs").mkdir(parents=True, exist_ok=True)
+            plan_file = ws / "docs" / "PLAN.md"
+            plan_content = f"# Plan\n\n## Stage-1 - Done [x]\n- ok\n\n## Stage-2 - Open [ ]\n- token {synthetic_token}\n"
+            plan_file.write_text(plan_content, encoding="utf-8")
+            before_files = {str(p.relative_to(ws)): p.read_bytes() for p in ws.rglob("*") if p.is_file()}
+
+            data_dir = root / "data"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            (data_dir / "eval-history.jsonl").write_text(
+                "\n".join([
+                    json.dumps({
+                        "timestamp": "2026-12-01T00:00:00+00:00",
+                        "pluginVersion": "5.1.0",
+                        "sessions": 10,
+                        "tokensPerTask": 12000.0,
+                        "coldPct": 22.5,
+                        "msCPct": 14.0,
+                        "avgTurns": 18.0,
+                        "retries": 3,
+                    }),
+                    json.dumps({
+                        "timestamp": "2026-12-28T00:00:00+00:00",
+                        "pluginVersion": "5.2.0",
+                        "sessions": 12,
+                        "tokensPerTask": 9500.0,
+                        "coldPct": 15.0,
+                        "msCPct": 8.5,
+                        "avgTurns": 14.5,
+                        "retries": 1,
+                    }),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            requests = [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+                {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+                {"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
+                {"jsonrpc": "2.0", "id": 4, "method": "resources/list", "params": {}},
+                {"jsonrpc": "2.0", "id": 5, "method": "resources/read", "params": {"uri": "ui://spec-pipeline/dashboard.html"}},
+                {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "sp_open_dashboard", "arguments": {}}},
+                {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "sp_refresh_dashboard", "arguments": {}}},
+            ]
+            env = {**os.environ, "ANTIGRAVITY_CSRF_TOKEN": synthetic_token}
+            proc = subprocess.run(
+                [
+                    sys.executable, "-B", str(fake_plugin_root / "scripts" / "sp-mcp-dashboard.py"),
+                    "--data-dir", str(data_dir),
+                    "--workspace", str(ws),
+                    "--plugin-root", str(fake_plugin_root),
+                ],
+                input="\n".join(json.dumps(r) for r in requests) + "\n",
+                text=True,
+                capture_output=True,
+                timeout=15,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertNotIn(synthetic_token, proc.stdout)
+            self.assertNotIn(synthetic_token, proc.stderr)
+
+            after_files = {str(p.relative_to(ws)): p.read_bytes() for p in ws.rglob("*") if p.is_file()}
+            self.assertEqual(before_files, after_files)
+
+            responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+            self.assertEqual([r["id"] for r in responses], [1, 2, 3, 4, 5, 6, 7])
+            by_id = {r["id"]: r["result"] for r in responses}
+
+            self.assertEqual(by_id[1]["protocolVersion"], "2025-03-26")
+            self.assertEqual(by_id[2], {})
+
+            tools = {t["name"]: t for t in by_id[3]["tools"]}
+            self.assertEqual(set(tools.keys()), {"sp_open_dashboard", "sp_refresh_dashboard"})
+            open_t = tools["sp_open_dashboard"]
+            self.assertEqual(open_t["inputSchema"]["required"], [])
+            self.assertEqual(open_t["_meta"]["ui"]["resourceUri"], "ui://spec-pipeline/dashboard.html")
+            entrypoints = open_t["_meta"]["com.google.antigravity/ui"]["entrypoints"]
+            self.assertEqual(
+                entrypoints,
+                [
+                    {"type": "aux_pane", "title": "Spec Pipeline"},
+                    {"type": "global", "title": "Spec Pipeline"},
+                ],
+            )
+            refresh_t = tools["sp_refresh_dashboard"]
+            self.assertEqual(refresh_t["inputSchema"]["required"], [])
+            self.assertEqual(refresh_t["_meta"]["ui"]["visibility"], ["app"])
+
+            resources = by_id[4]["resources"]
+            self.assertEqual(len(resources), 1)
+            self.assertEqual(resources[0]["uri"], "ui://spec-pipeline/dashboard.html")
+            self.assertEqual(resources[0]["mimeType"], "text/html;profile=mcp-app")
+
+            contents = by_id[5]["contents"]
+            self.assertEqual(len(contents), 1)
+            self.assertEqual(contents[0]["mimeType"], "text/html;profile=mcp-app")
+            self.assertIn("sp_refresh_dashboard", contents[0]["text"])
+
+            for call_id in (6, 7):
+                res = by_id[call_id]
+                self.assertFalse(res["isError"])
+                self.assertTrue(res["content"][0]["text"])
+                sc = res["structuredContent"]
+                self.assertEqual(sc["plan"]["done"], 1)
+                self.assertEqual(sc["plan"]["total"], 2)
+                self.assertEqual(sc["plan"]["pending"], 1)
+                self.assertEqual(sc["verify"]["status"], "PASS")
+                self.assertEqual(sc["telemetry"]["msCPct"], 8.5)
+                self.assertEqual(sc["telemetry"]["coldPct"], 15.0)
+                self.assertTrue(sc["evalDeltas"]["available"])
+                self.assertEqual(sc["evalDeltas"]["tokensPerTask"], -2500.0)
+                self.assertEqual(sc["evalDeltas"]["coldPct"], -7.5)
+                self.assertEqual(sc["evalDeltas"]["msCPct"], -5.5)
+                self.assertEqual(sc["evalDeltas"]["retries"], -2)
+                self.assertEqual(len(sc["heavyPlugins"]), 1)
+                self.assertEqual(sc["heavyPlugins"][0]["plugin"], "mega-cloud")
+
+            # F-08: workspace traversal rejected, falls back safely to default_ws
+            mcp_mod = _load_script("sp_mcp_dash_ws", "sp-mcp-dashboard.py")
+            self.assertEqual(mcp_mod._resolve_workspace_arg(str(ws / ".."), ws), ws.resolve())
+            self.assertEqual(mcp_mod._resolve_workspace_arg(None, ws), ws.resolve())
+
+            # F-09: radar USER_AGENT matches v5.2
+            radar_mod = _load_script("sp_radar_ua", "_sp_radar.py")
+            self.assertIn("5.2", radar_mod.USER_AGENT)
+
+    def test_local_deploy_drift_detector_session_start_and_portfolio(self) -> None:
+        import ast
+
+        radar = _load_script("sp_radar_drift", "_sp_radar.py")
+        hooks = _load_script("sp_session_hooks_drift", "_sp_session_hooks.py")
+        audit = _load_script("sp_harness_audit_drift", "_sp_harness_audit.py")
+
+        for fn_name in ("parse_local_deploy", "detect_local_deploy_drift", "build_local_drift_badge", "format_local_drift_cell"):
+            self.assertTrue(callable(getattr(radar, fn_name, None)), f"Missing helper: {fn_name}")
+
+        def _snapshot(base: Path) -> dict[str, bytes]:
+            return {
+                fp.relative_to(base).as_posix(): fp.read_bytes()
+                for fp in sorted(base.rglob("*"))
+                if fp.is_file()
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # Missing / unconfigured / fenced / malformed AGENTS.md
+            empty_repo = root / "empty"
+            empty_repo.mkdir()
+            self.assertIsNone(radar.parse_local_deploy(empty_repo / "AGENTS.md"))
+            self.assertEqual(radar.detect_local_deploy_drift(empty_repo)["status"], "UNCONFIGURED")
+            self.assertEqual(radar.build_local_drift_badge(empty_repo), "")
+
+            fenced_repo = root / "fenced"
+            fenced_repo.mkdir()
+            (fenced_repo / "AGENTS.md").write_text(
+                "# Fenced\n```md\n- **Local-Deploy:** `scripts/sync.sh` -> `/tmp/nope`\n```\n"
+                "~~~\nLocal-Deploy: make install -> /tmp/nope2\n~~~\n"
+                "- **Local-Deploy:** missing-arrow-here\n"
+                "- **Local-Deploy:** scripts/sync.sh ->   \n",
+                encoding="utf-8",
+            )
+            self.assertIsNone(radar.parse_local_deploy(fenced_repo / "AGENTS.md"))
+
+            # Directory mode: parse, MISSING, SYNCED (with ignored entries), DRIFT (mod/add/extra)
+            dir_repo = root / "dir-repo"
+            dir_target = root / "dir-target"
+            (dir_repo / "scripts").mkdir(parents=True)
+            (dir_repo / "docs").mkdir(parents=True)
+            (dir_repo / ".git").mkdir()
+            (dir_repo / ".vscode").mkdir()
+            (dir_repo / "__pycache__").mkdir()
+            (dir_repo / ".pytest_cache").mkdir()
+            (dir_repo / "AGENTS.md").write_text(
+                f"# DirRepo\n- **Project-Code:** `DIR`\n- **Local-Deploy:** `scripts/sync.sh` -> `{dir_target}`\n",
+                encoding="utf-8",
+            )
+            (dir_repo / "scripts" / "app.py").write_text("print('v1')\n", encoding="utf-8")
+            (dir_repo / "docs" / "PLAN.md").write_text("# Plan src\n", encoding="utf-8")
+            (dir_repo / ".DS_Store").write_bytes(b"src-ds")
+            (dir_repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            (dir_repo / ".vscode" / "settings.json").write_text("{}\n", encoding="utf-8")
+            (dir_repo / "__pycache__" / "app.pyc").write_bytes(b"\x00\x01")
+            (dir_repo / ".pytest_cache" / "README.md").write_text("cache\n", encoding="utf-8")
+
+            parsed_dir = radar.parse_local_deploy(dir_repo / "AGENTS.md")
+            self.assertEqual(parsed_dir["mode"], "dir")
+            self.assertEqual(parsed_dir["cmd"], "scripts/sync.sh")
+            self.assertEqual(parsed_dir["target"], str(dir_target))
+
+            # Whole RHS in backticks also parses cleanly
+            inline_agents = root / "inline_agents.md"
+            inline_agents.write_text(f"- Local-Deploy: `scripts/sync.sh -> {dir_target}`\n", encoding="utf-8")
+            self.assertEqual(radar.parse_local_deploy(inline_agents)["target"], str(dir_target))
+
+            with mock.patch("subprocess.run", side_effect=AssertionError("no subprocess")), mock.patch(
+                "subprocess.Popen", side_effect=AssertionError("no subprocess")
+            ):
+                # Missing target directory
+                miss = radar.detect_local_deploy_drift(dir_repo)
+                self.assertEqual(miss["status"], "MISSING")
+                self.assertEqual(miss["driftCount"], 0)
+                self.assertEqual(radar.format_local_drift_cell(miss), "MISSING")
+
+                # Synced target with differing ignored metadata/caches
+                (dir_target / "scripts").mkdir(parents=True)
+                (dir_target / "docs").mkdir(parents=True)
+                (dir_target / "AGENTS.md").write_bytes((dir_repo / "AGENTS.md").read_bytes())
+                (dir_target / "scripts" / "app.py").write_bytes((dir_repo / "scripts" / "app.py").read_bytes())
+                (dir_target / ".deploy-meta.json").write_text('{"version":"1.0"}\n', encoding="utf-8")
+                (dir_target / "docs" / "PLAN.md").write_text("# Plan dst\n", encoding="utf-8")
+                (dir_target / ".DS_Store").write_bytes(b"dst-ds")
+
+                synced = radar.detect_local_deploy_drift(dir_repo)
+                self.assertEqual(synced["status"], "SYNCED")
+                self.assertEqual(synced["driftCount"], 0)
+                self.assertEqual(synced["driftedFiles"], [])
+                self.assertEqual(radar.format_local_drift_cell(synced), "SYNCED")
+                self.assertEqual(radar.build_local_drift_badge(dir_repo), "")
+
+                # Modified + source-only + target-only -> DRIFT(3)
+                (dir_repo / "scripts" / "app.py").write_text("print('v2')\n", encoding="utf-8")
+                (dir_repo / "scripts" / "new.py").write_text("x = 1\n", encoding="utf-8")
+                (dir_target / "stale.txt").write_text("old\n", encoding="utf-8")
+                before_dir = _snapshot(root)
+                drifted = radar.detect_local_deploy_drift(dir_repo)
+                self.assertEqual(drifted["status"], "DRIFT")
+                self.assertEqual(drifted["driftCount"], 3)
+                self.assertEqual(drifted["driftedFiles"], ["scripts/app.py", "scripts/new.py", "stale.txt"])
+                self.assertEqual(radar.format_local_drift_cell(drifted), "DRIFT(3)")
+                self.assertEqual(_snapshot(root), before_dir)
+
+            # File-pair mode: single and comma-separated pairs + traversal guard
+            pair_repo = root / "pair-repo"
+            pair_dst = root / "pair-dst"
+            pair_repo.mkdir()
+            (pair_repo / "a.py").write_text("A = 1\n", encoding="utf-8")
+            (pair_repo / "b.py").write_text("B = 1\n", encoding="utf-8")
+            outside_secret = root / "outside.py"
+            outside_secret.write_text("SECRET = 1\n", encoding="utf-8")
+            (pair_repo / "AGENTS.md").write_text(
+                f"# PairRepo\n- **Project-Code:** `PAIR`\n"
+                f"- **Local-Deploy:** `./install.sh` -> `a.py:{pair_dst / 'a.py'}`, `b.py:{pair_dst / 'b.py'}`\n",
+                encoding="utf-8",
+            )
+            parsed_pairs = radar.parse_local_deploy(pair_repo / "AGENTS.md")
+            self.assertEqual(parsed_pairs["mode"], "pairs")
+            self.assertEqual(len(parsed_pairs["pairs"]), 2)
+
+            # All destinations missing -> MISSING
+            self.assertEqual(radar.detect_local_deploy_drift(pair_repo)["status"], "MISSING")
+
+            # One synced, one missing -> DRIFT(1)
+            pair_dst.mkdir()
+            (pair_dst / "a.py").write_text("A = 1\n", encoding="utf-8")
+            p_one_miss = radar.detect_local_deploy_drift(pair_repo)
+            self.assertEqual(p_one_miss["status"], "DRIFT")
+            self.assertEqual(p_one_miss["driftCount"], 1)
+            self.assertEqual(p_one_miss["driftedFiles"], ["b.py"])
+
+            # Both synced -> SYNCED
+            (pair_dst / "b.py").write_text("B = 1\n", encoding="utf-8")
+            self.assertEqual(radar.detect_local_deploy_drift(pair_repo)["status"], "SYNCED")
+
+            # One modified -> DRIFT(1)
+            (pair_dst / "b.py").write_text("B = 2\n", encoding="utf-8")
+            p_mod = radar.detect_local_deploy_drift(pair_repo)
+            self.assertEqual(p_mod["status"], "DRIFT")
+            self.assertEqual(p_mod["driftCount"], 1)
+            self.assertEqual(p_mod["driftedFiles"], ["b.py"])
+
+            # Single file pair (no comma) + relative src traversal rejected safely
+            trav_repo = root / "trav-repo"
+            trav_repo.mkdir()
+            (trav_repo / "AGENTS.md").write_text(
+                f"- Local-Deploy: `./sync.sh` -> `../outside.py:{pair_dst / 'outside.py'}`\n",
+                encoding="utf-8",
+            )
+            (pair_dst / "outside.py").write_text("SECRET = 1\n", encoding="utf-8")
+            self.assertEqual(radar.parse_local_deploy(trav_repo / "AGENTS.md")["mode"], "pairs")
+            trav_res = radar.detect_local_deploy_drift(trav_repo)
+            self.assertEqual(trav_res["status"], "DRIFT")
+            self.assertEqual(trav_res["driftCount"], 1)
+
+            # SessionStart badge integration (zero-token user_markdown ONLY on drift/missing)
+            pr = root / "plugins" / "spec-pipeline"
+            (pr / "config").mkdir(parents=True)
+            (pr / "config" / "last-update.json").write_text(json.dumps({"lastCheckedDate": "2026-12-28"}), encoding="utf-8")
+            dd = root / "sp-data"
+            dd.mkdir()
+            policy = {"limits": {"enableMcpCheck": False, "updateReminderDays": 0}}
+            with mock.patch.dict(os.environ, {"PLUGIN_DATA": str(dd)}, clear=False):
+                # Synced -> no metadata badge
+                ok_ws = root / "ok-ws"
+                ok_dst = root / "ok-dst"
+                ok_ws.mkdir()
+                ok_dst.mkdir()
+                (ok_ws / "AGENTS.md").write_text(
+                    f"- **Local-Deploy:** `./sync.sh` -> `{ok_dst}`\n", encoding="utf-8"
+                )
+                (ok_dst / "AGENTS.md").write_bytes((ok_ws / "AGENTS.md").read_bytes())
+                out_ok = hooks.handle_session_start({"workspacePaths": [str(ok_ws)]}, policy, pr, False)
+                self.assertNotIn("metadata", out_ok["injectSteps"][0]["systemMessage"])
+
+                # Drifted -> user_markdown badge, skeleton <= 600 B and clean
+                out_drift = hooks.handle_session_start({"workspacePaths": [str(dir_repo)]}, policy, pr, False)
+                sm = out_drift["injectSteps"][0]["systemMessage"]
+                self.assertLessEqual(len(sm["systemMessage"].encode("utf-8")), 600)
+                self.assertNotIn("Local deploy", sm["systemMessage"])
+                md = sm["metadata"]["user_markdown"]
+                self.assertIn("3 files", md)
+                self.assertIn("scripts/sync.sh", md)
+
+                # Singular noun for 1 drifted file
+                self.assertIn("1 file", radar.build_local_drift_badge(pair_repo))
+                self.assertNotIn("1 files", radar.build_local_drift_badge(pair_repo))
+
+                # Missing target -> badge emitted
+                miss_ws = root / "miss-ws"
+                miss_ws.mkdir()
+                (miss_ws / "AGENTS.md").write_text(
+                    f"- **Local-Deploy:** `./setup.sh` -> `{root / 'absent'}`\n", encoding="utf-8"
+                )
+                out_miss = hooks.handle_session_start({"workspacePaths": [str(miss_ws)]}, policy, pr, False)
+                miss_md = out_miss["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
+                self.assertIn("missing", miss_md.lower())
+                self.assertIn("./setup.sh", miss_md)
+
+                # Subagent skipped
+                self.assertEqual(hooks.handle_session_start({"workspacePaths": [str(dir_repo)]}, policy, pr, True), {})
+
+            # Portfolio integration: Installed column & localDeploy JSON field (zero subprocess, read-only)
+            p_roots = root / "portfolio"
+            p_roots.mkdir()
+            r_unconf = p_roots / "r-unconf"
+            (r_unconf / "tests").mkdir(parents=True)
+            (r_unconf / "AGENTS.md").write_text("- **Project-Code:** `UNC`\n", encoding="utf-8")
+            (r_unconf / "app.py").write_text("X = 1\n", encoding="utf-8")
+            (r_unconf / "tests" / "test_ok.py").write_text("import unittest\n", encoding="utf-8")
+
+            r_sync = p_roots / "r-sync"
+            t_sync = root / "t-sync"
+            r_sync.mkdir()
+            t_sync.mkdir()
+            (r_sync / "AGENTS.md").write_text(f"- **Project-Code:** `SYN`\n- **Local-Deploy:** `./s.sh` -> `{t_sync}`\n", encoding="utf-8")
+            (t_sync / "AGENTS.md").write_bytes((r_sync / "AGENTS.md").read_bytes())
+
+            r_drift = p_roots / "r-drift"
+            t_drift = root / "t-drift"
+            r_drift.mkdir()
+            t_drift.mkdir()
+            (r_drift / "AGENTS.md").write_text(f"- **Project-Code:** `DRF`\n- **Local-Deploy:** `./d.sh` -> `{t_drift}`\n", encoding="utf-8")
+            (r_drift / "one.py").write_text("1\n", encoding="utf-8")
+            (r_drift / "two.py").write_text("2\n", encoding="utf-8")
+            (t_drift / "AGENTS.md").write_bytes((r_drift / "AGENTS.md").read_bytes())
+
+            r_miss = p_roots / "r-miss"
+            r_miss.mkdir()
+            (r_miss / "AGENTS.md").write_text(f"- **Project-Code:** `MIS`\n- **Local-Deploy:** `./m.sh` -> `{root / 'no-such-target'}`\n", encoding="utf-8")
+
+            before_port = _snapshot(p_roots)
+            with mock.patch("subprocess.run", side_effect=AssertionError("no subprocess")), mock.patch(
+                "subprocess.Popen", side_effect=AssertionError("no subprocess")
+            ):
+                rep = audit.collect_portfolio_report([p_roots])
+                md_port = audit.format_portfolio_markdown(rep)
+            self.assertEqual(_snapshot(p_roots), before_port)
+            by_name = {r["name"]: r for r in rep["repos"]}
+            self.assertEqual(by_name["r-unconf"]["localDeploy"]["status"], "UNCONFIGURED")
+            self.assertTrue(by_name["r-unconf"]["gates"]["full"])
+            self.assertEqual(by_name["r-sync"]["localDeploy"]["status"], "SYNCED")
+            self.assertEqual(by_name["r-drift"]["localDeploy"]["status"], "DRIFT")
+            self.assertEqual(by_name["r-drift"]["localDeploy"]["driftCount"], 2)
+            self.assertEqual(by_name["r-miss"]["localDeploy"]["status"], "MISSING")
+            self.assertIn("| Installed |", md_port)
+            self.assertIn("| `r-unconf` | `UNC` | `-` | - |", md_port)
+            self.assertIn("| `r-sync` | `SYN` | `-` | SYNCED |", md_port)
+            self.assertIn("| `r-drift` | `DRF` | `-` | DRIFT(2) |", md_port)
+            self.assertIn("| `r-miss` | `MIS` | `-` | MISSING |", md_port)
+            self.assertEqual(radar.format_local_drift_cell(None), "-")
+            self.assertEqual(radar.format_local_drift_cell({"status": "UNKNOWN"}), "-")
+
+        # SEC-005: no hardcoded deploy/hook names, no subprocess, no writes in drift helpers, script count = 21
+        radar_src = (PLUGIN_ROOT / "scripts" / "_sp_radar.py").read_text(encoding="utf-8")
+        for forbidden in ("deploy-local.sh", "hooks.json", "agy-security-guard"):
+            self.assertNotIn(forbidden, radar_src)
+        radar_tree = ast.parse(radar_src)
+        for node in radar_tree.body:
+            if isinstance(node, ast.Import):
+                self.assertNotIn("subprocess", [a.name for a in node.names])
+            if isinstance(node, ast.ImportFrom):
+                self.assertNotEqual(node.module, "subprocess")
+            if isinstance(node, ast.FunctionDef) and node.name in {
+                "parse_local_deploy",
+                "detect_local_deploy_drift",
+                "build_local_drift_badge",
+                "format_local_drift_cell",
+            }:
+                seg = ast.get_source_segment(radar_src, node) or ""
+                for write_tok in ("atomic_write_text", "write_text", "write_bytes", ".unlink(", "os.remove"):
+                    self.assertNotIn(write_tok, seg)
+
+        # Script count & LOC caps
+        py_scripts = sorted((PLUGIN_ROOT / "scripts").glob("*.py"))
+        self.assertEqual(len(py_scripts), 21)
+        for sp in py_scripts:
+            self.assertLessEqual(len(sp.read_text(encoding="utf-8").splitlines()), 800, f"{sp.name} > 800 LOC")
+        self.assertLessEqual(len(radar_src.splitlines()), 680)
+        self.assertLessEqual(len((PLUGIN_ROOT / "scripts" / "_sp_session_hooks.py").read_text(encoding="utf-8").splitlines()), 750)
+        self.assertLessEqual(len((PLUGIN_ROOT / "scripts" / "_sp_harness_audit.py").read_text(encoding="utf-8").splitlines()), 760)
 
 
 if __name__ == "__main__":

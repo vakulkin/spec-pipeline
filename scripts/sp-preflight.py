@@ -15,6 +15,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from _sp_common import list_prod_files, resolve_repo_root  # noqa: E402
+from _sp_harness_audit import detect_unused_heavy_plugins  # noqa: E402
 from _sp_session_hooks import (  # noqa: E402
     DEFAULT_GLOBAL_MCP_ALLOWLIST,
     DEFAULT_SESSION_LIMITS,
@@ -107,6 +108,7 @@ def run_preflight(
     branch = str(git_info.get("branch") or "")
     dirty_count = int(git_info.get("dirtyCount") or 0)
     on_protected = branch in ("main", "master")
+    auto_commit_off = waves.is_autopilot_commit_disabled(repo_root)
 
     issues: list[str] = []
     if to_enable or to_disable:
@@ -122,12 +124,20 @@ def run_preflight(
     if global_guard == "disabled":
         issues.append("Global MCP guard (mcp-readonly-guard) is DISABLED in hooks.json")
 
+    raw_thr = limits.get("heavyPluginSkillThreshold", 8)
+    heavy_threshold = raw_thr if isinstance(raw_thr, int) and not isinstance(raw_thr, bool) and raw_thr >= 1 else 8
+    heavy_plugins = detect_unused_heavy_plugins(repo_root, plugin_root, threshold=heavy_threshold)
+    if heavy_plugins:
+        hp_list = ", ".join(f"{h['plugin']} ({h['skillCount']} skills)" for h in heavy_plugins)
+        issues.append(f"Heavy unused plugins: {hp_list} (add to .agents/plugins.json exclude)")
+
     return {
         "repo": repo_root.name,
         "stage": stage,
         "status": "READY" if not issues else "WARN",
         "issues": issues,
         "globalGuard": global_guard,
+        "heavyPlugins": heavy_plugins,
         "mcp": {
             "declared": declared_mcps,
             "toEnable": to_enable,
@@ -150,6 +160,7 @@ def run_preflight(
             "branch": branch,
             "dirtyCount": dirty_count,
             "onProtectedBranch": on_protected,
+            "autoCommitOff": auto_commit_off,
         },
     }
 
@@ -172,6 +183,11 @@ def format_preflight_text(report: dict[str, Any]) -> str:
     if gg in ("enabled", "disabled"):
         lines.append(f"- Global Guard: {gg.upper()} (mcp-readonly-guard)")
 
+    heavy = report.get("heavyPlugins") or []
+    if heavy:
+        hp_list = ", ".join(f"{h['plugin']} ({h['skillCount']} skills)" for h in heavy)
+        lines.append(f"- Heavy Plugins: WARN: {hp_list} -> exclude via .agents/plugins.json")
+
     mem = report["memory"]
     lines.append(
         f"- Memory & Gates: AGENTS.md={'OK' if mem['hasAgentsMd'] else 'MISSING'} "
@@ -189,7 +205,12 @@ def format_preflight_text(report: dict[str, Any]) -> str:
 
     git = report["git"]
     if git["isGit"]:
-        note = ", protected: autopilot skips WIP commits" if git["onProtectedBranch"] else ""
+        notes: list[str] = []
+        if git.get("onProtectedBranch"):
+            notes.append("protected: autopilot skips WIP commits")
+        if git.get("autoCommitOff"):
+            notes.append("auto-commit=off (AGENTS.md)")
+        note = f", {'; '.join(notes)}" if notes else ""
         lines.append(f"- Git: {git['branch'] or 'detached'} (dirty={git['dirtyCount']}{note})")
     else:
         lines.append("- Git: not a git repository")

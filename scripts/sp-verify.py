@@ -28,6 +28,7 @@ from _sp_common import (  # noqa: E402
     is_prod_code_path,
     list_prod_files,
     list_repo_files,
+    parse_project_code,
     resolve_repo_root,
     safe_read_text,
     strip_fenced_blocks,
@@ -51,6 +52,20 @@ RANGE_RE = re.compile(
     r"\b(BR|UI|DB|API|INV|NG|SEC|ADR)-(\d{1,3})\s*\.\.\s*(?:(BR|UI|DB|API|INV|NG|SEC|ADR)-)?(\d{1,3})\b"
 )
 SINGLE_ID_RE = re.compile(r"\b(BR|UI|DB|API|INV|NG|SEC|ADR)-(\d{1,3})\b")
+TRACKER_REPO_RE = re.compile(
+    r"(?i)^\s*(?:[-*]\s*)?(?:\*\*Tracker-Repo(?::\*\*|\*\*:)|Tracker-Repo:)\s*`?([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)`?"
+)
+TRACKER_DEPLOY_RE = re.compile(
+    r"(?i)^\s*(?:[-*]\s*)?(?:\*\*Tracker-Deploy(?::\*\*|\*\*:)|Tracker-Deploy:)\s*`?([A-Za-z0-9_-]+)`?"
+)
+GITHUB_ORIGIN_RE = re.compile(
+    r"(?i)^(?:(?:ssh://)?git@github\.com[:/]|https?://(?:[^@/]+@)?github\.com/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?/?$"
+)
+PLAN_TASK_ID_RE = re.compile(
+    r"(?i)^\s*(?:[-*]\s*)?(?:#\s*Task\s+Plan\s*:|(?:\*\*Task(?:\s+ID)?(?::\*\*|\*\*:)|Task(?:\s+ID)?:))\s*`?#(\d+)`?"
+)
+GATE_LABEL_RE = re.compile(r"(?i)^\s*(?:[-*]\s*)?(?:\*\*|`)?(Gate-Fast|Gate-Full)(?:\*\*|`)?\s*:?\s*(?:\*\*)?(.*)$")
+BACKTICK_SNIP_RE = re.compile(r"`[^`]+`")
 HTML_REF_FILES = ("docs/PLAN.md", "docs/DECISIONS.md")  # files whose Spec-ID citations are checked against spec.html
 
 CONFLICT_RE = re.compile(r"^(?:<<<<<<<|=======|>>>>>>>|\|\|\|\|\|\|\|)(?:\s|$)")
@@ -383,6 +398,58 @@ def check_completed_plan(plan_lines: list[tuple[int, str]]) -> str | None:
     return None
 
 
+def check_agents_gate_syntax(agents_lines: list[tuple[int, str]]) -> list[str]:
+    warns: list[str] = []
+    for lineno, raw in agents_lines:
+        if (m := GATE_LABEL_RE.match(raw)) and not BACKTICK_SNIP_RE.search(m.group(2)):
+            label = m.group(1)
+            warns.append(
+                f"AGENTS.md:{lineno} {label} has no inline backticked command "
+                f"(sp-wave-runner requires single-line commands like {label}: `cmd`)"
+            )
+    return warns
+
+
+def check_project_code(agents_file: Path) -> str | None:
+    _, err = parse_project_code(agents_file)
+    return err
+
+
+def _has_github_origin(repo_root: Path | None) -> bool:
+    if repo_root is None or not repo_root.is_dir():
+        return False
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "remote", "get-url", "origin"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0 and bool(GITHUB_ORIGIN_RE.match(proc.stdout.strip()))
+
+
+def check_tracker_plan_header(
+    agents_lines: list[tuple[int, str]],
+    plan_lines: list[tuple[int, str]],
+    repo_root: Path | None = None,
+) -> str | None:
+    reason = ""
+    for _, raw in agents_lines:
+        if (m := TRACKER_REPO_RE.match(raw)):
+            reason = f"Tracker-Repo ({m.group(1)})"
+            break
+        if not reason and (m := TRACKER_DEPLOY_RE.match(raw)):
+            reason = f"Tracker-Deploy ({m.group(1)})"
+    if not reason and _has_github_origin(repo_root):
+        reason = "GitHub origin remote"
+    if not reason:
+        return None
+    for _, raw in plan_lines[:25]:
+        if PLAN_TASK_ID_RE.match(raw):
+            return None
+    return f"Repo uses GitHub tracker ({reason}) but docs/PLAN.md has no 'Task: #<N>' header (single-task plan convention)"
+
+
 def run_git_status(repo_root: Path) -> str:
     try:
         proc = subprocess.run(["git", "-C", str(repo_root), "status", "--short", "--branch"], capture_output=True, text=True, timeout=5, check=False)
@@ -469,6 +536,13 @@ def verify_repository(
 
     if "docs/PLAN.md" in file_active_lines and (pw := check_completed_plan(file_active_lines["docs/PLAN.md"])):
         warnings.append(pw)
+    if "AGENTS.md" in file_active_lines:
+        warnings.extend(check_agents_gate_syntax(file_active_lines["AGENTS.md"]))
+        if (pc_err := check_project_code(agents_file)):
+            failures.append(pc_err)
+    if "docs/PLAN.md" in file_active_lines:
+        if (tw := check_tracker_plan_header(file_active_lines.get("AGENTS.md", []), file_active_lines["docs/PLAN.md"], repo_root)):
+            warnings.append(tw)
 
     spec_sources = [(rel, lines) for rel, lines in file_active_lines.items() if rel == "docs/SPEC.md" or rel.startswith("docs/specs/")]
     has_md_spec = len(spec_sources) > 0

@@ -1,6 +1,7 @@
 ---
 name: sp-cold-eyes
 description: Read-only 8-vertical adversarial auditor (DOM/UI/INT/DAT/ARC/PERF/SEC/TST) for /sp-sync.
+tools: [read_file, send_message]
 subagent: true
 mainAgent: false
 ---

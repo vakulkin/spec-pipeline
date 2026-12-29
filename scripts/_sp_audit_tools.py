@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from _sp_common import KNIP_CONFIG_NAMES, has_files_with_ext, needs_phpstan_debug_retry, resolve_ts_configs, safe_read_text, scaled_timeout
+from _sp_common import KNIP_CONFIG_NAMES, find_ast_grep, has_files_with_ext, needs_phpstan_debug_retry, resolve_ts_configs, safe_read_text, scaled_timeout
 
 DEFAULT_IGNORES = (
     "**/node_modules/**",
@@ -280,6 +280,92 @@ def run_semgrep(repo_root: Path, prefix: str, rules_path: Path, only_files: set[
     }
 
 
+AST_GREP_RULES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
+    ("sg-js-eval", "javascript", "eval($$$)", (".js", ".jsx", ".mjs", ".ts", ".tsx")),
+    ("sg-py-eval", "python", "eval($$$)", (".py",)),
+)
+
+
+def _parse_ast_grep_output(
+    raw_stdout: str, rule_id: str, repo_root: Path, target: Path, only_files: set[str] | None
+) -> list[dict[str, Any]]:
+    text = raw_stdout.strip()
+    if not text:
+        return []
+    loaded = json.loads(text)
+    if isinstance(loaded, dict):
+        items = loaded.get("matches") or loaded.get("findings") or loaded.get("results") or []
+    elif isinstance(loaded, list):
+        items = loaded
+    else:
+        items = []
+    out: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        rel = _rel_path(str(item.get("file") or item.get("path") or ""), repo_root, target)
+        if only_files is not None and rel not in only_files:
+            continue
+        rng = item.get("range") if isinstance(item.get("range"), dict) else {}
+        start = rng.get("start") if isinstance(rng.get("start"), dict) else {}
+        if "line" in start:
+            lineno = int(start.get("line") or 0) + 1
+        else:
+            lineno = int(item.get("line") or 0)
+        msg = str(item.get("message") or item.get("text") or "").strip().replace("\n", " ")[:110]
+        out.append({"ruleId": str(item.get("ruleId") or rule_id), "file": rel, "line": lineno, "message": msg})
+    return out
+
+
+def run_ast_grep(repo_root: Path, prefix: str = "", only_files: set[str] | None = None) -> dict[str, Any]:
+    """Run optional scoped ast-grep (`sg`) checks when installed; skip cleanly when absent (BR-014)."""
+    exe = find_ast_grep(repo_root)
+    if not exe:
+        return {"tool": "sg", "status": "SKIPPED", "reason": "not installed"}
+    target = _resolve_target(repo_root, prefix)
+    if only_files is not None:
+        scoped_paths = sorted(f for f in only_files if (repo_root / f).is_file())
+        if not scoped_paths:
+            return {"tool": "sg", "status": "VERIFIED", "count": 0, "findings": []}
+    else:
+        scoped_paths = [str(target)]
+
+    findings: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, int]] = set()
+    for rule_id, lang, pattern, exts in AST_GREP_RULES:
+        if only_files is not None:
+            rule_targets = [f for f in scoped_paths if Path(f).suffix.lower() in exts]
+            if not rule_targets:
+                continue
+        else:
+            if not has_files_with_ext(target if target.is_dir() else repo_root, exts):
+                continue
+            rule_targets = scoped_paths
+        cmd = [exe, "run", "--lang", lang, "--pattern", pattern, "--json", *rule_targets]
+        try:
+            proc = subprocess.run(
+                cmd, cwd=str(repo_root), capture_output=True, text=True, timeout=scaled_timeout(20, repo_root), check=False
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {"tool": "sg", "status": "ERROR", "reason": str(exc)}
+        if proc.returncode not in (0, 1) and not proc.stdout.strip():
+            return {
+                "tool": "sg",
+                "status": "ERROR",
+                "reason": (proc.stderr or f"exit {proc.returncode}").strip()[:200],
+            }
+        try:
+            parsed = _parse_ast_grep_output(proc.stdout, rule_id, repo_root, target, only_files)
+        except ValueError as exc:
+            return {"tool": "sg", "status": "ERROR", "reason": f"invalid JSON: {exc}"}
+        for f in parsed:
+            key = (f["ruleId"], f["file"], f["line"])
+            if key not in seen:
+                seen.add(key)
+                findings.append(f)
+    return {"tool": "sg", "status": "VERIFIED", "count": len(findings), "findings": findings[:40]}
+
+
 def run_external_scanners(
     repo_root: Path, lens: str, prefix: str, plugin_root: Path, only_files: set[str] | None = None
 ) -> list[dict[str, Any]]:
@@ -292,6 +378,7 @@ def run_external_scanners(
         out.append(run_gitleaks(repo_root, prefix, only_files))
     if lens_norm in ("all", "arch", "sec", "refactor"):
         out.append(run_semgrep(repo_root, prefix, plugin_root / "config" / "semgrep-rules.yml", only_files))
+        out.append(run_ast_grep(repo_root, prefix, only_files))
     return out
 
 

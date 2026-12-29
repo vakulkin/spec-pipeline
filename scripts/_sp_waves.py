@@ -170,7 +170,9 @@ def is_e2e_stage(stage: dict[str, Any]) -> bool:
     """True when a stage heading or body explicitly targets browser E2E suites or E2E gates."""
     return bool(E2E_STAGE_RE.search(f"{stage.get('rawHeading', '')}\n{stage.get('body', '')}"))
 GATE_FULL_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?(?:\*\*|`)?Gate-Full(?:\*\*|`)?\s*:?\s*(?:\*\*)?\s*(.+)$")
+AUTOPILOT_COMMIT_OFF_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?(?:\*\*|`)?Autopilot-Commit(?:\*\*|`)?\s*:?\s*(?:\*\*)?\s*`?(?:off|false|no|manual)`?\b")
 BACKTICK_CMD_RE = re.compile(r"`([^`]+)`")
+PARALLEL_SAFE_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?(?:\*\*|`)?Parallel(?:\*\*|`)?\s*:\s*(?:\*\*|`)?safe(?:\*\*|`)?(?=\s|$|[),.;])")
 
 
 def _norm_stage_id(raw_id: str) -> str:
@@ -213,6 +215,8 @@ def parse_plan_stages(plan_path: Path, only_stages: list[str] | None = None) -> 
             continue
         next_lineno = headings[idx + 1][0] - 1 if idx + 1 < len(headings) else len(lines)
         full_body = "\n".join(lines[lineno:next_lineno]).strip()
+        active_body = "\n".join(ln for _, ln in strip_fenced_blocks(full_body.splitlines()))
+        tgt_block = _target_files_block(active_body)
         body_slice = full_body[:3500] + ("\n... [TRUNCATED: stage body > 3500 chars]" if len(full_body) > 3500 else "")
         stages.append({
             "id": stage_id,
@@ -220,6 +224,8 @@ def parse_plan_stages(plan_path: Path, only_stages: list[str] | None = None) -> 
             "rawHeading": raw_heading,
             "checked": checked,
             "body": body_slice,
+            "parallelSafe": bool(PARALLEL_SAFE_RE.search(f"{raw_heading}\n{active_body}")),
+            "targetFiles": list(dict.fromkeys(_norm_rel(m.group(1)) for m in STAGE_FILE_RE.finditer(tgt_block))),
         })
     return stages
 
@@ -381,7 +387,7 @@ def _filter_e2e(cmds: list[str]) -> tuple[list[str], list[str]]:
     return keep, skipped
 
 
-def detect_gate_commands(repo_root: Path) -> dict[str, Any]:
+def detect_gate_commands(repo_root: Path, *, allow_subprocess: bool = True) -> dict[str, Any]:
     """Detect deterministic sandbox-safe gate commands from AGENTS.md or repo manifests."""
     fast: list[str] = []
     full: list[str] = []
@@ -494,8 +500,7 @@ def detect_gate_commands(repo_root: Path) -> dict[str, Any]:
         if full:
             source = "auto"
 
-    has_py = has_files_with_ext(repo_root, (".py",))
-    if has_py and ((repo_root / "pyproject.toml").is_file() or (repo_root / "tests").is_dir()):
+    if ((repo_root / "pyproject.toml").is_file() or (repo_root / "tests").is_dir()) and has_files_with_ext(repo_root, (".py",), allow_subprocess=allow_subprocess):
         if shutil.which("ruff"):
             full.append("ruff check .")
         if (repo_root / "mypy.ini").is_file() and shutil.which("mypy"):
@@ -604,6 +609,17 @@ def unrelated_dirty_paths(git_info: dict[str, Any], plan_rel: str) -> list[str]:
     return [p for p in git_info.get("dirtyPaths", []) if p != plan]
 
 
+def is_autopilot_commit_disabled(repo_root: Path) -> bool:
+    """Return True when AGENTS.md declares Autopilot-Commit: off/false/no/manual."""
+    agents_path = repo_root / "AGENTS.md"
+    if not agents_path.is_file():
+        return False
+    text, _ = safe_read_text(agents_path)
+    if not text:
+        return False
+    return any(AUTOPILOT_COMMIT_OFF_RE.match(line) for _, line in strip_fenced_blocks(text.splitlines()))
+
+
 def maybe_wip_commit(
     repo_root: Path,
     stage_id: str,
@@ -613,6 +629,8 @@ def maybe_wip_commit(
     """Create a local checkpoint commit ONLY on non-main/master branches (never runs git push)."""
     if auto_commit_mode == "off":
         return {"status": "skipped", "reason": "auto_commit=off"}
+    if is_autopilot_commit_disabled(repo_root):
+        return {"status": "skipped", "reason": "Autopilot-Commit: off in AGENTS.md"}
     git_info = inspect_git_state(repo_root)
     if not git_info["isGit"]:
         return {"status": "skipped", "reason": "not a git repo"}
@@ -696,7 +714,8 @@ def build_stage_prompt(
     pack_block = "".join(f"\n\n{b}" for b in (pack, repomap) if b)
     return (
         f"Execute ONLY `{stage['id']}` in `{repo_root}`.\n"
-        f"Fast tests + 1x fast static/lint/dead-code pre-check before finish: {fast_note}. Forbidden here (runner runs them after `finish`): full `Gate-Full` ({full_note}), `sp-verify.py`, E2E.\n\n"
+        f"Fast tests + 1x fast static/lint/dead-code pre-check before finish: {fast_note}. Forbidden here (runner runs them after `finish`): full `Gate-Full` ({full_note}), `sp-verify.py`, E2E.\n"
+        f"In `finish`, fill `briefing` (`what`, `why`, `approach`, `nuances`) in plain language for the user walkthrough.\n\n"
         f"## Stage Spec ({stage['rawHeading']})\n{stage['body']}{pack_block}"
     )
 
@@ -716,7 +735,8 @@ def build_continue_prompt(
         f"Continue `{stage['id']}` in `{repo_root}` (`Gate: OPEN`, <=15 model turns). A previous worker ran out of budget; its edits are on disk.\n"
         f"First run `git status --short` and `git diff --stat`, then finish ONLY the remaining work. Do not redo finished edits.\n"
         f"Remaining: {remaining[:1500]}\n"
-        f"Gate: run ONLY targeted fast tests ({fast_note}); never full Gate-Full or `sp-verify.py`. Do NOT edit `{plan_rel}`; return `needs_user` on a true BLOCKER.\n\n"
+        f"Gate: run ONLY targeted fast tests ({fast_note}); never full Gate-Full or `sp-verify.py`. Do NOT edit `{plan_rel}`; return `needs_user` on a true BLOCKER.\n"
+        f"In `finish`, fill `briefing` (`what`, `why`, `approach`, `nuances`) in plain language for the user walkthrough.\n\n"
         f"## Stage Spec ({stage['rawHeading']})\n{stage['body']}{pack_block}"
     )
 

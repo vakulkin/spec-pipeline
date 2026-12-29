@@ -14,14 +14,66 @@
     "maxStopVerifyContinues": 2,
     "contextWindowTokens": 500000,
     "contextWarnTokens": 120000,
-    "contextHighTokens": 250000,
+    "contextHighTokens": 200000,
     "contextCriticalTokens": 400000,
     "enableContextNotice": true,
+    "enableAutoHandoff": true,
+    "models": {
+      "worker": "Gemini Helium (High)",
+      "retry": "Gemini Neon (High)",
+      "sync": "Gemini Helium (Medium)",
+      "handoff": "Orchestrator (Neon)"
+    },
+    "modelRegistry": {
+      "validDisplayNames": [
+        "Gemini Helium (High)",
+        "Gemini Helium (Medium)",
+        "Gemini Helium (Low)",
+        "Gemini Helium (XHigh)",
+        "Gemini Neon (High)",
+        "Gemini Neon (Medium)",
+        "Gemini Neon (Low)",
+        "Gemini Neon (XHigh)",
+        "Gemini Carbon (High)",
+        "Gemini Carbon (Medium)",
+        "Gemini Carbon (Low)",
+        "Gemini Hydrogen (High)",
+        "Gemini Hydrogen (Medium)",
+        "Gemini Hydrogen (Low)",
+        "Gemini Hydrogen (XHigh)",
+        "Orchestrator (Neon)",
+        "Orchestrator (Carbon)"
+      ],
+      "handoffSlugMap": {
+        "Orchestrator (Neon)": "gemini-4-neon-high",
+        "Orchestrator (Carbon)": "gemini-4-carbon-high",
+        "Gemini Helium (High)": "gemini-helium-high",
+        "Gemini Helium (Medium)": "gemini-helium-medium",
+        "Gemini Helium (Low)": "gemini-helium-low",
+        "Gemini Helium (XHigh)": "gemini-helium-tiered-high",
+        "Gemini Neon (High)": "gemini-4-neon-high",
+        "Gemini Neon (Medium)": "gemini-4-neon-medium",
+        "Gemini Neon (Low)": "gemini-4-neon-low",
+        "Gemini Neon (XHigh)": "gemini-4-neon-xhigh",
+        "Gemini Carbon (High)": "gemini-4-carbon-high",
+        "Gemini Carbon (Medium)": "gemini-4-carbon-medium",
+        "Gemini Carbon (Low)": "gemini-4-carbon-low",
+        "Gemini Hydrogen (High)": "gemini-4-hydrogen-high",
+        "Gemini Hydrogen (Medium)": "gemini-4-hydrogen-medium",
+        "Gemini Hydrogen (Low)": "gemini-4-hydrogen-low",
+        "Gemini Hydrogen (XHigh)": "gemini-4-hydrogen-xhigh"
+      }
+    },
     "enableMcpCheck": true,
     "enablePreflightCheck": true,
+    "updateReminderDays": 14,
+    "enableCliCompression": true,
+    "cliCompressionMode": "hybrid",
+    "autoSyncWaitMs": 10000,
+    "heavyPluginSkillThreshold": 8,
     "globalMcpAllowlist": [
       "cloudflare",
-      "gsheets"
+      "github"
     ]
   }
 }

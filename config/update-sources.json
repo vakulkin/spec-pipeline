@@ -1,0 +1,162 @@
+{
+  "schema": "spec-pipeline-update-sources",
+  "version": "5.1.0",
+  "sources": [
+    {
+      "id": "antigravity-blog",
+      "name": "Google Antigravity Blog",
+      "tier": 1,
+      "url": "https://antigravity.google/blog/",
+      "feedUrl": "https://antigravity.google/blog/rss.xml",
+      "fetchMethod": "rss",
+      "keywords": [],
+      "topics": ["antigravity", "platform", "models", "plugins", "mcp-apps", "subagents"],
+      "why": "Primary official announcements for the target runtime (Antigravity 2.0, Plugin Marketplace, MCP Apps, Gemini models, Orchestrator)."
+    },
+    {
+      "id": "antigravity-releases",
+      "name": "Google Antigravity Releases JSON",
+      "tier": 1,
+      "url": "https://antigravity.google/docs/changelog/",
+      "feedUrl": "https://antigravity.google/api/releases.json",
+      "fetchMethod": "json",
+      "keywords": [],
+      "topics": ["antigravity", "releases", "hub", "cli", "ide", "sdk", "models"],
+      "why": "Canonical version feed for Antigravity App, CLI, IDE, SDK, and model launches."
+    },
+    {
+      "id": "antigravity-cli-changelog",
+      "name": "Google Antigravity CLI Changelog",
+      "tier": 1,
+      "url": "https://antigravity.google/docs/changelog/",
+      "feedUrl": "https://raw.githubusercontent.com/google-antigravity/antigravity-cli/main/CHANGELOG.md",
+      "fetchMethod": "markdown",
+      "keywords": [],
+      "topics": ["antigravity", "cli", "changelog", "hooks", "skills", "mcp", "deprecations"],
+      "why": "Exact delta of CLI/harness breaking changes, hook contracts, MCP _meta fields, and retirements."
+    },
+    {
+      "id": "anthropic-engineering",
+      "name": "Anthropic Engineering Blog",
+      "tier": 1,
+      "url": "https://www.anthropic.com/engineering",
+      "feedUrl": "https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_engineering.xml",
+      "fetchMethod": "rss",
+      "keywords": [],
+      "fallbackSearch": true,
+      "searchQuery": "site:anthropic.com/engineering OR site:anthropic.com/research agent harness context 2026",
+      "topics": ["harness-engineering", "context-engineering", "memory", "sandboxing", "evals", "mcp"],
+      "why": "Deepest primary engineering research on long-running agent harnesses, harness pruning, containment, and tool design (via community RSS mirror)."
+    },
+    {
+      "id": "openai-engineering",
+      "name": "OpenAI News & Engineering (Codex/Agents)",
+      "tier": 1,
+      "url": "https://openai.com/index/harness-engineering/",
+      "feedUrl": "https://openai.com/news/rss.xml",
+      "fetchMethod": "rss",
+      "keywords": ["codex", "harness", "agent", "agents", "sdk", "sandbox", "kv-cache", "mcp", "skill"],
+      "topics": ["harness-engineering", "codex", "agents-sdk", "sandboxing", "kv-cache"],
+      "why": "Primary architecture posts on Codex agent loops, App Server primitives, sandbox/compute separation, and AGENTS.md practices."
+    },
+    {
+      "id": "mcp-blog",
+      "name": "Model Context Protocol (MCP) Blog",
+      "tier": 1,
+      "url": "https://blog.modelcontextprotocol.io/",
+      "feedUrl": "https://blog.modelcontextprotocol.io/index.xml",
+      "fetchMethod": "rss",
+      "keywords": [],
+      "topics": ["mcp", "protocol", "mcp-apps", "oauth", "tool-annotations", "seps"],
+      "why": "Authoritative updates on MCP spec revisions (stateless core, caching, MRTR), OAuth hardening, and tool annotation semantics."
+    },
+    {
+      "id": "mcp-ext-apps",
+      "name": "MCP Apps Extension (ext-apps)",
+      "tier": 1,
+      "url": "https://github.com/modelcontextprotocol/ext-apps",
+      "feedUrl": "https://github.com/modelcontextprotocol/ext-apps/releases.atom",
+      "fetchMethod": "atom",
+      "keywords": [],
+      "topics": ["mcp", "mcp-apps", "sep-1865", "ui"],
+      "why": "Release notes for the MCP Apps extension (ui:// sandboxed iframe + AppBridge) supported in Antigravity."
+    },
+    {
+      "id": "martinfowler-genai",
+      "name": "Martin Fowler / Thoughtworks (Exploring Gen AI)",
+      "tier": 1,
+      "url": "https://martinfowler.com/articles/exploring-gen-ai.html",
+      "feedUrl": "https://martinfowler.com/feed.atom",
+      "fetchMethod": "atom",
+      "keywords": ["ai", "llm", "agent", "harness", "spec", "context", "tdd", "coding", "genai", "mcp"],
+      "topics": ["harness-engineering", "sdd", "context-engineering", "tdd", "architecture"],
+      "why": "Skeptical, empirically grounded engineering analysis on SDD, feedforward/feedback harnesses, and cost-vs-value experiments."
+    },
+    {
+      "id": "simon-willison",
+      "name": "Simon Willison's Weblog (Agentic Engineering)",
+      "tier": 1,
+      "url": "https://simonwillison.net/guides/agentic-engineering-patterns/",
+      "feedUrl": "https://simonwillison.net/atom/everything/",
+      "fetchMethod": "atom",
+      "keywords": ["agentic", "coding-agent", "coding agent", "context", "prompt-injection", "prompt injection", "mcp", "claude-code", "claude code", "codex", "antigravity", "gemini", "harness", "sandbox", "skill"],
+      "topics": ["agentic-engineering", "coding-agents", "prompt-injection", "security", "context-engineering"],
+      "why": "High-signal practitioner notes on coding-agent patterns, Lethal Trifecta security boundaries, and rapid hands-on evaluations."
+    },
+    {
+      "id": "claude-code-changelog",
+      "name": "Claude Code Releases & Changelog",
+      "tier": 2,
+      "url": "https://code.claude.com/docs/en/changelog",
+      "feedUrl": "https://github.com/anthropics/claude-code/releases.atom",
+      "fetchMethod": "atom",
+      "keywords": [],
+      "topics": ["cross-pollination", "claude-code", "hooks", "skills", "subagents", "auto-mode"],
+      "why": "Cross-pollination ideas for lifecycle hooks, forked skill contexts, permission classifiers, and OTEL telemetry."
+    },
+    {
+      "id": "openai-codex-changelog",
+      "name": "OpenAI Codex Changelog",
+      "tier": 2,
+      "url": "https://developers.openai.com/codex/changelog",
+      "feedUrl": "https://developers.openai.com/codex/changelog/rss.xml",
+      "fetchMethod": "rss",
+      "keywords": [],
+      "topics": ["cross-pollination", "codex-cli", "sandboxing", "mcp-tool-search", "goal-mode"],
+      "why": "Clean non-alpha release stream covering Goal Mode, default-on MCP tool search, OS sandboxing, auto-review, and OpenTelemetry export."
+    },
+    {
+      "id": "cursor-changelog",
+      "name": "Cursor Changelog",
+      "tier": 2,
+      "url": "https://cursor.com/changelog",
+      "feedUrl": "https://cursor.com/changelog/rss.xml",
+      "fetchMethod": "rss",
+      "keywords": [],
+      "topics": ["cross-pollination", "cursor", "sandboxes", "security-review", "builds"],
+      "why": "Low-noise changelog for pre-warmed environment Builds, PR Security Review bots, post-deploy Rollouts monitors, and sandbox pools."
+    },
+    {
+      "id": "terminal-bench",
+      "name": "Terminal-Bench / Harbor Framework",
+      "tier": 2,
+      "url": "https://www.tbench.ai/benchmarks",
+      "feedUrl": null,
+      "fetchMethod": "search",
+      "searchQuery": "Terminal-Bench OR Harbor Framework coding agent benchmark 2026",
+      "topics": ["benchmarks", "evals", "reward-hacking", "token-economics", "harnesses"],
+      "why": "Continuous benchmark evaluating model-plus-harness pairs with run costs and hardened anti-reward-hacking verifiers."
+    },
+    {
+      "id": "owasp-agentic-security",
+      "name": "OWASP GenAI Security Project",
+      "tier": 2,
+      "url": "https://genai.owasp.org/news/",
+      "feedUrl": null,
+      "fetchMethod": "search",
+      "searchQuery": "OWASP Top 10 Agentic Applications OR Exploit Roundup MCP 2026",
+      "topics": ["security", "owasp", "asi01-asi10", "supply-chain", "prompt-injection", "mcp-security"],
+      "why": "Canonical ASI01-ASI10 threat model, Least-Agency controls, and quarterly Exploit Roundups covering agent and MCP compromises."
+    }
+  ]
+}

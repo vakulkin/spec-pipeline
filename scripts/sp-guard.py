@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import json
 import os
 import re
@@ -19,9 +20,16 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from _sp_common import (  # noqa: E402
     COMMAND_WRAPPERS,
+    GIT_GLOBAL_FLAGS,
+    GIT_GLOBAL_OPTS_WITH_ARG,
+    MAX_SHELL_DEPTH,
+    NEGATION_PREFIX_RE,
     SHELL_NAMES,
     SHELL_SEPARATORS,
+    WORKTREE_WIPE_PATHSPECS,
     atomic_write_text,
+    detect_destructive_git,
+    is_affirmative_opt_in,
     shell_c_script as _shell_c_script,
     split_shell_segments as _split_shell_segments,
     strip_command_wrappers as _strip_wrappers,
@@ -41,19 +49,7 @@ except ImportError:  # pragma: no cover (non-POSIX fallback)
 PLUGIN_ROOT = Path(os.environ.get("PLUGIN_ROOT") or SCRIPT_DIR.parent).resolve()
 DEFAULT_POLICY_PATH = PLUGIN_ROOT / "config" / "guard-policy.json"
 
-GIT_GLOBAL_OPTS_WITH_ARG = {"-c", "-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
-GIT_GLOBAL_FLAGS = {
-    "-p", "-P", "--paginate", "--no-pager", "--bare",
-    "--no-replace-objects", "--literal-pathspecs", "--glob-pathspecs",
-    "--noglob-pathspecs", "--icase-pathspecs", "--no-optional-locks",
-}
-NEGATION_PREFIX_RE = re.compile(
-    r"(?:^|[\s,.;:(\[])(?:never|don'?t|do\s+not|avoid|without|no|not|не|нельзя|никогда|запрещено)"
-    r"(?:\s+[^\s,.;:!?\n]+){0,3}\s+$",
-    re.IGNORECASE,
-)
 STOP_TOTAL_BUDGET_SEC = 17.0
-WORKTREE_WIPE_PATHSPECS = {".", "./", ":/"}  # `git checkout [<ref>] .` discards every uncommitted edit under the pathspec
 
 
 def data_dir() -> Path:
@@ -71,6 +67,10 @@ def load_policy() -> dict[str, Any]:
         "swarmOptInTokens": ["/teamwork", "/swarm", "swarm-ok"],
         "requireStopVerifyOnWrite": True,
         "maxStopVerifyContinues": 2,
+        "enableCliCompression": True,
+        "cliCompressionMode": "hybrid",
+        "autoSyncWaitMs": 10000,
+        "heavyPluginSkillThreshold": 8,
         **{k: list(v) if isinstance(v, list) else v for k, v in DEFAULT_SESSION_LIMITS.items()},
     }
     for cfg_path in (DEFAULT_POLICY_PATH, data_dir() / "guard-policy.json"):
@@ -83,24 +83,38 @@ def load_policy() -> dict[str, Any]:
         if not isinstance(loaded, dict) or not isinstance(loaded.get("limits"), dict):
             continue
         raw_lim = loaded["limits"]
-        if isinstance(raw_lim.get("maxConsecutiveToolFailures"), int) and raw_lim["maxConsecutiveToolFailures"] >= 1:
-            limits["maxConsecutiveToolFailures"] = raw_lim["maxConsecutiveToolFailures"]
-        if isinstance(raw_lim.get("maxEditedTestFilesPerTurn"), int) and raw_lim["maxEditedTestFilesPerTurn"] >= 0:
-            limits["maxEditedTestFilesPerTurn"] = raw_lim["maxEditedTestFilesPerTurn"]
-        if isinstance(raw_lim.get("maxFullTestRunsWithoutTargeted"), int) and raw_lim["maxFullTestRunsWithoutTargeted"] >= 0:
-            limits["maxFullTestRunsWithoutTargeted"] = raw_lim["maxFullTestRunsWithoutTargeted"]
-        if isinstance(raw_lim.get("allowSwarmByDefault"), bool):
-            limits["allowSwarmByDefault"] = raw_lim["allowSwarmByDefault"]
-        if isinstance(raw_lim.get("requireStopVerifyOnWrite"), bool):
-            limits["requireStopVerifyOnWrite"] = raw_lim["requireStopVerifyOnWrite"]
-        if isinstance(raw_lim.get("maxStopVerifyContinues"), int) and raw_lim["maxStopVerifyContinues"] >= 0:
-            limits["maxStopVerifyContinues"] = raw_lim["maxStopVerifyContinues"]
+        for k, lo in (
+            ("maxConsecutiveToolFailures", 1), ("maxEditedTestFilesPerTurn", 0),
+            ("maxFullTestRunsWithoutTargeted", 0), ("maxStopVerifyContinues", 0),
+            ("autoSyncWaitMs", 0), ("heavyPluginSkillThreshold", 1),
+        ):
+            if isinstance((v := raw_lim.get(k)), int) and not isinstance(v, bool) and v >= lo:
+                limits[k] = v
+        for k in ("allowSwarmByDefault", "requireStopVerifyOnWrite", "enableCliCompression"):
+            if isinstance(raw_lim.get(k), bool):
+                limits[k] = raw_lim[k]
         if isinstance((raw_toks := raw_lim.get("swarmOptInTokens")), list):
             clean_toks = [str(t).strip().lower() for t in raw_toks if isinstance(t, str) and len(t.strip()) >= 2]
             if clean_toks:
                 limits["swarmOptInTokens"] = clean_toks
+        if isinstance((m := raw_lim.get("cliCompressionMode")), str) and m.strip().lower() in ("hybrid", "trim", "off"):
+            limits["cliCompressionMode"] = m.strip().lower()
         merge_session_policy_limits(raw_lim, limits)
     return {"limits": limits}
+
+
+_TRIM_BUILDER: Any = None
+
+
+def _call_trim_overwrite(args: dict[str, Any], limits: dict[str, Any], artifact_dir: str) -> dict[str, Any]:
+    global _TRIM_BUILDER
+    if _TRIM_BUILDER is None:
+        spec = importlib.util.spec_from_file_location("_sp_trim_mod", SCRIPT_DIR / "sp-trim.py")
+        if spec and spec.loader:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _TRIM_BUILDER = getattr(mod, "build_pre_tool_overwrite", None)
+    return _TRIM_BUILDER(args, limits, PLUGIN_ROOT, artifact_dir) if _TRIM_BUILDER else {}
 
 
 def state_file_for(conversation_id: str) -> Path:
@@ -213,7 +227,6 @@ def is_in_workspaces(target_path: str, workspaces: list[str]) -> bool:
 
 FILE_PATH_KEYS = ("Path", "path", "TargetFile", "file_path", "AbsolutePath")
 FILE_TOOLS = ("edit_file", "write_file", "read_file")
-MAX_SHELL_DEPTH = 3
 
 
 def _extract_file_path(args: dict[str, Any]) -> str:
@@ -477,72 +490,6 @@ def detect_test_command_kind(cmd: str) -> str | None:
     return kind
 
 
-def detect_destructive_git(cmd: str, _depth: int = 0) -> str | None:
-    """Return canonical destructive git label if cmd (or a `bash -c` sub-script) contains a destructive git invocation."""
-    for seg in _split_shell_segments(cmd):
-        idx = _strip_wrappers(seg)
-        if idx < len(seg) and Path(seg[idx]).name.lower() in SHELL_NAMES:
-            inner = _shell_c_script(seg[idx + 1 :])
-            if inner and _depth < MAX_SHELL_DEPTH and (label := detect_destructive_git(inner, _depth + 1)):
-                return label
-            continue
-        if idx >= len(seg) or Path(seg[idx]).name.lower() != "git":
-            continue
-        idx += 1
-
-        while idx < len(seg):
-            tok = seg[idx]
-            if tok in GIT_GLOBAL_OPTS_WITH_ARG:
-                idx += 2
-                continue
-            if any(tok.startswith(opt + "=") for opt in GIT_GLOBAL_OPTS_WITH_ARG):
-                idx += 1
-                continue
-            if tok in GIT_GLOBAL_FLAGS or (tok.startswith("-C") and len(tok) > 2):
-                idx += 1
-                continue
-            break
-
-        if idx >= len(seg):
-            continue
-        sub, rest = seg[idx].lower(), seg[idx + 1 :]
-
-        if sub == "reset" and any(t == "--hard" for t in rest):
-            return "git reset --hard"
-        if sub == "clean":
-            for t in rest:
-                if t == "--force" or (t.startswith("-") and not t.startswith("--") and "f" in t[1:]):
-                    return "git clean -f"
-        if sub == "checkout":
-            if "--" in rest or any(t in ("-f", "--force") for t in rest):
-                return "git checkout --"
-            if any(t in WORKTREE_WIPE_PATHSPECS for t in rest):
-                return "git checkout ."
-        if sub == "restore":
-            staged_only = any(t in ("-S", "--staged") for t in rest) and not any(t in ("-W", "--worktree") for t in rest)
-            if not staged_only:
-                return "git restore"
-        if sub == "branch" and any(t == "-D" for t in rest):
-            return "git branch -D"
-        if sub == "push":
-            for t in rest:
-                if t == "--force-with-lease" or t.startswith("--force-with-lease="):
-                    continue
-                if t in ("-f", "--force") or (not t.startswith("-") and t.startswith("+") and len(t) > 1):
-                    return "git push --force"
-    return None
-
-
-def is_affirmative_opt_in(user_text: str, token: str) -> bool:
-    """Return True if token appears in user_text without an immediate negation prefix."""
-    pattern = re.compile(r"(?<![A-Za-z0-9_/-])" + re.escape(token) + r"(?![A-Za-z0-9_/-])", re.IGNORECASE)
-    for m in pattern.finditer(user_text):
-        prefix = user_text[max(0, m.start() - 32) : m.start()]
-        if not NEGATION_PREFIX_RE.search(prefix):
-            return True
-    return False
-
-
 def handle_pre_tool_use(payload: dict[str, Any], policy: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
     tc = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
     tool_name = str(tc.get("name") or "")
@@ -573,6 +520,12 @@ def handle_pre_tool_use(payload: dict[str, Any], policy: dict[str, Any], state: 
                     "test command (Gate-Fast) first, then run the full test suite (Gate-Full) once at the final gate."
                 ),
             }
+        try:
+            art_dir = str(payload.get("artifactDirectoryPath") or payload.get("artifactDir") or "").strip()
+            if (overwrite := _call_trim_overwrite(args, limits, art_dir)):
+                return {"decision": "allow", "overwrite": overwrite}
+        except (OSError, ValueError, RuntimeError, ImportError, AttributeError, TypeError):
+            return {"decision": "allow"}
 
     if tool_name == "swarm" and args.get("action") == "add":
         allow_default = bool(limits.get("allowSwarmByDefault", False))

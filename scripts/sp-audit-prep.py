@@ -23,6 +23,7 @@ from _sp_common import (  # noqa: E402
     QUOTED_STR_RE,
     SCAN_EXTS,
     WALK_SKIP_DIRS,
+    find_ast_grep,
     list_prod_files,
     list_repo_files,
     resolve_repo_root,
@@ -78,7 +79,7 @@ PERF_CLEANUP_RE = re.compile(
     r"\b(?:onBeforeUnmount|onUnmounted|clearInterval|removeEventListener|disconnect|revokeObjectURL|AbortController)\b"
     r"|\b(?:abort|dispose|destroy)\s*\(|\breturn\s*\(\s*\)\s*=>"
 )
-OPTIONAL_TOOLS = ("rg", "semgrep", "jscpd", "gitleaks", "knip", "eslint", "ruff")
+OPTIONAL_TOOLS = ("rg", "semgrep", "sg", "jscpd", "gitleaks", "knip", "eslint", "ruff")
 
 # Risk-first text order + caps for noisy sections so DIGEST_CAPS["crosscut"] never truncates sec/perf hits.
 CROSSCUT_PRINT_ORDER = (
@@ -182,7 +183,10 @@ def _extract_spec_outline(repo_root: Path) -> dict[str, Any]:
 
 def _detect_optional_tools(repo_root: Path) -> dict[str, bool]:
     nm_bin = repo_root / "node_modules" / ".bin"
-    return {tool: bool(shutil.which(tool) or (nm_bin / tool).is_file()) for tool in OPTIONAL_TOOLS}
+    return {
+        tool: (bool(find_ast_grep(repo_root)) if tool == "sg" else bool(shutil.which(tool) or (nm_bin / tool).is_file()))
+        for tool in OPTIONAL_TOOLS
+    }
 
 
 def cmd_outline(repo_root: Path, monolith_loc: int, prefix: str, as_json: bool, compact: bool = False) -> int:
@@ -403,6 +407,10 @@ def cmd_crosscut(
                     print(f"    {f['file']}:{f['line']} [{f['severity']}/{f['ruleId']}] {f['message']}")
                 if i_cnt:
                     print(f"    (+{i_cnt} INFO finding(s) collapsed; run with --json for full list)")
+            elif tool == "sg":
+                print(f"  sg: VERIFIED (matches={res['count']})")
+                for f in res.get("findings", [])[:20]:
+                    print(f"    {f['file']}:{f['line']} [{f['ruleId']}] {f['message']}")
 
     for cat in CROSSCUT_PRINT_ORDER:
         items = by_category[cat]

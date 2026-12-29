@@ -7,13 +7,14 @@ sure it is (definition found / usage only / 0 hits) so agents know when a quick 
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import shutil
 import subprocess
 from pathlib import Path
 
-from _sp_common import _keep_repo_path, list_repo_files
+from _sp_common import _keep_repo_path, find_ast_grep, list_repo_files
 from _sp_repomap import build_repomap
 from _sp_symbols import load_tags
 
@@ -333,6 +334,61 @@ def _git_changed(repo: Path, limit: int = 8) -> list[str]:
     return paths[:limit]
 
 
+def _detect_ast_grep() -> str | None:
+    return find_ast_grep()
+
+
+def _sg_ast_hits(repo: Path, kws: list[str], limit: int = 4) -> list[str]:
+    """Run optional scoped ast-grep (`sg`) lookup for identifier keywords; skip cleanly if absent or failing."""
+    exe = _detect_ast_grep()
+    if not exe or not kws:
+        return []
+    hits: list[str] = []
+    seen: set[str] = set()
+    for kw in kws[:3]:
+        if "/" in kw or "." in kw:
+            continue
+        try:
+            proc = subprocess.run(
+                [exe, "run", "--pattern", kw, "--json", "."],
+                cwd=str(repo),
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+        raw = proc.stdout.strip()
+        if not raw:
+            continue
+        try:
+            loaded = json.loads(raw)
+        except ValueError:
+            continue
+        items = loaded if isinstance(loaded, list) else (loaded.get("matches") or [] if isinstance(loaded, dict) else [])
+        parsed: list[tuple[str, int, str]] = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            rel = str(it.get("file") or it.get("path") or "").removeprefix("./").replace("\\", "/")
+            if not rel:
+                continue
+            rng = it.get("range") if isinstance(it.get("range"), dict) else {}
+            start = rng.get("start") if isinstance(rng.get("start"), dict) else {}
+            lineno = (int(start.get("line") or 0) + 1) if "line" in start else int(it.get("line") or 0)
+            ptr = f"{rel}:{lineno}" if lineno > 0 else rel
+            parsed.append((rel, lineno, ptr))
+        parsed.sort(key=lambda t: (t[0], t[1], t[2]))
+        for _, _, ptr in parsed:
+            if ptr not in seen:
+                seen.add(ptr)
+                hits.append(ptr)
+            if len(hits) >= limit:
+                return hits
+    return hits
+
+
 def _normalize_focus(repo: Path, focus_files: list[str]) -> list[str]:
     """User-open/attached files -> existing repo-relative paths (absolute inputs outside the repo are dropped)."""
     out: list[str] = []
@@ -440,6 +496,9 @@ def build_context_pack(
         ranked = _rank_plain_files([w for w in search_kws if w in plain], hits_map, repo_files)
         if ranked:
             lines.append("- prose words, files ranked by rarity (name match weighs 2x): " + ", ".join(f"{f}" for f, _ in ranked))
+    ast_hits = _sg_ast_hits(repo, [k for k in search_kws if k not in plain])
+    if ast_hits:
+        lines.append("- AST hints (sg): " + ", ".join(ast_hits))
     head = "## Context Pack (deterministic `rg` index; DEF = definition, read that window; usage lines are exact; search only if a pointer is missing or marked unconfirmed)\n"
     if focused:
         head += "Files focused by the user (open in editor / attached; read these first, large ones by window):\n"

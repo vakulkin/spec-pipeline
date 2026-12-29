@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -19,6 +21,7 @@ if scripts_dir not in sys.path:
 
 import _sp_waves as waves  # noqa: E402
 from _sp_common import list_prod_files  # noqa: E402
+from _sp_session_hooks import load_model_registry, load_raw_model_limits  # noqa: E402
 
 STAGE_RESULT_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -27,15 +30,62 @@ STAGE_RESULT_SCHEMA: dict[str, Any] = {
         "summary": {"type": "string"},
         "blocker": {"type": "string"},
         "changed_files": {"type": "array", "items": {"type": "string"}},
+        "briefing": {
+            "type": "object",
+            "properties": {
+                "what": {"type": "string"},
+                "why": {"type": "string"},
+                "approach": {"type": "string"},
+                "nuances": {"type": "string"},
+            },
+        },
     },
     "required": ["status", "summary", "blocker", "changed_files"],
 }
-VALID_MODELS = {"inherit", "pro", "flash", "flash_lite"}
+def resolve_strict_models(plugin_root: Path, run_args: dict[str, Any]) -> dict[str, str]:
+    """Resolve worker/retry/sync models strictly from limits.models and limits.modelRegistry."""
+    raw_dd = str(run_args.get("data_dir") or os.environ.get("PLUGIN_DATA", "")).strip()
+    data_dir = Path(raw_dd) if raw_dd else None
+    models = load_raw_model_limits(plugin_root, data_dir=data_dir)
+    valid_names: frozenset[str] = load_model_registry(plugin_root, data_dir=data_dir)["validDisplayNames"]
+    resolved: dict[str, str] = {}
+    for key in ("worker", "retry", "sync"):
+        arg_key = f"{key}_model"
+        raw = run_args[arg_key] if (arg_key in run_args and run_args[arg_key] is not None) else models.get(key)
+        val = raw.strip() if isinstance(raw, str) else ""
+        if not val or val not in valid_names:
+            raise ValueError(
+                f"Invalid or missing limits.models.{key} ({raw!r}); configure a valid model name in config/guard-policy.json under limits.models / limits.modelRegistry."
+            )
+        resolved[key] = val
+    return resolved
 
 
-def _resolve_model(raw: Any, default: str) -> str:
-    val = str(raw or "").strip().lower()
-    return val if val in VALID_MODELS else default
+def group_stage_batches(stages: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Group adjacent Parallel: safe stages with strictly disjoint targetFiles into concurrent batches."""
+    batches: list[list[dict[str, Any]]] = []
+    i = 0
+    while i < len(stages):
+        cur = stages[i]
+        cur_files = set(cur.get("targetFiles") or [])
+        if not cur.get("parallelSafe") or not cur_files:
+            batches.append([cur])
+            i += 1
+            continue
+        batch = [cur]
+        used_files = set(cur_files)
+        j = i + 1
+        while j < len(stages):
+            nxt = stages[j]
+            nxt_files = set(nxt.get("targetFiles") or [])
+            if not nxt.get("parallelSafe") or not nxt_files or not nxt_files.isdisjoint(used_files):
+                break
+            batch.append(nxt)
+            used_files.update(nxt_files)
+            j += 1
+        batches.append(batch)
+        i = j
+    return batches
 
 
 def _gate_failure_sig(gate_res: dict[str, Any]) -> tuple[str, str]:
@@ -68,6 +118,49 @@ def _safe_tokens_used() -> dict[str, Any] | None:
         return None
 
 
+def _build_stage_briefing(
+    stage: dict[str, Any],
+    res: dict[str, Any],
+    fix_res: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    raw_b = res.get("briefing") if isinstance(res.get("briefing"), dict) else {}
+    summary = str(res.get("summary") or "").strip()
+    what = str(raw_b.get("what") or summary).strip()
+    why = str(raw_b.get("why") or "").strip()
+    approach = str(raw_b.get("approach") or "").strip()
+    nuances = str(raw_b.get("nuances") or "").strip()
+    changed = list(res.get("changed_files") or [])
+    if isinstance(fix_res, dict):
+        fix_b = fix_res.get("briefing") if isinstance(fix_res.get("briefing"), dict) else {}
+        fix_note = str(fix_b.get("what") or fix_res.get("summary") or "").strip()
+        if fix_note:
+            nuances = f"{nuances} Retry fix: {fix_note}".strip()
+        for f in fix_res.get("changed_files") or []:
+            if f not in changed:
+                changed.append(f)
+    return {
+        "stage": stage["id"],
+        "heading": stage["rawHeading"],
+        "summary": summary,
+        "what": what,
+        "why": why,
+        "approach": approach,
+        "nuances": nuances,
+        "changedFiles": changed,
+    }
+
+
+def _format_briefing_log(sid: str, briefing: dict[str, Any]) -> str:
+    parts: list[str] = []
+    if briefing.get("what"):
+        parts.append(str(briefing["what"]))
+    if briefing.get("why"):
+        parts.append(f"Why: {briefing['why']}")
+    if briefing.get("approach"):
+        parts.append(f"Approach: {briefing['approach']}")
+    return f"BRIEFING {sid}: " + " | ".join(parts)
+
+
 async def run_waves() -> None:
     raw_repo = args.get("repo_root") or (WORKSPACES[0] if WORKSPACES else ".")
     lock_root = Path(str(raw_repo)).resolve()
@@ -80,7 +173,7 @@ async def run_waves() -> None:
     max_seconds = max(0, int(args.get("max_seconds") or 0))
     wb = globals().get("with_budget")
     budget_exc = globals().get("BudgetExceeded")
-    progress: dict[str, Any] = {"completed": [], "changedFiles": [], "commits": []}
+    progress: dict[str, Any] = {"completed": [], "changedFiles": [], "commits": [], "stageBriefings": []}
     try:
         if (max_tokens > 0 or max_seconds > 0) and callable(wb):
             wb_kwargs: dict[str, Any] = {}
@@ -99,6 +192,7 @@ async def run_waves() -> None:
                         "haltedDetail": str(exc),
                         "changedFiles": progress["changedFiles"],
                         "commits": progress["commits"],
+                        "stageBriefings": progress["stageBriefings"],
                         "finalSyncRan": False,
                         "tokensUsed": _safe_tokens_used(),
                     }, ensure_ascii=False))
@@ -132,9 +226,24 @@ async def _run_waves_locked(progress: dict[str, Any] | None = None) -> None:
     auto_commit_mode = str(args.get("auto_commit") or "auto").strip().lower()
     run_final_sync = bool(args.get("run_final_sync", True))
     worker_type = str(args.get("worker_type") or "sp-wave-worker").strip() or "sp-wave-worker"
-    worker_model = _resolve_model(args.get("worker_model"), "flash")
-    retry_model = _resolve_model(args.get("retry_model"), "pro" if worker_model == "flash" else worker_model)
-    sync_model = _resolve_model(args.get("sync_model"), "flash")
+    try:
+        model_cfg = resolve_strict_models(plugin_root, args)
+    except ValueError as exc:
+        log(f"HALT: invalid_model_config ({exc})")
+        print(json.dumps({
+            "completed": [],
+            "haltedReason": "invalid_model_config",
+            "haltedDetail": str(exc),
+            "changedFiles": [],
+            "commits": [],
+            "stageBriefings": [],
+            "finalSyncRan": False,
+            "tokensUsed": _safe_tokens_used(),
+        }, ensure_ascii=False, indent=2))
+        return
+    worker_model = model_cfg["worker"]
+    retry_model = model_cfg["retry"]
+    sync_model = model_cfg["sync"]
     max_files = max(1, int(args.get("max_files", 6)))
     allow_oversize = bool(args.get("allow_oversize", False))
     max_continuations = max(0, int(args.get("max_continuations", 1)))
@@ -221,32 +330,22 @@ async def _run_waves_locked(progress: dict[str, Any] | None = None) -> None:
     unverified_e2e_stages: list[str] = []
     commits: list[dict[str, Any]] = progress["commits"] if progress is not None else []
     changed_all: list[str] = progress["changedFiles"] if progress is not None else []
+    stage_briefings: list[dict[str, Any]] = progress["stageBriefings"] if progress is not None else []
     gate_timings: list[dict[str, Any]] = []
     retries_count = 0
     continuations_count = 0
     halted_reason: str | None = None
     halted_detail: str = ""
 
-    for stage in stages:
-        sid = stage["id"]
-        waves.heartbeat_run_lock(repo_root)
-        if waves.verify_stage_marked_done(plan_path, sid):
-            log(f"SKIP {sid}: already [x] in {plan_rel} (no duplicate run)")
-            continue
-        stage_files = waves.count_stage_files(stage["body"])
-        if len(stage_files) > max_files and not allow_oversize:
-            halted_reason = f"{sid}_stage_too_large"
-            halted_detail = f"{len(stage_files)} files (> {max_files}): {', '.join(stage_files[:12])}. Re-split via /sp-plan or pass allow_oversize."
-            log(f"HALT {sid}: {halted_detail}")
-            break
-        phase(sid)
-        prompt = waves.build_stage_prompt(stage, repo_root, plan_rel, fast_cmds, gate_cmds, plugin_root=plugin_root)
+    async def _run_stage_agent(st: dict[str, Any], workspace: str) -> dict[str, Any]:
+        nonlocal continuations_count
+        prompt = waves.build_stage_prompt(st, repo_root, plan_rel, fast_cmds, gate_cmds, plugin_root=plugin_root)
         res = await agent(
             prompt,
             schema=STAGE_RESULT_SCHEMA,
-            role=f"Wave {sid}",
+            role=f"Wave {st['id']}",
             type_name=worker_type,
-            workspace="inherit",
+            workspace=workspace,
             model=worker_model,
         )
         cont = 0
@@ -259,109 +358,166 @@ async def _run_waves_locked(progress: dict[str, Any] | None = None) -> None:
             cont += 1
             continuations_count += 1
             waves.heartbeat_run_lock(repo_root)
-            log(f"CONTINUE {sid} (#{cont}): budget exhausted, one continuation worker")
+            log(f"CONTINUE {st['id']} (#{cont}): budget exhausted, one continuation worker")
             for f in res.get("changed_files") or []:
                 if f not in changed_all:
                     changed_all.append(f)
             res = await agent(
                 waves.build_continue_prompt(
-                    stage, repo_root, plan_rel, str(res.get("blocker")), fast_cmds, plugin_root=plugin_root
+                    st, repo_root, plan_rel, str(res.get("blocker")), fast_cmds, plugin_root=plugin_root
                 ),
                 schema=STAGE_RESULT_SCHEMA,
-                role=f"Continue {sid}",
+                role=f"Continue {st['id']}",
                 type_name=worker_type,
-                workspace="inherit",
+                workspace=workspace,
                 model=worker_model,
             )
+        return res
 
-        for f in res.get("changed_files") or []:
-            if f not in changed_all:
-                changed_all.append(f)
-
-        if res.get("status") != "done":
-            halted_reason = f"{sid}_{res.get('status', 'failed')}"
-            halted_detail = str(res.get("blocker") or res.get("summary") or "agent stopped")
-            log(f"HALT {sid}: status={res.get('status')} detail={halted_detail}")
-            break
-
+    async def _run_gate_with_retries(
+        label: str, retry_stage: dict[str, Any]
+    ) -> tuple[dict[str, Any], dict[str, Any] | None, str | None, str]:
+        nonlocal retries_count
         gate_res = waves.run_deterministic_gate(repo_root, plugin_root, gate_cmds, timeout_sec=gate_timeout)
         for r in gate_res.get("results") or []:
-            gate_timings.append({"stage": sid, "cmd": r["cmd"], "elapsedSec": r.get("elapsedSec", 0.0), "passed": r["passed"]})
+            gate_timings.append({"stage": label, "cmd": r["cmd"], "elapsedSec": r.get("elapsedSec", 0.0), "passed": r["passed"]})
         attempt = 0
         progress_bonus_used = False
+        fix_res_last: dict[str, Any] | None = None
         prev_sig = _gate_failure_sig(gate_res)
         while not gate_res["passed"] and attempt < max_retries:
             attempt += 1
             retries_count += 1
             waves.heartbeat_run_lock(repo_root)
             failed_check = str(gate_res.get("failedSegment") or gate_res.get("failedCmd") or "gate")
-            log(f"RETRY {sid} (#{attempt}, model={retry_model}): failedCmd={failed_check}")
+            log(f"RETRY {label} (#{attempt}, model={retry_model}): failedCmd={failed_check}")
             retry_prompt = waves.build_retry_prompt(
-                stage, repo_root, plan_rel, failed_check, gate_res["errorTail"], plugin_root=plugin_root
+                retry_stage, repo_root, plan_rel, failed_check, gate_res["errorTail"], plugin_root=plugin_root
             )
             fix_res = await agent(
                 retry_prompt,
                 schema=STAGE_RESULT_SCHEMA,
-                role=f"Fix {sid}",
+                role=f"Fix {label}",
                 type_name=worker_type,
                 workspace="inherit",
                 model=retry_model,
             )
+            fix_res_last = fix_res
             for f in fix_res.get("changed_files") or []:
                 if f not in changed_all:
                     changed_all.append(f)
             if fix_res.get("status") != "done":
-                halted_reason = f"{sid}_retry_{fix_res.get('status', 'failed')}"
-                halted_detail = str(fix_res.get("blocker") or fix_res.get("summary") or "retry stopped")
-                break
+                return gate_res, fix_res_last, f"{label}_retry_{fix_res.get('status', 'failed')}", str(
+                    fix_res.get("blocker") or fix_res.get("summary") or "retry stopped"
+                )
             gate_res = waves.run_deterministic_gate(repo_root, plugin_root, gate_cmds, timeout_sec=gate_timeout)
             for r in gate_res.get("results") or []:
-                gate_timings.append({"stage": sid, "cmd": r["cmd"], "elapsedSec": r.get("elapsedSec", 0.0), "passed": r["passed"]})
+                gate_timings.append({"stage": label, "cmd": r["cmd"], "elapsedSec": r.get("elapsedSec", 0.0), "passed": r["passed"]})
             if not gate_res["passed"]:
                 new_sig = _gate_failure_sig(gate_res)
                 if attempt >= max_retries and max_retries > 0 and not progress_bonus_used and new_sig != prev_sig:
                     progress_bonus_used = True
                     attempt -= 1
                     log(
-                        f"RETRY-PROGRESS {sid}: gate advanced ({prev_sig[1] or prev_sig[0]} -> "
+                        f"RETRY-PROGRESS {label}: gate advanced ({prev_sig[1] or prev_sig[0]} -> "
                         f"{new_sig[1] or new_sig[0]}), granting 1 bonus retry"
                     )
                 prev_sig = new_sig
-
-        if halted_reason:
-            log(f"HALT {sid}: {halted_detail}")
-            break
         if not gate_res["passed"]:
-            halted_reason = f"{sid}_gate_failed"
             err_tail = str(gate_res.get("errorTail") or "")
             if len(err_tail) > 1400:
                 err_tail = err_tail[:300] + "\n... (truncated) ...\n" + err_tail[-1050:]
-            halted_detail = f"failedCmd={gate_res['failedCmd']}\n{err_tail}"
-            log(f"HALT {sid}: {halted_detail}")
+            return gate_res, fix_res_last, f"{label}_gate_failed", f"failedCmd={gate_res['failedCmd']}\n{err_tail}"
+        return gate_res, fix_res_last, None, ""
+
+    for raw_batch in group_stage_batches(stages):
+        batch: list[dict[str, Any]] = []
+        for st in raw_batch:
+            if waves.verify_stage_marked_done(plan_path, st["id"]):
+                log(f"SKIP {st['id']}: already [x] in {plan_rel} (no duplicate run)")
+            else:
+                batch.append(st)
+        if not batch:
+            continue
+        waves.heartbeat_run_lock(repo_root)
+        for st in batch:
+            stage_files = waves.count_stage_files(st["body"])
+            if len(stage_files) > max_files and not allow_oversize:
+                halted_reason = f"{st['id']}_stage_too_large"
+                halted_detail = f"{len(stage_files)} files (> {max_files}): {', '.join(stage_files[:12])}. Re-split via /sp-plan or pass allow_oversize."
+                log(f"HALT {st['id']}: {halted_detail}")
+                break
+        if halted_reason:
             break
 
-        if gate_info["skippedE2e"] and waves.is_e2e_stage(stage):
-            unverified_e2e_stages.append(sid)
-            log(
-                f"DEFERRED-E2E {sid}: non-E2E checks passed; left [ ] in {plan_rel} "
-                f"until E2E runs ({', '.join(gate_info['skippedE2e'])})"
-            )
-            commit_res = waves.maybe_wip_commit(repo_root, sid, str(res.get("summary") or ""), auto_commit_mode)
-            commits.append({"stage": sid, **commit_res})
-            log(f"DONE {sid} (E2E pending) | WIP-commit={commit_res['status']} ({commit_res.get('sha') or commit_res.get('reason', '')})")
+        batch_ids = [s["id"] for s in batch]
+        batch_label = "+".join(batch_ids)
+        phase(batch_label)
+        if len(batch) > 1:
+            log(f"PARALLEL BATCH {batch_label}: launching {len(batch)} disjoint stages in workspace=share")
+            par_fn = globals().get("parallel")
+            if callable(par_fn):
+                batch_results = list(await par_fn(batch, lambda st: _run_stage_agent(st, "share")))
+            else:
+                batch_results = list(await asyncio.gather(*(_run_stage_agent(st, "share") for st in batch)))
         else:
-            waves.mark_stage_done(plan_path, sid)
-            if not waves.verify_stage_marked_done(plan_path, sid):
-                halted_reason = f"{sid}_plan_mark_failed"
-                halted_detail = f"could not mark {sid} as [x] in {plan_rel} after Gate-Full passed"
-                log(f"HALT {sid}: {halted_detail}")
-                break
-            log(f"AUTO-CHECK {sid}: deterministic gate passed; marked [x] in {plan_rel}")
+            batch_results = [await _run_stage_agent(batch[0], "inherit")]
 
-            commit_res = waves.maybe_wip_commit(repo_root, sid, str(res.get("summary") or ""), auto_commit_mode)
-            commits.append({"stage": sid, **commit_res})
-            completed.append(sid)
-            log(f"DONE {sid} | WIP-commit={commit_res['status']} ({commit_res.get('sha') or commit_res.get('reason', '')})")
+        for st, res in zip(batch, batch_results):
+            for f in res.get("changed_files") or []:
+                if f not in changed_all:
+                    changed_all.append(f)
+        failed_pair = next(((st, res) for st, res in zip(batch, batch_results) if res.get("status") != "done"), None)
+        if failed_pair is not None:
+            f_st, f_res = failed_pair
+            halted_reason = f"{f_st['id']}_{f_res.get('status', 'failed')}"
+            halted_detail = str(f_res.get("blocker") or f_res.get("summary") or "agent stopped")
+            log(f"HALT {f_st['id']}: status={f_res.get('status')} detail={halted_detail}")
+            break
+
+        retry_stage = batch[0] if len(batch) == 1 else {
+            "id": batch_label,
+            "rawHeading": " + ".join(s["rawHeading"] for s in batch),
+            "body": "\n\n".join(s["body"] for s in batch),
+        }
+        _, fix_res_last, halted_reason, halted_detail = await _run_gate_with_retries(batch_label, retry_stage)
+        if halted_reason:
+            log(f"HALT {batch_label}: {halted_detail}")
+            break
+
+        summaries: list[str] = []
+        marked_any = False
+        for st, res in zip(batch, batch_results):
+            sid = st["id"]
+            summaries.append(str(res.get("summary") or ""))
+            if gate_info["skippedE2e"] and waves.is_e2e_stage(st):
+                unverified_e2e_stages.append(sid)
+                briefing = _build_stage_briefing(st, res, fix_res_last)
+                stage_briefings.append(briefing)
+                log(_format_briefing_log(sid, briefing))
+                log(
+                    f"DEFERRED-E2E {sid}: non-E2E checks passed; left [ ] in {plan_rel} "
+                    f"until E2E runs ({', '.join(gate_info['skippedE2e'])})"
+                )
+            else:
+                waves.mark_stage_done(plan_path, sid)
+                if not waves.verify_stage_marked_done(plan_path, sid):
+                    halted_reason = f"{sid}_plan_mark_failed"
+                    halted_detail = f"could not mark {sid} as [x] in {plan_rel} after Gate-Full passed"
+                    log(f"HALT {sid}: {halted_detail}")
+                    break
+                marked_any = True
+                log(f"AUTO-CHECK {sid}: deterministic gate passed; marked [x] in {plan_rel}")
+                briefing = _build_stage_briefing(st, res, fix_res_last)
+                stage_briefings.append(briefing)
+                log(_format_briefing_log(sid, briefing))
+                completed.append(sid)
+        if halted_reason:
+            break
+        commit_res = waves.maybe_wip_commit(repo_root, batch_label, "; ".join(s for s in summaries if s), auto_commit_mode)
+        commits.append({"stage": batch_label, **commit_res})
+        tag = "" if marked_any else " (E2E pending)"
+        log(f"DONE {batch_label}{tag} | WIP-commit={commit_res['status']} ({commit_res.get('sha') or commit_res.get('reason', '')})")
 
     final_sync_report = ""
     final_sync_ran = False
@@ -397,6 +553,7 @@ async def _run_waves_locked(progress: dict[str, Any] | None = None) -> None:
         "haltedDetail": halted_detail,
         "changedFiles": changed_all,
         "commits": commits,
+        "stageBriefings": stage_briefings,
         "skippedE2e": gate_info["skippedE2e"],
         "unverifiedE2eStages": unverified_e2e_stages,
         "finalSyncRan": final_sync_ran,

@@ -1,0 +1,530 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';">
+<title>Spec Pipeline</title>
+<style>
+:root {
+  --sp-bg: var(--color-background-primary, #f7f8fa);
+  --sp-card: var(--color-background-secondary, #ffffff);
+  --sp-subtle: var(--color-background-tertiary, #eef1f5);
+  --sp-text: var(--color-text-primary, #171a21);
+  --sp-muted: var(--color-text-secondary, #5a6270);
+  --sp-border: var(--color-border-primary, #d9dfe8);
+  --sp-ok-bg: var(--color-background-success, #e7f6ec);
+  --sp-ok-fg: var(--color-text-success, #166534);
+  --sp-warn-bg: var(--color-background-warning, #fef3c7);
+  --sp-warn-fg: var(--color-text-warning, #92400e);
+  --sp-bad-bg: var(--color-background-danger, #fee2e2);
+  --sp-bad-fg: var(--color-text-danger, #991b1b);
+  --sp-accent: var(--color-ring-primary, #2563eb);
+  --sp-font: var(--font-sans, system-ui, -apple-system, sans-serif);
+}
+html[data-theme="dark"] {
+  --sp-bg: var(--color-background-primary, #111318);
+  --sp-card: var(--color-background-secondary, #1a1e26);
+  --sp-subtle: var(--color-background-tertiary, #242934);
+  --sp-text: var(--color-text-primary, #eef1f6);
+  --sp-muted: var(--color-text-secondary, #9aa4b4);
+  --sp-border: var(--color-border-primary, #2d3442);
+  --sp-ok-bg: var(--color-background-success, #132c1d);
+  --sp-ok-fg: var(--color-text-success, #6ee7a0);
+  --sp-warn-bg: var(--color-background-warning, #35270b);
+  --sp-warn-fg: var(--color-text-warning, #fcd34d);
+  --sp-bad-bg: var(--color-background-danger, #361719);
+  --sp-bad-fg: var(--color-text-danger, #fca5a5);
+  --sp-accent: var(--color-ring-primary, #60a5fa);
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  padding: 12px;
+  background: var(--sp-bg);
+  color: var(--sp-text);
+  font-family: var(--sp-font);
+  font-size: 13px;
+  line-height: 1.45;
+}
+.shell { max-width: 980px; margin: 0 auto; display: flex; flex-direction: column; gap: 10px; }
+.topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--sp-card);
+  border: 1px solid var(--sp-border);
+  border-radius: 10px;
+}
+.brand { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.brand h1 { margin: 0; font-size: 15px; font-weight: 650; letter-spacing: -0.01em; }
+.meta { font-size: 11px; color: var(--sp-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.actions { display: flex; align-items: center; gap: 8px; }
+.btn {
+  appearance: none;
+  border: 1px solid var(--sp-border);
+  background: var(--sp-subtle);
+  color: var(--sp-text);
+  font-family: var(--sp-font);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 11px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+.btn:hover { border-color: var(--sp-accent); }
+.btn:disabled { opacity: 0.55; cursor: wait; }
+.badge {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  letter-spacing: 0.02em;
+}
+.badge-ok { background: var(--sp-ok-bg); color: var(--sp-ok-fg); }
+.badge-warn { background: var(--sp-warn-bg); color: var(--sp-warn-fg); }
+.badge-bad { background: var(--sp-bad-bg); color: var(--sp-bad-fg); }
+.badge-muted { background: var(--sp-subtle); color: var(--sp-muted); }
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+.card {
+  background: var(--sp-card);
+  border: 1px solid var(--sp-border);
+  border-radius: 10px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.card-wide { grid-column: 1 / -1; }
+.card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.card-title { margin: 0; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--sp-muted); }
+.kpi-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(84px, 1fr)); gap: 8px; }
+.kpi { background: var(--sp-subtle); border-radius: 8px; padding: 8px; }
+.kpi-label { font-size: 10px; color: var(--sp-muted); text-transform: uppercase; letter-spacing: 0.03em; }
+.kpi-val { font-size: 16px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
+.progress-track { width: 100%; height: 8px; background: var(--sp-subtle); border-radius: 999px; overflow: hidden; }
+.progress-fill { height: 100%; background: var(--sp-accent); border-radius: 999px; transition: width 160ms ease; }
+.stage-list, .msg-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 5px; }
+.stage-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: var(--sp-subtle);
+  font-size: 12px;
+}
+.stage-left { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.stage-id { font-weight: 650; white-space: nowrap; }
+.stage-title { color: var(--sp-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.msg-item {
+  padding: 6px 8px;
+  border-radius: 7px;
+  font-size: 12px;
+  background: var(--sp-subtle);
+  word-break: break-word;
+}
+.msg-warn { background: var(--sp-warn-bg); color: var(--sp-warn-fg); }
+.msg-bad { background: var(--sp-bad-bg); color: var(--sp-bad-fg); }
+.table-wrap { width: 100%; overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 5px 6px; border-bottom: 1px solid var(--sp-border); }
+th { font-size: 11px; color: var(--sp-muted); font-weight: 650; }
+tr:last-child td { border-bottom: 0; }
+.num { text-align: right; }
+.empty { color: var(--sp-muted); font-size: 12px; }
+.status-line { font-size: 11px; color: var(--sp-muted); padding: 0 2px; }
+.status-err { color: var(--sp-bad-fg); }
+.dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 7px; background: var(--sp-muted); }
+.dot-ok { background: var(--sp-ok-fg); }
+@media (max-width: 440px) {
+  body { padding: 8px; }
+  .topbar { padding: 8px 10px; }
+  .card { padding: 10px; }
+}
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="topbar">
+    <div class="brand">
+      <h1 id="app-title">Spec Pipeline</h1>
+      <div class="meta" id="app-meta">Waiting for host snapshot...</div>
+    </div>
+    <div class="actions">
+      <span class="badge badge-muted" id="top-verify">IDLE</span>
+      <button type="button" class="btn" id="refresh-btn">Refresh</button>
+    </div>
+  </header>
+
+  <main class="grid">
+    <section class="card">
+      <div class="card-head">
+        <h2 class="card-title">PLAN.md Progress</h2>
+        <span class="badge badge-muted" id="plan-badge">0/0</span>
+      </div>
+      <div class="progress-track"><div class="progress-fill" id="plan-bar" style="width:0%"></div></div>
+      <div class="meta" id="plan-summary">No PLAN.md loaded</div>
+      <ul class="stage-list" id="stage-list"></ul>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2 class="card-title">Telemetry</h2>
+        <span class="badge badge-muted" id="tel-version">v-</span>
+      </div>
+      <div class="kpi-row">
+        <div class="kpi"><div class="kpi-label">msC%</div><div class="kpi-val" id="kpi-msc">-</div></div>
+        <div class="kpi"><div class="kpi-label">Cold%</div><div class="kpi-val" id="kpi-cold">-</div></div>
+        <div class="kpi"><div class="kpi-label">Tokens/Task</div><div class="kpi-val" id="kpi-tok">-</div></div>
+        <div class="kpi"><div class="kpi-label">Avg Turns</div><div class="kpi-val" id="kpi-turns">-</div></div>
+        <div class="kpi"><div class="kpi-label">Retries</div><div class="kpi-val" id="kpi-retries">-</div></div>
+      </div>
+      <div class="meta" id="tel-meta">No eval snapshots found</div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2 class="card-title">sp-verify Status</h2>
+        <span class="badge badge-muted" id="verify-badge">IDLE</span>
+      </div>
+      <div class="meta" id="verify-summary">Read-only verification pending</div>
+      <ul class="msg-list" id="verify-list"></ul>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2 class="card-title">Eval Deltas</h2>
+        <span class="badge badge-muted" id="delta-badge">0 runs</span>
+      </div>
+      <div class="table-wrap" id="delta-wrap">
+        <div class="empty">Run sp-update.py --mode eval to track deltas.</div>
+      </div>
+    </section>
+
+    <section class="card card-wide">
+      <div class="card-head">
+        <h2 class="card-title">Unused Heavy Plugins</h2>
+        <span class="badge badge-ok" id="heavy-badge">0</span>
+      </div>
+      <ul class="msg-list" id="heavy-list"></ul>
+    </section>
+  </main>
+
+  <footer class="status-line" id="status-line">Read-only dashboard ready.</footer>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  var PROTOCOL_VERSION = "2026-01-26";
+  var nextRpcId = 1;
+  var pending = Object.create(null);
+  var state = { workspace: "", initialized: false, canCallTools: true };
+
+  function el(id) {
+    return document.getElementById(id);
+  }
+
+  function clearNode(node) {
+    while (node.firstChild) {
+      node.removeChild(node.firstChild);
+    }
+  }
+
+  function make(tag, cls, text) {
+    var node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function setStatus(text, isErr) {
+    var node = el("status-line");
+    node.textContent = text;
+    node.className = isErr ? "status-line status-err" : "status-line";
+  }
+
+  function setBadge(node, label, kind) {
+    node.textContent = label;
+    node.className = "badge badge-" + (kind || "muted");
+  }
+
+  function applyTheme(theme) {
+    if (theme === "dark" || theme === "light") {
+      document.documentElement.setAttribute("data-theme", theme);
+    }
+  }
+
+  function applyHostStyles(variables) {
+    if (!variables || typeof variables !== "object") return;
+    var root = document.documentElement.style;
+    var keys = Object.keys(variables);
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      if (k.indexOf("--") === 0 && typeof variables[k] === "string") {
+        root.setProperty(k, variables[k]);
+      }
+    }
+  }
+
+  function applyHostContext(ctx) {
+    if (!ctx || typeof ctx !== "object") return;
+    if (ctx.theme) applyTheme(ctx.theme);
+    if (ctx.styles && ctx.styles.variables) applyHostStyles(ctx.styles.variables);
+  }
+
+  function fmtTokens(val) {
+    var n = Number(val || 0);
+    if (n >= 1000000) return (n / 1000000).toFixed(2) + "M";
+    if (n >= 1000) return (n / 1000).toFixed(1) + "K";
+    return String(Math.round(n));
+  }
+
+  function fmtDelta(val, suffix) {
+    if (val === null || val === undefined || isNaN(Number(val))) return "n/a";
+    var n = Number(val);
+    var sign = n > 0 ? "+" : "";
+    return sign + (suffix === "" && Math.floor(n) === n ? String(n) : n.toFixed(1)) + suffix;
+  }
+
+  function renderPlan(plan) {
+    var list = el("stage-list");
+    clearNode(list);
+    if (!plan || !plan.present) {
+      setBadge(el("plan-badge"), "0/0", "muted");
+      el("plan-bar").style.width = "0%";
+      el("plan-summary").textContent = "No PLAN.md found in workspace";
+      return;
+    }
+    var done = Number(plan.done || 0);
+    var total = Number(plan.total || 0);
+    var pct = Number(plan.percent || 0);
+    setBadge(el("plan-badge"), done + "/" + total, total > 0 && done === total ? "ok" : "muted");
+    el("plan-bar").style.width = Math.max(0, Math.min(100, pct)) + "%";
+    el("plan-summary").textContent = plan.path + " - " + pct + "% complete (" + Number(plan.pending || 0) + " pending)";
+    var stages = Array.isArray(plan.stages) ? plan.stages : [];
+    for (var i = 0; i < stages.length; i++) {
+      var st = stages[i];
+      var li = make("li", "stage-item");
+      var left = make("div", "stage-left");
+      left.appendChild(make("span", st.done ? "dot dot-ok" : "dot"));
+      left.appendChild(make("span", "stage-id", st.id || "Stage"));
+      if (st.title) left.appendChild(make("span", "stage-title", st.title));
+      li.appendChild(left);
+      li.appendChild(make("span", "badge badge-" + (st.done ? "ok" : "muted"), st.done ? "DONE" : "OPEN"));
+      list.appendChild(li);
+    }
+  }
+
+  function renderVerify(verify) {
+    var status = (verify && verify.status) || "IDLE";
+    var kind = status === "PASS" ? "ok" : (status === "FAIL" || status === "ERROR" ? "bad" : "muted");
+    setBadge(el("top-verify"), status, kind);
+    setBadge(el("verify-badge"), status, kind);
+    el("verify-summary").textContent = (verify && verify.summary) || "No verification output";
+    var list = el("verify-list");
+    clearNode(list);
+    var errs = (verify && Array.isArray(verify.errors)) ? verify.errors : [];
+    var warns = (verify && Array.isArray(verify.warnings)) ? verify.warnings : [];
+    for (var i = 0; i < errs.length; i++) {
+      list.appendChild(make("li", "msg-item msg-bad", "ERR: " + errs[i]));
+    }
+    for (var j = 0; j < warns.length; j++) {
+      list.appendChild(make("li", "msg-item msg-warn", "WARN: " + warns[j]));
+    }
+    if (!errs.length && !warns.length) {
+      list.appendChild(make("li", "msg-item", "No warnings or errors reported."));
+    }
+  }
+
+  function renderTelemetry(tel) {
+    if (!tel || !tel.hasData) {
+      setBadge(el("tel-version"), "no data", "muted");
+      el("kpi-msc").textContent = "-";
+      el("kpi-cold").textContent = "-";
+      el("kpi-tok").textContent = "-";
+      el("kpi-turns").textContent = "-";
+      el("kpi-retries").textContent = "-";
+      el("tel-meta").textContent = "No eval-history.jsonl records found";
+      return;
+    }
+    setBadge(el("tel-version"), "v" + (tel.pluginVersion || "?"), "ok");
+    el("kpi-msc").textContent = Number(tel.msCPct || 0).toFixed(1) + "%";
+    el("kpi-cold").textContent = Number(tel.coldPct || 0).toFixed(1) + "%";
+    el("kpi-tok").textContent = fmtTokens(tel.tokensPerTask);
+    el("kpi-turns").textContent = Number(tel.avgTurns || 0).toFixed(1);
+    el("kpi-retries").textContent = String(Number(tel.retries || 0));
+    el("tel-meta").textContent = "Sessions: " + Number(tel.sessions || 0) + (tel.timestamp ? " | " + tel.timestamp : "");
+  }
+
+  function renderDeltas(deltas, tel) {
+    var wrap = el("delta-wrap");
+    clearNode(wrap);
+    var count = (deltas && Number(deltas.entryCount || 0)) || 0;
+    setBadge(el("delta-badge"), count + (count === 1 ? " run" : " runs"), deltas && deltas.available ? "ok" : "muted");
+    if (!deltas || !deltas.available || !tel || !tel.hasData) {
+      wrap.appendChild(make("div", "empty", "Need at least two eval-history.jsonl snapshots to show deltas."));
+      return;
+    }
+    var table = document.createElement("table");
+    var thead = document.createElement("thead");
+    var hr = document.createElement("tr");
+    hr.appendChild(make("th", "", "Metric"));
+    hr.appendChild(make("th", "num", "Current"));
+    hr.appendChild(make("th", "num", "Delta vs v" + (deltas.previousVersion || "prev")));
+    thead.appendChild(hr);
+    table.appendChild(thead);
+    var tbody = document.createElement("tbody");
+    var rows = [
+      ["tokens/task", fmtTokens(tel.tokensPerTask), fmtDelta(deltas.tokensPerTask, "")],
+      ["Cold%", Number(tel.coldPct || 0).toFixed(1) + "%", fmtDelta(deltas.coldPct, "%")],
+      ["msC%", Number(tel.msCPct || 0).toFixed(1) + "%", fmtDelta(deltas.msCPct, "%")],
+      ["avgTurns", Number(tel.avgTurns || 0).toFixed(1), fmtDelta(deltas.avgTurns, "")],
+      ["retries", String(Number(tel.retries || 0)), fmtDelta(deltas.retries, "")]
+    ];
+    for (var i = 0; i < rows.length; i++) {
+      var tr = document.createElement("tr");
+      tr.appendChild(make("td", "", rows[i][0]));
+      tr.appendChild(make("td", "num", rows[i][1]));
+      tr.appendChild(make("td", "num", rows[i][2]));
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+  }
+
+  function renderHeavyPlugins(heavy, threshold) {
+    var list = el("heavy-list");
+    clearNode(list);
+    var items = Array.isArray(heavy) ? heavy : [];
+    setBadge(el("heavy-badge"), String(items.length), items.length ? "warn" : "ok");
+    if (!items.length) {
+      list.appendChild(make("li", "msg-item", "No unused global plugins at or above " + (threshold || 8) + " skills."));
+      return;
+    }
+    for (var i = 0; i < items.length; i++) {
+      var p = items[i];
+      var text = (p.plugin || p.name || "plugin") + " (" + Number(p.skillCount || 0) + " skills) - " + (p.recommendation || "exclude in .agents/plugins.json");
+      list.appendChild(make("li", "msg-item msg-warn", text));
+    }
+  }
+
+  function renderSnapshot(snap) {
+    if (!snap || typeof snap !== "object") return;
+    if (snap.workspace) state.workspace = snap.workspace;
+    var label = snap.workspaceName || snap.workspace || "No workspace";
+    el("app-title").textContent = "Spec Pipeline v" + (snap.pluginVersion || "?");
+    el("app-meta").textContent = label + (snap.generatedAt ? " | Updated " + snap.generatedAt : "");
+    renderPlan(snap.plan);
+    renderVerify(snap.verify);
+    renderTelemetry(snap.telemetry);
+    renderDeltas(snap.evalDeltas, snap.telemetry);
+    renderHeavyPlugins(snap.heavyPlugins, snap.heavyThreshold);
+    setStatus("Snapshot updated at " + (snap.generatedAt || "now") + " (read-only).", false);
+  }
+
+  function postRpc(payload) {
+    window.parent.postMessage(payload, "*");
+  }
+
+  function sendRequest(method, params) {
+    return new Promise(function (resolve, reject) {
+      var id = nextRpcId++;
+      pending[id] = { resolve: resolve, reject: reject };
+      postRpc({ jsonrpc: "2.0", id: id, method: method, params: params || {} });
+    });
+  }
+
+  function requestRefresh() {
+    var btn = el("refresh-btn");
+    btn.disabled = true;
+    setStatus("Refreshing dashboard...", false);
+    var args = state.workspace ? { workspace: state.workspace } : {};
+    sendRequest("tools/call", { name: "sp_refresh_dashboard", arguments: args })
+      .then(function (result) {
+        if (result && result.isError) {
+          setStatus("Refresh returned an error.", true);
+          return;
+        }
+        if (result && result.structuredContent) {
+          renderSnapshot(result.structuredContent);
+        } else {
+          setStatus("Refresh completed without structured data.", true);
+        }
+      })
+      .catch(function (err) {
+        setStatus("Refresh failed: " + ((err && err.message) || "host error"), true);
+      })
+      .then(function () {
+        btn.disabled = false;
+      });
+  }
+
+  window.addEventListener("message", function (event) {
+    if (event.source !== window.parent) return;
+    var msg = event.data;
+    if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
+
+    if (msg.id !== undefined && msg.id !== null && pending[msg.id]) {
+      var entry = pending[msg.id];
+      delete pending[msg.id];
+      if (msg.error) {
+        entry.reject(msg.error);
+      } else {
+        entry.resolve(msg.result);
+      }
+      return;
+    }
+
+    if (msg.method === "ping" && msg.id !== undefined) {
+      postRpc({ jsonrpc: "2.0", id: msg.id, result: {} });
+      return;
+    }
+
+    var params = msg.params || {};
+    if (msg.method === "ui/notifications/host-context-changed") {
+      applyHostContext(params);
+    } else if (msg.method === "ui/notifications/tool-input") {
+      setStatus("Loading snapshot...", false);
+    } else if (msg.method === "ui/notifications/tool-result") {
+      if (params.structuredContent) {
+        renderSnapshot(params.structuredContent);
+      }
+    } else if (msg.method === "ui/notifications/tool-cancelled") {
+      setStatus("Operation cancelled by host.", true);
+    }
+  });
+
+  el("refresh-btn").addEventListener("click", requestRefresh);
+
+  sendRequest("ui/initialize", {
+    protocolVersion: PROTOCOL_VERSION,
+    appInfo: { name: "Spec Pipeline", version: "1.0.0" },
+    appCapabilities: {}
+  }).then(function (result) {
+    state.initialized = true;
+    if (result && result.hostContext) applyHostContext(result.hostContext);
+    if (result && result.hostCapabilities && result.hostCapabilities.serverTools === false) {
+      state.canCallTools = false;
+      el("refresh-btn").disabled = true;
+    }
+    postRpc({ jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} });
+  }).catch(function () {
+    setStatus("Standalone preview mode (no MCP host detected).", false);
+  });
+})();
+</script>
+</body>
+</html>
