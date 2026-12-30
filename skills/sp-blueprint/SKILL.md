@@ -5,7 +5,7 @@ description: Write/update Contract-Only SSOT spec (docs/SPEC.md, shards, spec.ht
 
 # /sp-blueprint [scope]
 
-1. **Gate Check**: Resolve `BLOCKER`s via Question Ledger (`Gate: CLOSED`) first, then enter `Gate: OPEN`.
+1. **Gate Check**: Resolve `BLOCKER`s via Question Ledger (`Gate: CLOSED`) first, then enter `Gate: OPEN`. **Issues-First Change Sync**: On requirement, scope, or approach changes for a tracked task (`Tracker-Repo:`, `Tracker-Deploy:`, or GitHub `origin`), sync GitHub Issue `#<N>` via `/sp-tasks update` (preserving `Ref:`/`Legacy-ID:` + short delta comment) before editing `docs/SPEC.md` or `docs/DECISIONS.md`; if untracked, propose `/sp-tasks add`.
 2. **Write Contract-Only SSOT**:
    - **Affirmative Current State**: State affirmatively what the system IS and DOES now; purge debate history, diff disclaimers, and deleted-feature echoes (`NG-###` strictly for permanent boundaries; the only exception is one `[RETIRED]` line per deleted ID so IDs are never reused).
    - Plain Contract Style: Active voice with explicit subject, strict modals only (must, must not, can, or If X, Y — never should/might/could/ideally), one canonical term per entity, <= 25 words per claim.

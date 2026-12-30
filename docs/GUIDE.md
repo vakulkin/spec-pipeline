@@ -52,7 +52,7 @@ Append `· Progress: LOCKED k/N` or `· ACTIVE: QXX` during discovery/planning Q
 
 ## 3. Per-Repo GitHub Issues Tracker (`/sp-tasks`)
 
-The tracker stores tasks directly as GitHub Issues inside each repository, keeping per-repo `docs/PLAN.md` focused strictly on one active issue (`Task: #<N>`) at a time without requiring a global spreadsheet, `tracker.json`, or GitHub Projects v2 (`project` scope).
+The tracker stores tasks directly as GitHub Issues inside each repository, keeping per-repo `docs/PLAN.md` focused strictly on one active issue (`Task: #<N>`) at a time without requiring GitHub Projects v2 (`project` scope).
 
 ### 3.1 CLI Resolution, Repo Detection & `AGENTS.md` Metadata
 
@@ -74,7 +74,7 @@ Optional `AGENTS.md` metadata:
 - **Tracker-Deploy:** `standard`
 ```
 
-Use `Tracker-Deploy: manual-staging-prod` when production rollouts require manual steps (e.g., SSH, Cloudflare, cPanel, or Git approval gates). Omit `Tracker-Repo:` when `origin` already points to GitHub. `Project-Code:` (`^[A-Z][A-Z0-9]{1,7}$`) is parsed via the single SSoT in `scripts/_sp_common.py`, fails `sp-verify.py` when invalid, surfaces as `code=<CODE>` in `SessionStart` skeletons and `sp-tasks.py list` headers, and populates `"projectCode"` in `sp-tasks.py get` JSON.
+Use `Tracker-Deploy: manual-staging-prod` when production rollouts require manual steps (e.g., manual staging verification, infrastructure cutover, or human release approval gates). Omit `Tracker-Repo:` when `origin` already points to GitHub. `Project-Code:` (`^[A-Z][A-Z0-9]{1,7}$`) is parsed via the single SSoT in `scripts/_sp_common.py`, fails `sp-verify.py` when invalid, surfaces as `code=<CODE>` in `SessionStart` skeletons and `sp-tasks.py list` headers, and populates `"projectCode"` in `sp-tasks.py get` JSON.
 
 #### Cross-Service Naming Conventions (`Project-Code:`)
 
@@ -108,7 +108,7 @@ Structured header lines are stored at the top of the issue body (preserved acros
 ```text
 Ref: Stage-4
 Due: 2027-01-15
-Legacy-ID: PMOTK-02
+Legacy-ID: APP-02
 
 Scope, acceptance criteria, or context notes.
 ```
@@ -127,7 +127,7 @@ python3 -B ~/.gemini/config/plugins/spec-pipeline/scripts/sp-tasks.py --repo <re
 
 How deduplication works:
 - Deterministic matching checks exact normalized title, stage references (`Stage-N`), file slugs (`*.php`, `*.ts`, `*.py`, etc.), and token Jaccard similarity (`>= 0.25`) across **open and closed** issues.
-- `--out-index` emits `repoIndex` (`#<N> | <Status> | <Title>`) so the agent can also spot semantic / cross-language duplicates (`EN` / `RU` / `PL`) before creating an issue.
+- `--out-index` emits `repoIndex` (`#<N> | <Status> | <Title>`) so the agent can also spot semantic / cross-language duplicates (any language) before creating an issue.
 - On `apply`, run `sp-tasks.py --repo <repo_root> add ...` to create the issue.
 
 For `/sp-tasks import`: run `sp-tasks.py --repo <repo_root> import [--plan <path>] [--items-json <path>]` (dry-run by default), review skipped duplicates and items to create, then re-run with `--apply`.
@@ -170,6 +170,15 @@ Global flags: `--repo <repo_root>` (reads `AGENTS.md` and `git remote get-url or
 | `update <#N\|N>` | Update fields/labels/state (`--description` aliases `--notes`) | `--title`, `--status`, `--priority`, `--owner`, `--ref`, `--notes`, `--due`, `--ship` |
 | `close <#N\|N>` | Close issue and strip `status:*` labels | `--reason completed\|not_planned` |
 | `import` | Deduplicated import from `docs/PLAN.md` or JSON array | `--plan`, `--items-json`, `--priority`, `--owner`, `--apply` |
+
+### 3.8 Issues-First Change Sync
+
+When a project has a GitHub Issues tracker configured (`Tracker-Repo:`, `Tracker-Deploy:`, or a GitHub `origin` remote) and the user requests a change to requirements, scope, or approach on an already-tracked task:
+
+1. **Update Issue `#<N>` first:** run `sp-tasks.py --repo <repo_root> update <N>` (or the top-level `gh issue edit` command emitted via `--emit-gh` in sandbox) to update `title`/`body` while preserving existing `Ref:`, `Due:`, and `Legacy-ID:` header lines.
+2. **Record a delta comment:** run `gh issue comment <N> -R <owner/repo> --body "..."` with a concise summary of what changed and why.
+3. **Then update local SSOT and code:** only after Issue `#<N>` is synced (or upon explicit user confirmation), update `docs/SPEC.md`, `docs/DECISIONS.md`, `docs/PLAN.md`, `AGENTS.md`, and source files.
+4. **If no matching issue exists:** propose creating one via `/sp-tasks add` before applying the change.
 
 ---
 
@@ -224,7 +233,7 @@ python3 -B ~/.gemini/config/plugins/spec-pipeline/scripts/sp-handoff.py \
 
 Key CLI flags: `--title`, `--prompt-file` / `--prompt` (mutually exclusive), `--model` (strictly resolved from `config/guard-policy.json` `limits.models.handoff` and mapped to `CreateConversation` slugs via `limits.modelRegistry.handoffSlugMap`, default `"Orchestrator (Neon)"`), `--tag` (repeatable; `handoff` is always included), `--archive-source`, `--project-id`, `--source-id`, `--ls-address`, `--dry-run`, `--json`. `sp-handoff.py` reads `ANTIGRAVITY_LS_ADDRESS` (loopback only), `ANTIGRAVITY_CSRF_TOKEN` (never printed or logged), `ANTIGRAVITY_PROJECT_ID`, and `ANTIGRAVITY_CONVERSATION_ID` from `os.environ`, preserves full scrubbed `HTTPError` bodies without 200-char truncation, prints `[Title](conversation://<id>)` on success, and advises `BypassSandbox=true` if HTTP 403 or connection refused occurs inside the sandbox.
 
-Configure in `config/guard-policy.json` (or `$PLUGIN_DATA/guard-policy.json`): `contextWindowTokens`, `contextWarnTokens`, `contextHighTokens` (default `200000`), `contextCriticalTokens`, `enableContextNotice`, `enableAutoHandoff`, `models` (`worker`, `retry`, `sync`, `handoff`), `modelRegistry` (`validDisplayNames`, `handoffSlugMap`), `enableCliCompression`, `cliCompressionMode` (`"hybrid"` | `"trim"` | `"off"`), `autoSyncWaitMs` (`10000`), `heavyPluginSkillThreshold` (`8`), `enableMcpCheck`, `enablePreflightCheck`, `updateReminderDays` (default `14`; `0` disables the `SessionStart` zero-token `/sp-update` reminder when `last-update.json` is stale), `globalMcpAllowlist` (default `["cloudflare", "github"]`).
+Configure in `config/guard-policy.json` (or `$PLUGIN_DATA/guard-policy.json`): `contextWindowTokens`, `contextWarnTokens`, `contextHighTokens` (default `200000`), `contextCriticalTokens`, `enableContextNotice`, `enableAutoHandoff`, `models` (`worker`, `retry`, `sync`, `handoff`), `modelRegistry` (`validDisplayNames`, `handoffSlugMap`), `enableCliCompression`, `cliCompressionMode` (`"hybrid"` | `"trim"` | `"off"`), `autoSyncWaitMs` (`10000`), `heavyPluginSkillThreshold` (`8`), `enableMcpCheck`, `enablePreflightCheck`, `updateReminderDays` (default `14`; `0` disables the `SessionStart` zero-token `/sp-update` reminder when `last-update.json` is stale), `globalMcpAllowlist` (default `["github"]`).
 
 ### 5.2 Project MCP & Pre-Flight (`SessionStart`, `PreInvocation`, CLI)
 

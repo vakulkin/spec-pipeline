@@ -1812,6 +1812,50 @@ class TestSpTrimAndPreToolOverwrite(unittest.TestCase):
         )
         self.assertFalse(state_targeted["dirtySinceTargetedTest"])
 
+    def test_polyglot_test_classification_and_trim_matching(self) -> None:
+        guard = _load_script("sp_guard_poly", "sp-guard.py")
+        trim_mod = _load_script("sp_trim_poly", "sp-trim.py")
+        cases = (
+            ("cargo test", "full"),
+            ("cargo test --package core", "full"),
+            ("cargo test my_unit_test", "targeted"),
+            ("cargo test --test integration", "targeted"),
+            ("bundle exec rspec", "full"),
+            ("bundle exec rspec spec/auth_spec.rb", "targeted"),
+            ("dotnet test", "full"),
+            ("dotnet test --filter Category=Unit", "targeted"),
+            ("swift test", "full"),
+            ("swift test --filter AuthTests", "targeted"),
+            ("dart test", "full"),
+            ("dart test test/foo_test.dart", "targeted"),
+            ("flutter test", "full"),
+            ("flutter test -n smoke", "targeted"),
+            ("mvn test", "full"),
+            ("mvn test -Dtest=OrderTest", "targeted"),
+            ("./gradlew test", "full"),
+            ("./gradlew test --tests com.acme.OrderTest", "targeted"),
+            ("mix test", "full"),
+            ("mix test test/auth_test.exs", "targeted"),
+        )
+        for cmd, expected in cases:
+            self.assertEqual(guard.detect_test_command_kind(cmd), expected, cmd)
+        for trim_cmd in (
+            ["cargo", "clippy"],
+            ["dotnet", "test"],
+            ["swift", "test"],
+            ["dart", "analyze"],
+            ["flutter", "test"],
+            ["mix", "credo"],
+            ["mvn", "test"],
+            ["./gradlew", "test"],
+            ["bundle", "exec", "rspec"],
+            ["bundle", "exec", "rubocop"],
+            ["swiftlint"],
+            ["ktlint"],
+            ["tflint"],
+        ):
+            self.assertTrue(trim_mod._matches_trim(trim_cmd), trim_cmd)
+
 
 if __name__ == "__main__":
     unittest.main()

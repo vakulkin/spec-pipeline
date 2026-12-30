@@ -30,13 +30,18 @@ from _test_helpers import (  # noqa: E402, F401
     _fake_bin_dir,
     _git,
     _init_feature_repo,
+    _invoke_http_script,
+    _is_loopback_blocked,
     _load_script,
     _logging_exe,
     _make_agent,
     _make_ignore_repo,
+    _make_mcp_plugin,
     _run_runner,
     _semgrep_rule_structure,
+    _snapshot_dir,
     _write_exe,
+    _write_transcript,
     parse_semgrep_results,
     run_script,
     waves,
@@ -101,38 +106,11 @@ class TestSpHandoff(unittest.TestCase):
         t.start()
         try:
             addr = f"127.0.0.1:{srv.server_address[1]}"
-            loopback_blocked = False
-            try:
-                with socket.create_connection(("127.0.0.1", srv.server_address[1]), timeout=1):
-                    pass
-            except OSError as exc:
-                if exc.errno in (errno.EPERM, errno.EACCES):
-                    loopback_blocked = True
-
+            loopback_blocked = _is_loopback_blocked(srv.server_address[1])
             handoff_mod = _load_script("sp_handoff_int", "sp-handoff.py")
 
             def _invoke_http(args: list[str], env_map: dict[str, str]) -> subprocess.CompletedProcess[str]:
-                if not loopback_blocked:
-                    return run_script("sp-handoff.py", args, env=env_map)
-
-                def _socketpair_connect(conn: http.client.HTTPConnection) -> None:
-                    client_sock, server_sock = socket.socketpair()
-                    conn.sock = client_sock
-                    threading.Thread(
-                        target=srv.process_request,
-                        args=(server_sock, ("127.0.0.1", 0)),
-                        daemon=True,
-                    ).start()
-
-                out_buf, err_buf = io.StringIO(), io.StringIO()
-                with (
-                    mock.patch.dict(os.environ, env_map, clear=False),
-                    mock.patch.object(http.client.HTTPConnection, "connect", _socketpair_connect),
-                    contextlib.redirect_stdout(out_buf),
-                    contextlib.redirect_stderr(err_buf),
-                ):
-                    rc = handoff_mod.main(args)
-                return subprocess.CompletedProcess(["sp-handoff.py", *args], rc, out_buf.getvalue(), err_buf.getvalue())
+                return _invoke_http_script("sp-handoff.py", handoff_mod, srv, loopback_blocked, args, env_map)
 
             with tempfile.TemporaryDirectory() as td:
                 prompt_file = Path(td) / "prompt.md"
@@ -353,10 +331,6 @@ class TestSpHandoff(unittest.TestCase):
 
 
 class TestSessionAndHandoff(unittest.TestCase):
-    def _write_transcript(self, path: Path, events: list[dict]) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
-
     def test_pre_invocation_thresholds_debounce_and_subagent_skip(self) -> None:
         hooks = _load_script("sp_session_hooks_t1", "_sp_session_hooks.py")
         policy = {"limits": {
@@ -373,7 +347,7 @@ class TestSessionAndHandoff(unittest.TestCase):
             state: dict = {"reads": {}, "seenCompacts": 0, "ctxNotifiedBucket": ""}
 
             # Under 120K: silent (first scan caches txSize; repeated call does not mutate state)
-            self._write_transcript(tp, [
+            _write_transcript(tp, [
                 {"type": "USER_INPUT", "content": "hi"},
                 {"type": "PLANNER_RESPONSE", "input_tokens": 50_000, "cache_read_tokens": 40_000},
             ])
@@ -386,7 +360,7 @@ class TestSessionAndHandoff(unittest.TestCase):
             self.assertEqual(state["ctxNotifiedBucket"], "")
 
             # 195K (39%): soft warn requests ready-to-paste handoff prompt (below 200K HIGH threshold)
-            self._write_transcript(tp, [
+            _write_transcript(tp, [
                 {"type": "USER_INPUT", "content": "q1"},
                 {"type": "PLANNER_RESPONSE", "input_tokens": 95_000, "cache_read_tokens": 100_000},
             ])
@@ -413,7 +387,7 @@ class TestSessionAndHandoff(unittest.TestCase):
             self.assertEqual(out_w2["injectSteps"][0]["systemMessage"]["systemMessage"], "")
 
             # 205K (41%): high escalation from warn at 200K threshold -> 1-time debounced immediate handoff systemMessage
-            self._write_transcript(tp, [
+            _write_transcript(tp, [
                 {"type": "USER_INPUT", "content": "q1"},
                 {"type": "PLANNER_RESPONSE", "input_tokens": 105_000, "cache_read_tokens": 100_000},
             ])
@@ -433,7 +407,7 @@ class TestSessionAndHandoff(unittest.TestCase):
             self.assertEqual(out2["injectSteps"][0]["systemMessage"]["systemMessage"], "")
 
             # 400K (80%): critical escalation from high
-            self._write_transcript(tp, [
+            _write_transcript(tp, [
                 {"type": "USER_INPUT", "content": "q1"},
                 {"type": "PLANNER_RESPONSE", "input_tokens": 100_000, "cache_read_tokens": 300_000},
             ])
@@ -453,7 +427,7 @@ class TestSessionAndHandoff(unittest.TestCase):
             self.assertEqual(out4["injectSteps"][0]["systemMessage"]["systemMessage"], "")
 
             # F3: >256KB trailing GENERIC output still resolves latest PLANNER_RESPONSE
-            self._write_transcript(tp, [
+            _write_transcript(tp, [
                 {"type": "USER_INPUT", "content": "q1"},
                 {"type": "PLANNER_RESPONSE", "input_tokens": 90_000, "cache_read_tokens": 60_000},
                 {"type": "GENERIC", "content": "x" * 300_000},
@@ -511,7 +485,7 @@ class TestSessionAndHandoff(unittest.TestCase):
             policy = merged_pol
 
             # 168K warn with enableAutoHandoff=False -> empty systemMessage, legacy NEW CHAT user_markdown
-            self._write_transcript(tp, [
+            _write_transcript(tp, [
                 {"type": "USER_INPUT", "content": "q1"},
                 {"type": "PLANNER_RESPONSE", "input_tokens": 68_000, "cache_read_tokens": 100_000},
             ])
@@ -522,7 +496,7 @@ class TestSessionAndHandoff(unittest.TestCase):
             self.assertEqual(state["ctxNotifiedBucket"], "")
 
             # 284K high -> legacy NEW CHAT systemMessage, debounced
-            self._write_transcript(tp, [
+            _write_transcript(tp, [
                 {"type": "USER_INPUT", "content": "q1"},
                 {"type": "PLANNER_RESPONSE", "input_tokens": 84_000, "cache_read_tokens": 200_000},
             ])
@@ -536,7 +510,7 @@ class TestSessionAndHandoff(unittest.TestCase):
             self.assertEqual(out_h2["injectSteps"][0]["systemMessage"]["systemMessage"], "")
 
             # 432K critical -> legacy NEW CHAT systemMessage
-            self._write_transcript(tp, [
+            _write_transcript(tp, [
                 {"type": "USER_INPUT", "content": "q1"},
                 {"type": "PLANNER_RESPONSE", "input_tokens": 132_000, "cache_read_tokens": 300_000},
             ])
@@ -554,7 +528,7 @@ class TestSessionAndHandoff(unittest.TestCase):
             target = repo / "app.py"
             target.write_text("print('ok')\n", encoding="utf-8")
             tp = root / "transcript.jsonl"
-            self._write_transcript(tp, [
+            _write_transcript(tp, [
                 {"type": "USER_INPUT", "content": "start"},
                 {"type": "PLANNER_RESPONSE", "input_tokens": 30_000, "cache_read_tokens": 20_000},
             ])
@@ -578,7 +552,7 @@ class TestSessionAndHandoff(unittest.TestCase):
             self.assertIn("Already read", warn_out.get("reason", ""))
 
             # Append CHECKPOINT -> PreInvocation clears reads and emits compacted 1x critical notice
-            self._write_transcript(tp, [
+            _write_transcript(tp, [
                 {"type": "USER_INPUT", "content": "start"},
                 {"type": "CHECKPOINT", "content": "summary"},
                 {"type": "PLANNER_RESPONSE", "input_tokens": 30_000, "cache_read_tokens": 20_000},
@@ -605,16 +579,10 @@ class TestSessionAndHandoff(unittest.TestCase):
             sp_dir = plugins_dir / "spec-pipeline"
             sp_dir.mkdir(parents=True)
 
-            def mk_mcp(dirname: str, name: str, disabled: bool) -> None:
-                d = plugins_dir / dirname
-                d.mkdir(parents=True)
-                (d / "mcp_config.json").write_text("{}", encoding="utf-8")
-                (d / "plugin.json").write_text(json.dumps({"name": name, "disabled": disabled}), encoding="utf-8")
-
-            mk_mcp("site-db", "site-db", True)
-            mk_mcp("bar-api", "bar-api", False)
-            mk_mcp("cloudflare", "cloudflare", False)
-            mk_mcp("github", "github", False)
+            _make_mcp_plugin(plugins_dir, "site-db", "site-db", True)
+            _make_mcp_plugin(plugins_dir, "bar-api", "bar-api", False)
+            _make_mcp_plugin(plugins_dir, "cloudflare", "cloudflare", False)
+            _make_mcp_plugin(plugins_dir, "github", "github", False)
 
             ws_decl = root / "ws_decl"
             ws_decl.mkdir()
@@ -668,22 +636,11 @@ class TestSessionAndHandoff(unittest.TestCase):
             def fake_tokens_used():
                 return {"input_tokens": 1000, "cache_read_tokens": 5000, "output_tokens": 200, "total_tokens": 6200}
 
-            ns = {
-                "args": {"repo_root": str(repo), "plugin_root": str(PLUGIN_ROOT), "auto_commit": "off", "run_final_sync": False, "gate_full": ["true"]},
-                "WORKSPACES": (str(repo),),
-                "log": lambda *_a: None,
-                "phase": lambda *_a: None,
-                "agent": fake_agent,
-                "tokens_used": fake_tokens_used,
-            }
-            src = (PLUGIN_ROOT / "scripts" / "sp-wave-runner.py").read_text(encoding="utf-8")
-            body_lines = [ln for ln in src.splitlines() if ln.strip() != "from __future__ import annotations"]
-            code = "async def __entry():\n" + "\n".join("    " + ln for ln in body_lines) + "\n"
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                exec(compile(code, "sp-wave-runner.py", "exec"), ns)
-                asyncio.run(ns["__entry"]())
-            report = json.loads(buf.getvalue())
+            report, _ = _run_runner(
+                {"repo_root": str(repo), "auto_commit": "off", "run_final_sync": False, "gate_full": ["true"]},
+                fake_agent,
+                extra_globals={"WORKSPACES": (str(repo),), "tokens_used": fake_tokens_used},
+            )
             self.assertEqual(report["completed"], ["Stage-1"])
             self.assertEqual(report["tokensUsed"]["total_tokens"], 6200)
 
@@ -694,16 +651,11 @@ class TestSessionAndHandoff(unittest.TestCase):
             fake_sp = plugins_dir / "spec-pipeline"
             fake_sp.mkdir(parents=True)
 
-            def mk_mcp(dirname: str, name: str, disabled: bool) -> None:
-                d = plugins_dir / dirname
-                d.mkdir(parents=True)
-                (d / "mcp_config.json").write_text("{}", encoding="utf-8")
-                (d / "plugin.json").write_text(json.dumps({"name": name, "disabled": disabled}), encoding="utf-8")
-
-            mk_mcp("site-db", "site-db", True)
-            mk_mcp("site-hostinger", "site-hostinger", True)
-            mk_mcp("other-client", "other-client", False)
-            mk_mcp("cloudflare", "cloudflare", False)
+            _make_mcp_plugin(plugins_dir, "site-db", "site-db", True)
+            _make_mcp_plugin(plugins_dir, "site-hostinger", "site-hostinger", True)
+            _make_mcp_plugin(plugins_dir, "other-client", "other-client", False)
+            _make_mcp_plugin(plugins_dir, "github", "github", False)
+            _make_mcp_plugin(plugins_dir, "cloudflare", "cloudflare", False)
 
             repo = root / "client_app"
             (repo / "src").mkdir(parents=True)
@@ -734,7 +686,8 @@ class TestSessionAndHandoff(unittest.TestCase):
             self.assertIn("[site-db](customization://site-db)", proc.stdout)
             self.assertIn("[site-hostinger](customization://site-hostinger)", proc.stdout)
             self.assertIn("[other-client](customization://other-client)", proc.stdout)
-            self.assertNotIn("cloudflare", proc.stdout)
+            self.assertIn("[cloudflare](customization://cloudflare)", proc.stdout)
+            self.assertNotIn("github", proc.stdout)
             self.assertIn("MISSING: .env.local", proc.stdout)
             self.assertNotIn("app/(auth)/page.tsx", proc.stdout)
             self.assertNotIn("escape", proc.stdout)
@@ -746,6 +699,7 @@ class TestSessionAndHandoff(unittest.TestCase):
             (plugins_dir / "site-db" / "plugin.json").write_text(json.dumps({"name": "site-db", "disabled": False}), encoding="utf-8")
             (plugins_dir / "site-hostinger" / "plugin.json").write_text(json.dumps({"name": "site-hostinger", "disabled": False}), encoding="utf-8")
             (plugins_dir / "other-client" / "plugin.json").write_text(json.dumps({"name": "other-client", "disabled": True}), encoding="utf-8")
+            (plugins_dir / "cloudflare" / "plugin.json").write_text(json.dumps({"name": "cloudflare", "disabled": True}), encoding="utf-8")
             (repo / ".env.local").write_text("SECRET=never_read\n", encoding="utf-8")
             (repo / "AGENTS.md").write_text(
                 "# Agents\n**MCP:** `site-db`\nRequired-Files: .env.local, app/(auth)/page.tsx\nGate-Fast: `true`\nGate-Full: `true`\n",
@@ -784,7 +738,7 @@ class TestSessionAndHandoff(unittest.TestCase):
             repo.mkdir()
             (repo / "AGENTS.md").write_text("# Agents\nMCP: site-db\nRequired-Files: .env.local\n", encoding="utf-8")
             tp = root / "transcript.jsonl"
-            self._write_transcript(tp, [
+            _write_transcript(tp, [
                 {"type": "USER_INPUT", "content": "/sp-build Stage-1"},
                 {"type": "PLANNER_RESPONSE", "input_tokens": 20_000, "cache_read_tokens": 10_000},
             ])
@@ -809,7 +763,7 @@ class TestSessionAndHandoff(unittest.TestCase):
             self.assertIn("Pre-Flight check found readiness issues", sm["systemMessage"])
 
             # Combined with Context >= 120K -> merges into 1 injectSteps entry
-            self._write_transcript(tp, [
+            _write_transcript(tp, [
                 {"type": "USER_INPUT", "content": "/sp-build Stage-1"},
                 {"type": "PLANNER_RESPONSE", "input_tokens": 60_000, "cache_read_tokens": 90_000},
             ])
@@ -825,7 +779,7 @@ class TestSessionAndHandoff(unittest.TestCase):
             # Ready state (<120K, MCP enabled, file exists) -> silent
             (d / "plugin.json").write_text(json.dumps({"name": "site-db", "disabled": False}), encoding="utf-8")
             (repo / ".env.local").write_text("OK=1\n", encoding="utf-8")
-            self._write_transcript(tp, [
+            _write_transcript(tp, [
                 {"type": "USER_INPUT", "content": "/sp-build Stage-1"},
                 {"type": "PLANNER_RESPONSE", "input_tokens": 20_000, "cache_read_tokens": 10_000},
             ])
@@ -1542,13 +1496,6 @@ class TestSessionAndHandoff(unittest.TestCase):
         for fn_name in ("parse_local_deploy", "detect_local_deploy_drift", "build_local_drift_badge", "format_local_drift_cell"):
             self.assertTrue(callable(getattr(radar, fn_name, None)), f"Missing helper: {fn_name}")
 
-        def _snapshot(base: Path) -> dict[str, bytes]:
-            return {
-                fp.relative_to(base).as_posix(): fp.read_bytes()
-                for fp in sorted(base.rglob("*"))
-                if fp.is_file()
-            }
-
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
 
@@ -1630,13 +1577,13 @@ class TestSessionAndHandoff(unittest.TestCase):
                 (dir_repo / "scripts" / "app.py").write_text("print('v2')\n", encoding="utf-8")
                 (dir_repo / "scripts" / "new.py").write_text("x = 1\n", encoding="utf-8")
                 (dir_target / "stale.txt").write_text("old\n", encoding="utf-8")
-                before_dir = _snapshot(root)
+                before_dir = _snapshot_dir(root)
                 drifted = radar.detect_local_deploy_drift(dir_repo)
                 self.assertEqual(drifted["status"], "DRIFT")
                 self.assertEqual(drifted["driftCount"], 3)
                 self.assertEqual(drifted["driftedFiles"], ["scripts/app.py", "scripts/new.py", "stale.txt"])
                 self.assertEqual(radar.format_local_drift_cell(drifted), "DRIFT(3)")
-                self.assertEqual(_snapshot(root), before_dir)
+                self.assertEqual(_snapshot_dir(root), before_dir)
 
             # File-pair mode: single and comma-separated pairs + traversal guard
             pair_repo = root / "pair-repo"
@@ -1766,13 +1713,13 @@ class TestSessionAndHandoff(unittest.TestCase):
             r_miss.mkdir()
             (r_miss / "AGENTS.md").write_text(f"- **Project-Code:** `MIS`\n- **Local-Deploy:** `./m.sh` -> `{root / 'no-such-target'}`\n", encoding="utf-8")
 
-            before_port = _snapshot(p_roots)
+            before_port = _snapshot_dir(p_roots)
             with mock.patch("subprocess.run", side_effect=AssertionError("no subprocess")), mock.patch(
                 "subprocess.Popen", side_effect=AssertionError("no subprocess")
             ):
                 rep = audit.collect_portfolio_report([p_roots])
                 md_port = audit.format_portfolio_markdown(rep)
-            self.assertEqual(_snapshot(p_roots), before_port)
+            self.assertEqual(_snapshot_dir(p_roots), before_port)
             by_name = {r["name"]: r for r in rep["repos"]}
             self.assertEqual(by_name["r-unconf"]["localDeploy"]["status"], "UNCONFIGURED")
             self.assertTrue(by_name["r-unconf"]["gates"]["full"])

@@ -30,13 +30,17 @@ from _test_helpers import (  # noqa: E402, F401
     _fake_bin_dir,
     _git,
     _init_feature_repo,
+    _invoke_http_script,
+    _is_loopback_blocked,
     _load_script,
     _logging_exe,
     _make_agent,
     _make_ignore_repo,
     _run_runner,
     _semgrep_rule_structure,
+    _snapshot_dir,
     _write_exe,
+    _write_transcript,
     parse_semgrep_results,
     run_script,
     waves,
@@ -44,10 +48,6 @@ from _test_helpers import (  # noqa: E402, F401
 
 
 class TestUpdateAndRadar(unittest.TestCase):
-    def _write_transcript(self, path: Path, events: list[dict]) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
-
     def test_refactor_lens_in_audit_prep(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
@@ -66,7 +66,7 @@ class TestUpdateAndRadar(unittest.TestCase):
         spec.loader.exec_module(cmp_mod)
         with tempfile.TemporaryDirectory() as td:
             tp = Path(td) / "conv1" / ".system_generated" / "logs" / "transcript.jsonl"
-            self._write_transcript(tp, [
+            _write_transcript(tp, [
                 {"type": "USER_INPUT", "content": "<USER_REQUEST>/sp-build Stage-1</USER_REQUEST>"},
                 {"type": "PLANNER_RESPONSE", "input_tokens": 1000, "cache_read_tokens": 0, "tool_calls": [
                     {"name": "read_file", "args": {"Path": "/tmp/a.py"}},
@@ -86,7 +86,7 @@ class TestUpdateAndRadar(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             brain = Path(td) / "brain"
             tp = brain / "convA" / ".system_generated" / "logs" / "transcript.jsonl"
-            self._write_transcript(tp, [
+            _write_transcript(tp, [
                 {"type": "USER_INPUT", "content": "<USER_REQUEST>/sp-sync all</USER_REQUEST>"},
                 {"type": "PLANNER_RESPONSE", "input_tokens": 150_000, "cache_read_tokens": 10_000, "output_tokens": 500, "model": "m1"},
             ])
@@ -114,7 +114,7 @@ class TestUpdateAndRadar(unittest.TestCase):
 
             pop_brain = Path(td) / "pop_brain"
             tp = pop_brain / "convX" / ".system_generated" / "logs" / "transcript.jsonl"
-            self._write_transcript(tp, [
+            _write_transcript(tp, [
                 {"type": "USER_INPUT", "content": "<USER_REQUEST>/sp-plan demo</USER_REQUEST>"},
                 {"type": "PLANNER_RESPONSE", "input_tokens": 1000, "cache_read_tokens": 0, "output_tokens": 50, "model": "m1"},
             ])
@@ -158,7 +158,7 @@ class TestUpdateAndRadar(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             tp_main = root / "main.jsonl"
-            self._write_transcript(tp_main, [
+            _write_transcript(tp_main, [
                 {"type": "USER_INPUT", "content": "<USER_REQUEST>/sp-plan PMOTK-99</USER_REQUEST>"},
                 {"type": "USER_INPUT", "content": "<USER_REQUEST>Please explain what /sp-ship did earlier and check /sp-tasks-</USER_REQUEST>"},
                 {"type": "USER_INPUT", "content": 'Please run this.\n<SKILL>The user requested you read and use the "sp-debug" skill.</SKILL>'},
@@ -168,7 +168,7 @@ class TestUpdateAndRadar(unittest.TestCase):
             self.assertEqual(dict(counts), {"/sp-plan": 1, "/sp-debug": 1, "/sp-sync": 1})
 
             tp_sub = root / "sub.jsonl"
-            self._write_transcript(tp_sub, [
+            _write_transcript(tp_sub, [
                 {"type": "USER_INPUT", "content": "You are a subagent running /sp-build Stage-1"},
                 {"type": "USER_INPUT", "content": "<USER_REQUEST>/sp-build Stage-1</USER_REQUEST>"},
             ])
@@ -403,7 +403,7 @@ class TestUpdateAndRadar(unittest.TestCase):
             (pr / "config" / "update-sources.json").write_text(json.dumps({"sources": []}), encoding="utf-8")
 
             brain = root / "brain"
-            self._write_transcript(
+            _write_transcript(
                 brain / "s1" / ".system_generated" / "logs" / "transcript.jsonl",
                 [
                     {"type": "USER_INPUT", "content": "<USER_REQUEST>/sp-build Stage-1</USER_REQUEST>"},
@@ -423,7 +423,7 @@ class TestUpdateAndRadar(unittest.TestCase):
             self.assertIn("| retries |", p1.stdout)
 
             # Add a retry session before second run so delta changes
-            self._write_transcript(
+            _write_transcript(
                 brain / "s2" / ".system_generated" / "logs" / "transcript.jsonl",
                 [
                     {"type": "USER_INPUT", "content": "Fix deterministic verification failure after `Stage-1`"},
@@ -553,38 +553,11 @@ class TestUpdateAndRadar(unittest.TestCase):
             try:
                 addr = f"127.0.0.1:{port}"
                 env = {"ANTIGRAVITY_CSRF_TOKEN": secret, "ANTIGRAVITY_LS_ADDRESS": ""}
-                loopback_blocked = False
-                try:
-                    with socket.create_connection(("127.0.0.1", port), timeout=1):
-                        pass
-                except OSError as exc:
-                    if exc.errno in (errno.EPERM, errno.EACCES):
-                        loopback_blocked = True
-
+                loopback_blocked = _is_loopback_blocked(port)
                 upd_mod = _load_script("sp_update_live_models_int", "sp-update.py")
 
                 def _invoke_update(args: list[str], env_map: dict[str, str]) -> subprocess.CompletedProcess[str]:
-                    if not loopback_blocked:
-                        return run_script("sp-update.py", args, env=env_map)
-
-                    def _socketpair_connect(conn: http.client.HTTPConnection) -> None:
-                        client_sock, server_sock = socket.socketpair()
-                        conn.sock = client_sock
-                        threading.Thread(
-                            target=srv.process_request,
-                            args=(server_sock, ("127.0.0.1", 0)),
-                            daemon=True,
-                        ).start()
-
-                    out_buf, err_buf = io.StringIO(), io.StringIO()
-                    with (
-                        mock.patch.dict(os.environ, env_map, clear=False),
-                        mock.patch.object(http.client.HTTPConnection, "connect", _socketpair_connect),
-                        contextlib.redirect_stdout(out_buf),
-                        contextlib.redirect_stderr(err_buf),
-                    ):
-                        rc = upd_mod.main(args)
-                    return subprocess.CompletedProcess(["sp-update.py", *args], rc, out_buf.getvalue(), err_buf.getvalue())
+                    return _invoke_http_script("sp-update.py", upd_mod, srv, loopback_blocked, args, env_map)
 
                 p_drift = _invoke_update(
                     ["--check-models", "--json", "--plugin-root", str(pr), "--data-dir", str(dd), "--ls-address", addr],
@@ -859,14 +832,7 @@ class TestUpdateAndRadar(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            def _snapshot(base: Path) -> dict[str, bytes]:
-                return {
-                    fp.relative_to(base).as_posix(): fp.read_bytes()
-                    for fp in sorted(base.rglob("*"))
-                    if fp.is_file()
-                }
-
-            before = _snapshot(repos_root)
+            before = _snapshot_dir(repos_root)
             p_port_json = run_script("sp-update.py", ["--portfolio", "--portfolio-roots", str(repos_root), "--json"])
             self.assertEqual(p_port_json.returncode, 0, p_port_json.stdout + p_port_json.stderr)
             port = json.loads(p_port_json.stdout)["portfolio"]
@@ -896,7 +862,7 @@ class TestUpdateAndRadar(unittest.TestCase):
             self.assertIn("1/2", p_port_md.stdout)
             self.assertIn("bad-code", p_port_md.stdout)
 
-            self.assertEqual(_snapshot(repos_root), before)
+            self.assertEqual(_snapshot_dir(repos_root), before)
 
     def test_radar_plugin_version_refresh_without_touching_bundled(self) -> None:
         radar = _load_script("sp_radar_ver", "_sp_radar.py")

@@ -15,7 +15,11 @@ from _sp_common import atomic_write_text, list_repo_files
 
 # Regex fallback extractor (single source for `sp-audit-prep.py outline` and the Repo Map when ctags is unavailable
 # or cannot parse a file): JS/TS functions/classes/methods/arrow exports, Vue/Svelte tags, Python, PHP, Go, generic.
-SYMBOL_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte", ".py", ".php", ".phtml", ".go", ".rb", ".java", ".kt", ".rs", ".cs")
+SYMBOL_EXTS = (
+    ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte", ".astro",
+    ".py", ".php", ".phtml", ".go", ".rb", ".java", ".kt", ".kts", ".rs", ".cs",
+    ".swift", ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".dart", ".ex", ".exs", ".scala", ".zig", ".lua",
+)
 JS_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte")
 SFC_EXTS = (".vue", ".svelte")
 _ID = r"([A-Za-z_$][\w$]*)"
@@ -31,8 +35,8 @@ PY_SYM_RE = re.compile(r"^(?:async\s+def|def|class)\s+([A-Za-z_]\w*)")
 PHP_SYM_RE = re.compile(r"^(?:\s*(?:public|protected|private|static|abstract|final)\s+)*(?:function|class|interface|trait|enum)\s+&?([A-Za-z_]\w*)")
 GO_SYM_RE = re.compile(r"^(?:func\s+(?:\([^)]*\)\s+)?|type\s+)([A-Za-z_]\w*)")
 GENERIC_SYM_RE = re.compile(
-    r"^(?:(?:pub|public|private|protected|static|abstract|final|open|internal|sealed)\s+)*"
-    r"(?:fn|def|class|struct|trait|enum|interface|module|object|func)\s+([A-Za-z_]\w*)"
+    r"^(?:(?:pub(?:\([^)]*\))?|public|private|protected|static|abstract|final|open|internal|sealed|async|unsafe|extern|case|local)\s+)*"
+    r"(?:fn|defp?|defmodule|class|struct|record|trait|protocol|mixin|enum|interface|module|object|actor|func|function)\s+([A-Za-z_]\w*)"
 )
 SKIP_METHOD_NAMES = {"if", "for", "while", "switch", "catch", "else", "return", "try", "do"}
 
@@ -95,6 +99,7 @@ def top_level_names(rel: str, text: str, exported_only: bool = False) -> list[st
 CTAGS_EXCLUDES = (
     "node_modules", "vendor", "dist", "build", ".git", ".venv", "venv", "__pycache__", "coverage",
     "playwright-report", "test-results", "target", ".next", ".nuxt", "storage", "var/cache",
+    "Pods", "DerivedData", "_build", "zig-out",
 )
 CTAGS_LANG_OFF = "-Markdown,-JSON,-HTML,-CSS,-Iniconf,-Ant,-Maven2,-Diff,-Man,-XML,-YAML,-Ctags,-Cargo,-SQL"
 DEF_KINDS = {

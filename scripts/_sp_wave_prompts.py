@@ -141,5 +141,5 @@ def build_final_sync_prompt(
         f"Changed files ({len(scoped)}):\n{scoped_block}\n\n"
         f"Pre-scan results:\n{prescan}\n\n"
         f"Return <=4 KB via `finish`: dense table of any confirmed P0/P1/P2 drifts with verbatim `file:line`, `Observed Risks`, "
-        f"or clean `Checked: N files, 0 drifts` + note that repo is ready for `/sp-ship` (including final browser E2E)."
+        f"or clean `Checked: N files, 0 drifts` + note that repo is ready for `/sp-ship` (including final E2E, if applicable)."
     )

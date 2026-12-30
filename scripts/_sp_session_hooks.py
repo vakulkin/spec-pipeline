@@ -25,7 +25,7 @@ DEFAULT_MODELS: dict[str, str] = {
     "sync": "Gemini Helium (Medium)",
     "handoff": "Orchestrator (Neon)",
 }
-DEFAULT_GLOBAL_MCP_ALLOWLIST = ["cloudflare", "github"]
+DEFAULT_GLOBAL_MCP_ALLOWLIST = ["github"]
 DEFAULT_SESSION_LIMITS: dict[str, Any] = {
     "contextWindowTokens": 500_000,
     "contextWarnTokens": 120_000,

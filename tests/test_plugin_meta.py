@@ -194,7 +194,7 @@ class TestPluginMetaAndCohesion(unittest.TestCase):
         rules_txt = rules_bytes.decode("utf-8")
         self.assertFalse(rules_txt.lstrip().startswith("---"))
         self.assertIsNone(re.search(r"[\u0400-\u04FF]", rules_txt), "Cyrillic text in rules/AGENTS.md")
-        for needle in ("120K-199K", "handoff prompt", "200K+", "sp-handoff.py"):
+        for needle in ("120K-199K", "handoff prompt", "200K+", "sp-handoff.py", "Issues-First"):
             self.assertIn(needle, rules_txt, f"rules/AGENTS.md missing {needle!r}")
 
         vert_bytes = (PLUGIN_ROOT / "references" / "verticals.md").read_bytes()
@@ -235,6 +235,14 @@ class TestPluginMetaAndCohesion(unittest.TestCase):
             "sp-architect",
             "/sp-review",
             ".sync/",
+            "Google Sheets",
+            "migrate-sheets-to-github",
+            "tracker.json",
+            "docs.google.com/spreadsheets",
+            "PMOTK",
+            "AGYG",
+            "cPanel",
+            "EN/RU/PL",
         )
         local_user_re = re.compile(r"/Users/[A-Za-z0-9._-]+/")
         guided_re = re.compile(r"\bguided\b")
@@ -535,6 +543,17 @@ class TestPluginMetaAndCohesion(unittest.TestCase):
 
         guide_txt = (PLUGIN_ROOT / "docs" / "GUIDE.md").read_text(encoding="utf-8")
         self.assertIn("<src>:<dest>", guide_txt)
+        self.assertIn("### 3.8 Issues-First Change Sync", guide_txt)
+        for rel in (
+            "skills/sp-tasks/SKILL.md",
+            "skills/sp-blueprint/SKILL.md",
+            "skills/sp-plan/SKILL.md",
+            "skills/sp-build/SKILL.md",
+        ):
+            self.assertIn("Issues-First", (PLUGIN_ROOT / rel).read_text(encoding="utf-8"), f"{rel} missing Issues-First")
+        tasks_skill = (PLUGIN_ROOT / "skills" / "sp-tasks" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("gh issue comment", tasks_skill)
+        self.assertIn("Legacy-ID:", tasks_skill)
         spec_bytes = (PLUGIN_ROOT / "docs" / "SPEC.md").read_bytes()
         self.assertLessEqual(len(spec_bytes), 20480, f"docs/SPEC.md exceeds 20 KB: {len(spec_bytes)} B")
         spec_txt = spec_bytes.decode("utf-8")

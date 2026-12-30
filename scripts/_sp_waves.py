@@ -157,7 +157,10 @@ def _is_uncounted_path(p: str) -> bool:
 TARGET_FILES_RE = re.compile(r"(?i)^\s*(?:[-*]\s*)?\**Target files.*?:\**\s*(.*)$")
 BULLET_RE = re.compile(r"^\s*[-*+]\s")
 LABEL_RE = re.compile(r"^\s*(?:[-*+]\s*)?\**[A-Za-z][A-Za-z &/()-]{0,60}\**\s*:")
-ROOT_MANIFESTS = {"package.json", "composer.json", "pyproject.toml"}
+ROOT_MANIFESTS = {
+    "package.json", "composer.json", "pyproject.toml", "Cargo.toml", "go.mod", "Gemfile",
+    "pom.xml", "build.gradle", "build.gradle.kts", "Package.swift", "pubspec.yaml", "mix.exs", "deno.json", "deno.jsonc",
+}
 REPOMAP_MIN_FILES = 4
 
 PROTECTED_BRANCHES = {"main", "master", "HEAD", ""}
@@ -442,27 +445,18 @@ def detect_gate_commands(repo_root: Path, *, allow_subprocess: bool = True) -> d
 
         if "lint" in scripts:
             full.append("npm run lint")
-
         if "knip" in scripts:
             full.append("npm run knip")
         elif any((repo_root / k).is_file() for k in KNIP_CONFIG_NAMES):
             full.append("npx --no-install knip")
-
-        if "test" in scripts:
-            raw_test = str(scripts["test"])
-            if "no test specified" not in raw_test.lower():
-                if E2E_SKIP_RE.search(raw_test):
-                    skipped_e2e.append("npm run test")
-                else:
-                    full.append("npm run test")
-                    if not fast:
-                        fast.append("npm run test")
-
-        if "build" in scripts:
-            raw_build = str(scripts["build"])
-            if not E2E_SKIP_RE.search(raw_build):
-                full.append("npm run build")
-
+        if "test" in scripts and "no test specified" not in (raw_test := str(scripts["test"])).lower():
+            if E2E_SKIP_RE.search(raw_test):
+                skipped_e2e.append("npm run test")
+            else:
+                full.append("npm run test")
+                fast = fast or ["npm run test"]
+        if "build" in scripts and not E2E_SKIP_RE.search(str(scripts["build"])):
+            full.append("npm run build")
         for k, v in scripts.items():
             if k not in ("test", "build") and ("e2e" in k.lower() or E2E_SKIP_RE.search(str(v))):
                 cand = f"npm run {k}"
@@ -470,22 +464,17 @@ def detect_gate_commands(repo_root: Path, *, allow_subprocess: bool = True) -> d
                     skipped_e2e.append(cand)
         if full or skipped_e2e:
             source = "auto"
-
     composer_path = repo_root / "composer.json"
     if composer_path.is_file():
         ctext, _ = safe_read_text(composer_path)
-        cscripts: dict[str, Any] = {}
         try:
             cjson = json.loads(ctext or "{}")
-            if isinstance(cjson, dict) and isinstance(cjson.get("scripts"), dict):
-                cscripts = cjson["scripts"]
+            cscripts = cjson["scripts"] if isinstance(cjson, dict) and isinstance(cjson.get("scripts"), dict) else {}
         except ValueError:
             cscripts = {}
         has_composer = bool(shutil.which("composer"))
         if has_composer:
-            for name in ("typecheck", "analyse", "analyze", "phpstan", "psalm", "stan", "lint", "cs", "cs-check"):
-                if name in cscripts:
-                    full.append(f"composer run {name} --no-interaction")
+            full.extend(f"composer run {n} --no-interaction" for n in ("typecheck", "analyse", "analyze", "phpstan", "psalm", "stan", "lint", "cs", "cs-check") if n in cscripts)
         if not any(c.startswith("composer run") for c in full):
             for tool, cmd in (("phpstan", "vendor/bin/phpstan analyse --no-progress"), ("psalm", "vendor/bin/psalm --no-progress")):
                 if (repo_root / "vendor" / "bin" / tool).is_file():
@@ -499,7 +488,6 @@ def detect_gate_commands(repo_root: Path, *, allow_subprocess: bool = True) -> d
             fast.append("vendor/bin/phpunit")
         if full:
             source = "auto"
-
     if ((repo_root / "pyproject.toml").is_file() or (repo_root / "tests").is_dir()) and has_files_with_ext(repo_root, (".py",), allow_subprocess=allow_subprocess):
         if shutil.which("ruff"):
             full.append("ruff check .")
@@ -507,15 +495,28 @@ def detect_gate_commands(repo_root: Path, *, allow_subprocess: bool = True) -> d
             full.append("mypy .")
         tests_dir = repo_root / "tests"
         if tests_dir.is_dir() and any(tests_dir.glob("test_*.py")):
-            if shutil.which("pytest") and ((repo_root / "pyproject.toml").is_file() or (repo_root / "pytest.ini").is_file()):
-                full.append("pytest -q")
-            else:
-                full.append('python3 -B -m unittest discover -s tests -p "test_*.py"')
+            full.append("pytest -q" if (shutil.which("pytest") and ((repo_root / "pyproject.toml").is_file() or (repo_root / "pytest.ini").is_file())) else 'python3 -B -m unittest discover -s tests -p "test_*.py"')
         if full:
             source = "auto"
-
-    if (repo_root / "go.mod").is_file() and shutil.which("go"):
-        full.extend(["go vet ./...", "go test ./..."])
+    for marker, exe, cmds in (
+        ("go.mod", "go", ["go vet ./...", "go test ./..."]),
+        ("Cargo.toml", "cargo", ["cargo check --all-targets", "cargo test"]),
+        ("Package.swift", "swift", ["swift test"]),
+        ("mix.exs", "mix", ["mix test"]),
+        ("pubspec.yaml", "dart", ["dart analyze", "dart test"]),
+        ("pom.xml", "mvn", ["mvn test -q"]),
+    ):
+        if (repo_root / marker).is_file() and shutil.which(exe):
+            full.extend(cmds)
+            source = "auto"
+    if ((repo_root / "build.gradle").is_file() or (repo_root / "build.gradle.kts").is_file()) and (repo_root / "gradlew").is_file():
+        full.append("./gradlew test")
+        source = "auto"
+    if (repo_root / "Gemfile").is_file() and shutil.which("bundle") and (repo_root / "spec").is_dir():
+        full.append("bundle exec rspec")
+        source = "auto"
+    if (any(repo_root.glob("*.sln")) or any(repo_root.glob("*.csproj"))) and shutil.which("dotnet"):
+        full.append("dotnet test")
         source = "auto"
 
     fast, _ = _filter_e2e(fast)

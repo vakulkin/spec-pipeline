@@ -43,6 +43,9 @@ TRIM_JS_TOOLS = {"vitest", "jest", "tsc", "eslint", "knip"}
 TRIM_BINS = {
     "pytest", "vitest", "jest", "ls", "phpunit", "rspec", "ruff",
     "mypy", "flake8", "pylint", "eslint", "tsc", "semgrep", "knip", "rg", "grep", "find",
+    "phpstan", "psalm", "phpcs", "rubocop", "swiftlint", "ktlint", "detekt", "golangci-lint",
+    "staticcheck", "shellcheck", "gitleaks", "biome", "oxlint", "vulture", "bandit",
+    "tflint", "hadolint", "sqlfluff", "actionlint",
 }
 
 
@@ -152,8 +155,14 @@ def _matches_trim(tokens: list[str]) -> bool:
     if prog in ("npx", "bunx"):
         non_flags = [t for t in rest if not t.startswith("-")]
         return bool(non_flags and Path(non_flags[0]).name.lower() in TRIM_JS_TOOLS)
-    return (prog == "go" and bool(rest) and rest[0] in ("test", "vet")) or (
-        prog == "cargo" and bool(rest) and rest[0] in ("test", "check", "clippy")
+    return (
+        (prog == "go" and bool(rest) and rest[0] in ("test", "vet"))
+        or (prog == "cargo" and bool(rest) and rest[0] in ("test", "check", "clippy"))
+        or (prog in ("dotnet", "swift") and bool(rest) and rest[0] == "test")
+        or (prog in ("dart", "flutter") and bool(rest) and rest[0] in ("test", "analyze"))
+        or (prog == "mix" and bool(rest) and rest[0] in ("test", "credo"))
+        or (prog in ("mvn", "mvnw", "gradle", "gradlew") and "test" in rest)
+        or (prog == "bundle" and len(rest) >= 2 and rest[0] == "exec" and rest[1] in ("rspec", "rubocop"))
     )
 
 

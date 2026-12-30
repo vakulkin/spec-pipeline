@@ -6,14 +6,18 @@ from __future__ import annotations
 import ast
 import asyncio
 import contextlib
+import errno
+import http.client
 import importlib.util
 import io
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -83,7 +87,13 @@ FAKE_SCANNER = (
 )
 
 
-def _run_runner(args: dict, agent_fn) -> tuple[dict, list[str]]:
+def _run_runner(
+    args: dict,
+    agent_fn,
+    *,
+    parallel_fn=None,
+    extra_globals: dict | None = None,
+) -> tuple[dict, list[str]]:
     """Execute sp-wave-runner.py with mocked workflow globals (agent/log/phase/args/WORKSPACES)."""
     logs: list[str] = []
     runner = PLUGIN_ROOT / "scripts" / "sp-wave-runner.py"
@@ -96,10 +106,74 @@ def _run_runner(args: dict, agent_fn) -> tuple[dict, list[str]]:
         "phase": lambda *_a, **_k: None,
         "agent": agent_fn,
     }
+    if parallel_fn is not None:
+        ns["parallel"] = parallel_fn
+    if extra_globals:
+        ns.update(extra_globals)
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         asyncio.run(eval(code, ns))
     return json.loads(buf.getvalue()), logs
+
+
+def _write_transcript(path: Path, events: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+
+
+def _snapshot_dir(base: Path) -> dict[str, bytes]:
+    return {
+        fp.relative_to(base).as_posix(): fp.read_bytes()
+        for fp in sorted(base.rglob("*"))
+        if fp.is_file()
+    }
+
+
+def _make_mcp_plugin(plugins_dir: Path, dirname: str, name: str, disabled: bool) -> Path:
+    d = plugins_dir / dirname
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "mcp_config.json").write_text("{}", encoding="utf-8")
+    (d / "plugin.json").write_text(json.dumps({"name": name, "disabled": disabled}), encoding="utf-8")
+    return d
+
+
+def _is_loopback_blocked(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            return False
+    except OSError as exc:
+        return exc.errno in (errno.EPERM, errno.EACCES)
+
+
+def _invoke_http_script(
+    script_name: str,
+    mod,
+    srv,
+    loopback_blocked: bool,
+    args: list[str],
+    env_map: dict[str, str],
+) -> subprocess.CompletedProcess[str]:
+    if not loopback_blocked:
+        return run_script(script_name, args, env=env_map)
+
+    def _socketpair_connect(conn: http.client.HTTPConnection) -> None:
+        client_sock, server_sock = socket.socketpair()
+        conn.sock = client_sock
+        threading.Thread(
+            target=srv.process_request,
+            args=(server_sock, ("127.0.0.1", 0)),
+            daemon=True,
+        ).start()
+
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    with (
+        mock.patch.dict(os.environ, env_map, clear=False),
+        mock.patch.object(http.client.HTTPConnection, "connect", _socketpair_connect),
+        contextlib.redirect_stdout(out_buf),
+        contextlib.redirect_stderr(err_buf),
+    ):
+        rc = mod.main(args)
+    return subprocess.CompletedProcess([script_name, *args], rc, out_buf.getvalue(), err_buf.getvalue())
 
 
 def _make_agent(repo: Path, files: list[tuple[str, int]], roles: list[str]):

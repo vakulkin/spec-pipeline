@@ -476,11 +476,24 @@ def run_dead_code(repo_root: Path, as_json: bool, require_verified: bool = False
     cmds.extend(_php_dead_code_cmds(repo_root))
     if (repo_root / "go.mod").is_file() and shutil.which("go"):
         cmds.append(("go-vet", ["go", "vet", "./..."]))
+    if (repo_root / "Cargo.toml").is_file() and shutil.which("cargo"):
+        cmds.append(("cargo-check", ["cargo", "check", "--all-targets"]))
+    pubspec = repo_root / "pubspec.yaml"
+    if pubspec.is_file():
+        pub_text, _ = safe_read_text(pubspec)
+        if shutil.which("flutter") and pub_text and ("\n  flutter:" in pub_text or "flutter:" in pub_text):
+            cmds.append(("flutter-analyze", ["flutter", "analyze"]))
+        elif shutil.which("dart"):
+            cmds.append(("dart-analyze", ["dart", "analyze"]))
+    if (repo_root / "Gemfile").is_file() and shutil.which("rubocop"):
+        cmds.append(("rubocop", ["rubocop", "--format", "simple"]))
+    if (repo_root / "Package.swift").is_file() and shutil.which("swiftlint"):
+        cmds.append(("swiftlint", ["swiftlint", "lint", "--quiet"]))
 
     if not cmds:
         payload = {
             "status": "UNVERIFIED",
-            "reason": "No runnable dead-code analyzer (knip/tsc/vue-tsc/ruff/phpstan/psalm/phpcs/go vet) detected",
+            "reason": "No runnable dead-code analyzer (knip/tsc/vue-tsc/ruff/phpstan/psalm/phpcs/go vet/cargo check/dart analyze/rubocop/swiftlint) detected",
             "checks": [],
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2) if as_json else "sp-audit-prep dead-code: UNVERIFIED (no runnable analyzer)")

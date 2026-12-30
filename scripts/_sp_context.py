@@ -19,7 +19,7 @@ from _sp_repomap import build_repomap
 from _sp_symbols import load_tags
 
 BACKTICK_RE = re.compile(r"`([^`\n]{3,120})`")
-PATH_RE = re.compile(r"(?<![\w/.-])((?:[\w.-]+/)*[\w.-]+\.(?:ts|tsx|vue|js|jsx|mjs|py|go|rb|php|phtml|twig|java|kt|rs|cs|css|scss|sql|md|json|html|sh|yml|yaml|toml))\b")
+PATH_RE = re.compile(r"(?<![\w/.-])((?:[\w.-]+/)*[\w.-]+\.(?:ts|tsx|vue|svelte|astro|js|jsx|mjs|cjs|py|go|rb|php|phtml|twig|java|kt|kts|rs|cs|swift|c|h|cc|cpp|cxx|hpp|dart|ex|exs|scala|zig|lua|css|scss|sql|md|json|html|sh|yml|yaml|toml|xml|tf|proto|graphql))\b")
 IDENT_RE = re.compile(
     r"\b([A-Z][a-z0-9]+(?:[A-Z][a-z0-9]+)+|"
     r"[a-z]+(?:[A-Z][a-z0-9]+)+|"
@@ -39,15 +39,16 @@ STOP = {
 }
 RG_GLOBS = (
     "!node_modules", "!vendor", "!dist", "!build", "!.git", "!.venv", "!venv", "!__pycache__", "!docs/archive", "!storage/framework",
+    "!Pods", "!DerivedData", "!_build", "!zig-out", "!go.sum", "!Package.resolved",
     "!*.lock", "!package-lock.json", "!pnpm-lock.yaml", "!composer.lock", "!*.min.*", "!*.sqlite*", "!coverage", "!*.map", "!*.pyc",
 )
-SKIP_PARTS = {"node_modules", "vendor", "dist", "build", ".git", "coverage", "__pycache__", ".venv", "venv"}
+SKIP_PARTS = {"node_modules", "vendor", "dist", "build", ".git", "coverage", "__pycache__", ".venv", "venv", "Pods", "DerivedData", "_build", "zig-out"}
 DEF_WINDOW = 40
 MAX_KEYWORDS = 24
 MAX_HIT_LINES = 400
 RG_CHUNK = 8
 TEST_RE = re.compile(
-    r"(^|/)(tests?|__tests__|e2e|spec|specs)/|\.(test|spec)\.[a-z]+$|(^|/)test_[^/]+\.py$|_test\.(py|go|rb)$|Test\.php$|Spec\.rb$|Tests?\.(java|kt|cs)$"
+    r"(^|/)(tests?|__tests__|e2e|spec|specs)/|\.(test|spec)\.[a-z0-9]+$|(^|/)test_[^/]+\.py$|_test\.(py|go|rb|dart|exs|rs)$|Tests?\.(php|java|kt|cs|swift)$|Spec\.(rb|scala|kt)$"
 )
 
 
@@ -212,7 +213,7 @@ def _is_definition(kw: str, text: str) -> bool:
     """Regex fallback (used when universal-ctags has no tag): JS/TS, PHP, Python, Go, Ruby, Rust, Java-like."""
     k = re.escape(kw)
     pats = (
-        rf"\b(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function\*?|class|interface|trait|type|enum|const|let|var|def|fn|func|struct|module|namespace)\s+(?:\([^)]*\)\s*)?\$?{k}\b",
+        rf"\b(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function\*?|class|interface|trait|type|enum|const|let|var|def|defp|defmodule|record|protocol|mixin|actor|fn|func|struct|module|namespace)\s+(?:\([^)]*\)\s*)?\$?{k}\b",
         rf"^\s*(?:(?:public|protected|private|static|abstract|final|async|readonly|override)\s+)*(?:function|def|fn|func)\s+&?{k}\s*[(<\[]",
         rf"^\s*(?:public |private |static |async |readonly )*{k}\s*(?:[:=]|\(.*\)\s*(?:[:{{]|=>))",
         rf"^{k}\s*=",

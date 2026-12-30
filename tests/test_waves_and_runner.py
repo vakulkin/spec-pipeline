@@ -308,24 +308,6 @@ class WaveGuardsTests(unittest.TestCase):
 
     def test_strict_models_and_parallel_wave_batching(self) -> None:
         runner_path = PLUGIN_ROOT / "scripts" / "sp-wave-runner.py"
-        code = compile(runner_path.read_text(encoding="utf-8"), str(runner_path), "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
-
-        def _exec_runner(run_args: dict, agent_fn, parallel_fn=None) -> tuple[dict, list[str]]:
-            logs: list[str] = []
-            ns = {
-                "__name__": "sp_wave_runner_batch_test",
-                "args": {"plugin_root": str(PLUGIN_ROOT), **run_args},
-                "WORKSPACES": [],
-                "log": logs.append,
-                "phase": lambda *_a, **_k: None,
-                "agent": agent_fn,
-            }
-            if parallel_fn is not None:
-                ns["parallel"] = parallel_fn
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                asyncio.run(eval(code, ns))
-            return json.loads(buf.getvalue()), logs
 
         # 1. Fail fast on empty/legacy/unknown limits.models without silent flash/pro fallback
         with tempfile.TemporaryDirectory() as td:
@@ -349,7 +331,7 @@ class WaveGuardsTests(unittest.TestCase):
                     called = True
                     return {"status": "done", "summary": "x", "blocker": "", "changed_files": []}
 
-                rep, _ = _exec_runner(
+                rep, _ = _run_runner(
                     {"repo_root": str(repo), "data_dir": str(dd), "gate_full": ["true"], "run_final_sync": False},
                     _never,
                 )
@@ -359,7 +341,7 @@ class WaveGuardsTests(unittest.TestCase):
                 self.assertFalse(called, label)
 
             # Explicit legacy arg also fails fast mentioning limits.models
-            rep_arg, _ = _exec_runner(
+            rep_arg, _ = _run_runner(
                 {"repo_root": str(repo), "worker_model": "pro", "gate_full": ["true"], "run_final_sync": False},
                 _make_agent(repo, [], []),
             )
@@ -437,7 +419,7 @@ class WaveGuardsTests(unittest.TestCase):
                 return {"passed": True, "failedCmd": None, "failedSegment": "", "results": [{"cmd": "true", "exitCode": 0, "passed": True, "elapsedSec": 0.01}], "errorTail": ""}
 
             with mock.patch.object(waves, "run_deterministic_gate", side_effect=_fake_gate):
-                rep, _ = _exec_runner(
+                rep, _ = _run_runner(
                     {"repo_root": str(repo), "auto_commit": "off", "run_final_sync": False, "allow_no_gate": True},
                     _par_agent,
                     parallel_fn=_par,
@@ -464,7 +446,7 @@ class WaveGuardsTests(unittest.TestCase):
                 return {"passed": False, "failedCmd": "pytest", "failedSegment": "pytest", "results": [{"cmd": "pytest", "exitCode": 1, "passed": False, "elapsedSec": 0.01}], "errorTail": "boom"}
 
             with mock.patch.object(waves, "run_deterministic_gate", side_effect=_fail_gate):
-                rep_f, _ = _exec_runner(
+                rep_f, _ = _run_runner(
                     {"repo_root": str(repo), "max_retries": 0, "auto_commit": "off", "run_final_sync": False, "allow_no_gate": True},
                     _fail_agent,
                 )
@@ -472,6 +454,150 @@ class WaveGuardsTests(unittest.TestCase):
             self.assertEqual(rep_f["completed"], [])
             self.assertFalse(waves.verify_stage_marked_done(repo / "docs" / "PLAN.md", "Stage-1"))
             self.assertFalse(waves.verify_stage_marked_done(repo / "docs" / "PLAN.md", "Stage-2"))
+
+    def test_parallel_batch_retry_attribution_and_multi_attempt_briefings(self) -> None:
+        plan_par = (
+            "# Plan\n\n"
+            "## Stage-1 [ ] One\nParallel: safe\nTarget files:\n- `src/a.py`\n\n"
+            "## Stage-2 [ ] Two\nParallel: safe\nTarget files:\n- `src/b.py`\n"
+        )
+
+        # Case 1: Single-stage match in parallel batch (only Stage-1 gets retry note & file)
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_feature_repo(td, plan=plan_par)
+            gate_n = {"n": 0}
+
+            def _gate(_r, _p, _c, timeout_sec=120):
+                gate_n["n"] += 1
+                if gate_n["n"] == 1:
+                    return {"passed": False, "failedCmd": "pytest", "failedSegment": "pytest", "results": [{"cmd": "pytest", "exitCode": 1, "passed": False, "elapsedSec": 0.01}], "errorTail": "err in src/a.py"}
+                return {"passed": True, "failedCmd": None, "failedSegment": "", "results": [{"cmd": "pytest", "exitCode": 0, "passed": True, "elapsedSec": 0.01}], "errorTail": ""}
+
+            async def _agent(prompt, schema=None, role="", type_name="", workspace="", model=""):
+                if role == "Wave Stage-1":
+                    return {"status": "done", "summary": "did a", "blocker": "", "changed_files": ["src/a.py"], "briefing": {"what": "Added A", "why": "Need A", "approach": "Direct", "nuances": "Note A"}}
+                if role == "Wave Stage-2":
+                    return {"status": "done", "summary": "did b", "blocker": "", "changed_files": ["src/b.py"], "briefing": {"what": "Added B", "why": "Need B", "approach": "Direct", "nuances": "Note B"}}
+                if role == "Fix Stage-1+Stage-2":
+                    return {"status": "done", "summary": "fixed typo in src/a.py", "blocker": "", "changed_files": ["src/a.py"]}
+                return "ok"
+
+            with mock.patch.object(waves, "run_deterministic_gate", side_effect=_gate):
+                rep, _ = _run_runner({"repo_root": str(repo), "auto_commit": "off", "run_final_sync": False, "allow_no_gate": True}, _agent)
+            self.assertIsNone(rep["haltedReason"], rep)
+            briefings = rep["stageBriefings"]
+            self.assertEqual(len(briefings), 2)
+            self.assertIn("Retry fix: fixed typo in src/a.py", briefings[0]["nuances"])
+            self.assertEqual(briefings[0]["changedFiles"], ["src/a.py"])
+            self.assertNotIn("Retry fix:", briefings[1]["nuances"])
+            self.assertEqual(briefings[1]["changedFiles"], ["src/b.py"])
+
+        # Case 2: Multi-stage split + path normalization without cross-contamination
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_feature_repo(td, plan=plan_par)
+            gate_n = {"n": 0}
+
+            def _gate(_r, _p, _c, timeout_sec=120):
+                gate_n["n"] += 1
+                if gate_n["n"] == 1:
+                    return {"passed": False, "failedCmd": "pytest", "failedSegment": "pytest", "results": [{"cmd": "pytest", "exitCode": 1, "passed": False, "elapsedSec": 0.01}], "errorTail": "err in both"}
+                return {"passed": True, "failedCmd": None, "failedSegment": "", "results": [{"cmd": "pytest", "exitCode": 0, "passed": True, "elapsedSec": 0.01}], "errorTail": ""}
+
+            async def _agent(prompt, schema=None, role="", type_name="", workspace="", model=""):
+                if role == "Wave Stage-1":
+                    return {"status": "done", "summary": "did a", "blocker": "", "changed_files": ["src/a.py"]}
+                if role == "Wave Stage-2":
+                    return {"status": "done", "summary": "did b", "blocker": "", "changed_files": ["src/b.py"]}
+                if role == "Fix Stage-1+Stage-2":
+                    return {"status": "done", "summary": "fixed both", "blocker": "", "changed_files": ["./src/a.py", str(repo / "src/b.py")]}
+                return "ok"
+
+            with mock.patch.object(waves, "run_deterministic_gate", side_effect=_gate):
+                rep, _ = _run_runner({"repo_root": str(repo), "auto_commit": "off", "run_final_sync": False, "allow_no_gate": True}, _agent)
+            self.assertIsNone(rep["haltedReason"], rep)
+            briefings = rep["stageBriefings"]
+            self.assertEqual(len(briefings), 2)
+            self.assertIn("Retry fix: fixed both", briefings[0]["nuances"])
+            self.assertEqual(briefings[0]["changedFiles"], ["src/a.py"])
+            self.assertIn("Retry fix: fixed both", briefings[1]["nuances"])
+            self.assertEqual(briefings[1]["changedFiles"], ["src/b.py"])
+
+        # Case 3: Unattributed file & empty changed_files emit batch-level retry briefing
+        for fix_files, note in ((["src/shared.py"], "fixed shared"), ([], "fixed env")):
+            with self.subTest(fix_files=fix_files):
+                with tempfile.TemporaryDirectory() as td:
+                    repo = _init_feature_repo(td, plan=plan_par)
+                    gate_n = {"n": 0}
+
+                    def _gate(_r, _p, _c, timeout_sec=120):
+                        gate_n["n"] += 1
+                        if gate_n["n"] == 1:
+                            return {"passed": False, "failedCmd": "pytest", "failedSegment": "pytest", "results": [{"cmd": "pytest", "exitCode": 1, "passed": False, "elapsedSec": 0.01}], "errorTail": "shared err"}
+                        return {"passed": True, "failedCmd": None, "failedSegment": "", "results": [{"cmd": "pytest", "exitCode": 0, "passed": True, "elapsedSec": 0.01}], "errorTail": ""}
+
+                    async def _agent(prompt, schema=None, role="", type_name="", workspace="", model=""):
+                        if role == "Wave Stage-1":
+                            return {"status": "done", "summary": "did a", "blocker": "", "changed_files": ["src/a.py"]}
+                        if role == "Wave Stage-2":
+                            return {"status": "done", "summary": "did b", "blocker": "", "changed_files": ["src/b.py"]}
+                        if role == "Fix Stage-1+Stage-2":
+                            return {"status": "done", "summary": note, "blocker": "", "changed_files": fix_files}
+                        return "ok"
+
+                    with mock.patch.object(waves, "run_deterministic_gate", side_effect=_gate):
+                        rep, _ = _run_runner({"repo_root": str(repo), "auto_commit": "off", "run_final_sync": False, "allow_no_gate": True}, _agent)
+                    self.assertIsNone(rep["haltedReason"], rep)
+                    briefings = rep["stageBriefings"]
+                    self.assertEqual(len(briefings), 3)
+                    for b in briefings[:2]:
+                        self.assertNotIn("Retry fix:", b["nuances"])
+                        self.assertNotIn("src/shared.py", b["changedFiles"])
+                    b_batch = briefings[2]
+                    self.assertEqual(b_batch["stage"], "Stage-1+Stage-2")
+                    self.assertEqual(b_batch["heading"], "Batch Retry (Stage-1+Stage-2)")
+                    self.assertEqual(b_batch["what"], note)
+                    self.assertEqual(b_batch["summary"], note)
+                    self.assertIn("Batch-level retry fix", b_batch["nuances"])
+                    self.assertEqual(b_batch["changedFiles"], fix_files)
+
+        # Case 4: Multi-attempt / progress-bonus retry preserves all attempts
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_feature_repo(td, plan=plan_par)
+            gate_n = {"n": 0}
+            fix_n = {"n": 0}
+
+            def _gate(_r, _p, _c, timeout_sec=120):
+                gate_n["n"] += 1
+                if gate_n["n"] == 1:
+                    return {"passed": False, "failedCmd": "lint", "failedSegment": "lint", "results": [{"cmd": "lint", "exitCode": 1, "passed": False, "elapsedSec": 0.01}], "errorTail": "lint err"}
+                if gate_n["n"] == 2:
+                    return {"passed": False, "failedCmd": "test", "failedSegment": "test", "results": [{"cmd": "test", "exitCode": 1, "passed": False, "elapsedSec": 0.01}], "errorTail": "test err"}
+                return {"passed": True, "failedCmd": None, "failedSegment": "", "results": [{"cmd": "test", "exitCode": 0, "passed": True, "elapsedSec": 0.01}], "errorTail": ""}
+
+            async def _agent(prompt, schema=None, role="", type_name="", workspace="", model=""):
+                if role == "Wave Stage-1":
+                    return {"status": "done", "summary": "did a", "blocker": "", "changed_files": ["src/a.py"]}
+                if role == "Wave Stage-2":
+                    return {"status": "done", "summary": "did b", "blocker": "", "changed_files": ["src/b.py"]}
+                if role == "Fix Stage-1+Stage-2":
+                    fix_n["n"] += 1
+                    if fix_n["n"] == 1:
+                        return {"status": "done", "summary": "fixed lint", "blocker": "", "changed_files": ["src/a.py"]}
+                    return {"status": "done", "summary": "fixed test", "blocker": "", "changed_files": ["src/b.py"]}
+                return "ok"
+
+            with mock.patch.object(waves, "run_deterministic_gate", side_effect=_gate):
+                rep, _ = _run_runner({"repo_root": str(repo), "max_retries": 1, "auto_commit": "off", "run_final_sync": False, "allow_no_gate": True}, _agent)
+            self.assertIsNone(rep["haltedReason"], rep)
+            self.assertEqual(fix_n["n"], 2)
+            briefings = rep["stageBriefings"]
+            self.assertEqual(len(briefings), 2)
+            self.assertIn("Retry fix: fixed lint", briefings[0]["nuances"])
+            self.assertNotIn("fixed test", briefings[0]["nuances"])
+            self.assertEqual(briefings[0]["changedFiles"], ["src/a.py"])
+            self.assertIn("Retry fix: fixed test", briefings[1]["nuances"])
+            self.assertNotIn("fixed lint", briefings[1]["nuances"])
+            self.assertEqual(briefings[1]["changedFiles"], ["src/b.py"])
 
 
 class PromptOwnershipAndDiscoveryTests(unittest.TestCase):
@@ -500,7 +626,7 @@ class PromptOwnershipAndDiscoveryTests(unittest.TestCase):
         self.assertIn("while not gate_res[\"passed\"] and attempt < max_retries:", src)
         self.assertNotIn("not marked_done", src)
         self.assertNotIn("markedDone", src)
-        gate_ret = src.index('return gate_res, fix_res_last, f"{label}_gate_failed"')
+        gate_ret = src.index('return gate_res, fix_results, f"{label}_gate_failed"')
         batch_gate = src.index("await _run_gate_with_retries(batch_label, retry_stage)")
         batch_halt = src.index("if halted_reason:\n            log(f\"HALT {batch_label}: {halted_detail}\")\n            break", batch_gate)
         self.assertEqual(src.count("waves.mark_stage_done("), 1)
@@ -811,6 +937,36 @@ class Stage4WaveRunnerParityTests(unittest.TestCase):
             self.assertIsNone(rep_sync["haltedReason"], rep_sync)
             self.assertTrue(rep_sync["finalSyncRan"])
             self.assertEqual(rep_sync["finalSyncSummary"], "")
+
+    def test_polyglot_gate_detection_and_root_manifests(self) -> None:
+        cases = (
+            ("Cargo.toml", "cargo", "cargo test"),
+            ("Package.swift", "swift", "swift test"),
+            ("mix.exs", "mix", "mix test"),
+            ("pubspec.yaml", "dart", "dart test"),
+            ("pom.xml", "mvn", "mvn test -q"),
+        )
+        for marker, exe, want in cases:
+            with tempfile.TemporaryDirectory() as td:
+                repo = Path(td)
+                (repo / marker).write_text("", encoding="utf-8")
+                with mock.patch("shutil.which", side_effect=lambda n, e=exe: f"/usr/bin/{n}" if n == e else None):
+                    info = waves.detect_gate_commands(repo)
+                self.assertIn(want, info["full"], f"{marker}: {info}")
+                self.assertEqual(waves.count_stage_files(f"Edit {marker} and src/main.rs"), ["src/main.rs"])
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "build.gradle.kts").write_text("", encoding="utf-8")
+            (repo / "gradlew").write_text("#!/bin/sh\n", encoding="utf-8")
+            (repo / "Gemfile").write_text("", encoding="utf-8")
+            (repo / "spec").mkdir()
+            (repo / "App.csproj").write_text("<Project/>", encoding="utf-8")
+            with mock.patch("shutil.which", side_effect=lambda n: f"/usr/bin/{n}" if n in ("bundle", "dotnet") else None):
+                info = waves.detect_gate_commands(repo)
+            self.assertIn("./gradlew test", info["full"])
+            self.assertIn("bundle exec rspec", info["full"])
+            self.assertIn("dotnet test", info["full"])
 
 
 if __name__ == "__main__":

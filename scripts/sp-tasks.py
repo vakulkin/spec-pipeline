@@ -50,7 +50,7 @@ from _sp_tasks_gh import (  # noqa: E402, F401
 TASK_NUM_RE = re.compile(r"^#?(\d+)$")
 STAGE_HEAD_RE = re.compile(r"^#{1,4}\s+(Stage-[A-Za-z0-9_.-]+)\s*\[\s*\]\s*(.*)$", re.I)
 STAGE_REF_RE = re.compile(r"(?i)\bstage[-\s]?(\d+)\b")
-FILE_SLUG_RE = re.compile(r"\b[a-zA-Z0-9_-]+\.(?:php|js|ts|tsx|jsx|py|sh|md|json|css|sql)\b")
+FILE_SLUG_RE = re.compile(r"\b[a-zA-Z0-9_-]+\.(?:php|js|ts|tsx|jsx|mjs|cjs|vue|svelte|astro|py|go|rs|rb|java|kt|cs|swift|c|h|cpp|hpp|dart|ex|exs|scala|zig|lua|sh|md|json|yml|yaml|toml|css|scss|sql)\b")
 TOKEN_RE = re.compile(r"[a-z0-9]+")
 STOP_TOKENS = {"the", "and", "for", "with", "from", "into", "that", "this", "all", "new", "fix", "add", "update"}
 META_PATTERNS = {k: re.compile(p) for k, p in (("ref", r"(?im)^\s*Ref:\s*(.+?)\s*$"), ("due", r"(?im)^\s*Due:\s*(.+?)\s*$"), ("legacyId", r"(?im)^\s*Legacy-ID:\s*([A-Za-z0-9_-]+)\s*$"))}

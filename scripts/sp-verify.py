@@ -69,9 +69,11 @@ JS_LIKE_EXTS = (".js", ".jsx", ".ts", ".tsx", ".vue", ".svelte")
 JS_STRING_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`')  # left-to-right: first opener wins
 HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 VALIDATOR_TOOL_RE = re.compile(
-    r"\b(?:phpstan|psalm|phan|phpcs|php-cs-fixer|eslint|tsc|vue-tsc|typescript|knip|biome|"
-    r"oxlint|ruff|flake8|pylint|mypy|pyright|vulture|golangci-lint|go\s+vet|"
-    r"staticcheck|clippy|rubocop|stylelint|shellcheck)\b",
+    r"\b(?:phpstan|psalm|phan|phpcs|php-cs-fixer|eslint|tsc|vue-tsc|typescript|knip|biome|oxlint|"
+    r"ruff|flake8|pylint|mypy|pyright|basedpyright|vulture|bandit|golangci-lint|go\s+vet|staticcheck|"
+    r"cargo\s+(?:check|clippy)|clippy|rubocop|sorbet|steep|spotbugs|checkstyle|pmd|ktlint|detekt|"
+    r"dotnet\s+(?:build|format)|swiftlint|dart\s+analyze|flutter\s+analyze|clang-tidy|cppcheck|"
+    r"credo|dialyzer|stylelint|shellcheck|tflint|hadolint|sqlfluff|actionlint|yamllint)\b",
     re.IGNORECASE,
 )
 
@@ -380,7 +382,7 @@ def check_validator_registration(repo_root: Path, agents_path: Path, is_git: boo
         return None
     return (
         "AGENTS.md lists no traditional static/unused-code validator command "
-        "(e.g. tsc/vue-tsc/knip/eslint, phpstan/phpcs, pyright/ruff, golangci-lint, clippy)"
+        "(e.g. tsc/eslint/knip, ruff/pyright, phpstan, go vet, clippy, ktlint, swiftlint, dart analyze)"
     )
 
 

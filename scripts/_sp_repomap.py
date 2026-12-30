@@ -13,13 +13,13 @@ import re
 from pathlib import Path
 
 from _sp_common import list_repo_files
-from _sp_symbols import load_tags, top_level_names
+from _sp_symbols import SYMBOL_EXTS as SRC_EXTS, load_tags, top_level_names
 
-SRC_EXTS = (
-    ".ts", ".tsx", ".js", ".jsx", ".mjs", ".vue", ".svelte", ".py", ".php", ".phtml", ".go", ".rb", ".java", ".kt", ".rs", ".cs",
-)
-SKIP_DIRS = {"node_modules", "vendor", "dist", "build", ".git", ".venv", "venv", "__pycache__", "coverage", "tests", "test", "__tests__", "docs", "storage", "migrations"}
-TEST_NAME_RE = re.compile(r"\.(test|spec)\.[a-z]+$|(^|/)test_[^/]+\.py$|_test\.(py|go|rb)$|Test\.php$")
+SKIP_DIRS = {
+    "node_modules", "vendor", "dist", "build", ".git", ".venv", "venv", "__pycache__", "coverage",
+    "tests", "test", "__tests__", "docs", "storage", "migrations", "Pods", "DerivedData", "_build", "zig-out",
+}
+TEST_NAME_RE = re.compile(r"\.(test|spec)\.[a-z0-9]+$|(^|/)test_[^/]+\.py$|_test\.(py|go|rb|dart|exs|rs)$|Tests?\.(php|java|kt|cs|swift)$|Spec\.(rb|scala|kt)$")
 SHOW_KINDS = {"class", "function", "interface", "type", "enum", "trait", "struct", "constant", "func", "alias", "typedef"}
 TOP_SCOPES = {"namespace", "module", "package"}
 TOKEN_RE = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]{3,}")

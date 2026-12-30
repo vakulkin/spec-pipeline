@@ -1072,6 +1072,60 @@ class Stage2ContextAndGateTests(unittest.TestCase):
             self.assertTrue(report["finalSyncRan"], report)
             self.assertEqual(report["finalSyncSummary"], "A" * 3800)
 
+    def test_polyglot_paths_validators_symbols_anchors_and_dead_code(self) -> None:
+        common = _load_script("sp_common_poly", "_sp_common.py")
+        verify = _load_script("sp_verify_poly", "sp-verify.py")
+        symbols = _load_script("sp_symbols_poly", "_sp_symbols.py")
+        audit = _load_script("sp_audit_poly", "sp-audit-prep.py")
+        tools = _load_script("sp_audit_tools_poly", "_sp_audit_tools.py")
+
+        for prod in (
+            "src/lib.rs", "app/Main.java", "app/App.kt", "src/Service.cs", "Sources/App.swift",
+            "src/core.cpp", "lib/main.dart", "lib/worker.ex", "src/Core.scala", "src/main.zig", "src/pages/index.astro",
+        ):
+            self.assertTrue(common.is_prod_code_path(prod), prod)
+        for skipped in ("Pods/Foo/Bar.swift", "DerivedData/Build/App.swift", "_build/dev/lib.ex", "zig-out/bin/main.zig"):
+            self.assertFalse(common.is_prod_code_path(skipped), skipped)
+
+        for tool_cmd in ("cargo clippy", "ktlint", "swiftlint", "dart analyze", "dotnet build", "credo", "clang-tidy", "tflint"):
+            self.assertIsNotNone(verify.VALIDATOR_TOOL_RE.search(tool_cmd), tool_cmd)
+
+        rs_syms = [s["symbol"] for s in symbols.extract_symbols("src/lib.rs", ["pub(crate) async fn handle_req() {}"])]
+        ex_syms = [s["symbol"] for s in symbols.extract_symbols("lib/app.ex", ["defmodule App.Worker do", "defp run(x), do: x"])]
+        sw_syms = [s["symbol"] for s in symbols.extract_symbols("App.swift", ["actor SessionStore {", "protocol AuthClient {"])]
+        cs_syms = [s["symbol"] for s in symbols.extract_symbols("Dto.cs", ["public record UserDto(string Id);"])]
+        sc_syms = [s["symbol"] for s in symbols.extract_symbols("Model.scala", ["case class Order(id: String)"])]
+        self.assertIn("handle_req", rs_syms)
+        self.assertEqual(ex_syms, ["App", "run"])
+        self.assertEqual(sw_syms, ["SessionStore", "AuthClient"])
+        self.assertIn("UserDto", cs_syms)
+        self.assertIn("Order", sc_syms)
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "src").mkdir()
+            (repo / "src" / "lib.rs").write_text("// @spec BR-001\npub fn ok() {}\n", encoding="utf-8")
+            (repo / "src" / "App.swift").write_text("// @spec BR-002\nactor Store {}\n", encoding="utf-8")
+            (repo / "src" / "worker.ex").write_text("# @spec BR-003\ndefmodule Worker do\nend\n", encoding="utf-8")
+            idx = audit._collect_anchor_index(repo)
+            self.assertIn("BR-001", idx)
+            self.assertIn("BR-002", idx)
+            self.assertIn("BR-003", idx)
+
+            (repo / "Cargo.toml").write_text("[package]\nname='demo'\n", encoding="utf-8")
+            (repo / "pubspec.yaml").write_text("name: demo\ndependencies:\n  flutter:\n    sdk: flutter\n", encoding="utf-8")
+            (repo / "Gemfile").write_text("source 'https://rubygems.org'\n", encoding="utf-8")
+            (repo / "Package.swift").write_text("// swift-tools-version:5.9\n", encoding="utf-8")
+            ok_proc = subprocess.CompletedProcess([], 0, "", "")
+            with mock.patch("shutil.which", return_value="/usr/bin/stub"), mock.patch.object(tools, "_run_analyzer", return_value=ok_proc):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = tools.run_dead_code(repo, True)
+            self.assertEqual(rc, 0)
+            ran = {c["tool"] for c in json.loads(buf.getvalue())["checks"]}
+            for expected in ("cargo-check", "flutter-analyze", "rubocop", "swiftlint"):
+                self.assertIn(expected, ran, ran)
+
 
 if __name__ == "__main__":
     unittest.main()

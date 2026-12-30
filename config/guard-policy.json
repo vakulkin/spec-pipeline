@@ -72,7 +72,6 @@
     "autoSyncWaitMs": 10000,
     "heavyPluginSkillThreshold": 8,
     "globalMcpAllowlist": [
-      "cloudflare",
       "github"
     ]
   }

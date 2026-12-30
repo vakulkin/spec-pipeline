@@ -118,10 +118,29 @@ def _safe_tokens_used() -> dict[str, Any] | None:
         return None
 
 
+def _norm_fix_path(raw_path: str, repo_root: Path) -> str:
+    s = str(raw_path).strip()
+    if not s:
+        return ""
+    p = Path(s)
+    rel = s
+    if p.is_absolute():
+        try:
+            rel = p.resolve().relative_to(repo_root.resolve()).as_posix()
+        except ValueError:
+            rel = s
+    return waves._norm_rel(rel)
+
+
+def _fix_note(fix_res: dict[str, Any]) -> str:
+    fix_b = fix_res.get("briefing") if isinstance(fix_res.get("briefing"), dict) else {}
+    return str(fix_b.get("what") or fix_res.get("summary") or "").strip()
+
+
 def _build_stage_briefing(
     stage: dict[str, Any],
     res: dict[str, Any],
-    fix_res: dict[str, Any] | None = None,
+    fix_results: list[dict[str, Any]] | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     raw_b = res.get("briefing") if isinstance(res.get("briefing"), dict) else {}
     summary = str(res.get("summary") or "").strip()
@@ -130,11 +149,16 @@ def _build_stage_briefing(
     approach = str(raw_b.get("approach") or "").strip()
     nuances = str(raw_b.get("nuances") or "").strip()
     changed = list(res.get("changed_files") or [])
-    if isinstance(fix_res, dict):
-        fix_b = fix_res.get("briefing") if isinstance(fix_res.get("briefing"), dict) else {}
-        fix_note = str(fix_b.get("what") or fix_res.get("summary") or "").strip()
-        if fix_note:
-            nuances = f"{nuances} Retry fix: {fix_note}".strip()
+    if isinstance(fix_results, dict):
+        fixes = [fix_results]
+    elif isinstance(fix_results, list):
+        fixes = [fx for fx in fix_results if isinstance(fx, dict)]
+    else:
+        fixes = []
+    for fix_res in fixes:
+        note = _fix_note(fix_res)
+        if note:
+            nuances = f"{nuances} Retry fix: {note}".strip()
         for f in fix_res.get("changed_files") or []:
             if f not in changed:
                 changed.append(f)
@@ -146,6 +170,65 @@ def _build_stage_briefing(
         "why": why,
         "approach": approach,
         "nuances": nuances,
+        "changedFiles": changed,
+    }
+
+
+def _attribute_batch_fixes(
+    batch: list[dict[str, Any]],
+    batch_results: list[dict[str, Any]],
+    fix_results: list[dict[str, Any]],
+    repo_root: Path,
+) -> tuple[list[list[dict[str, Any]]], list[dict[str, Any]]]:
+    if not fix_results:
+        return ([[] for _ in batch], [])
+    if len(batch) == 1:
+        return ([list(fix_results)], [])
+    owned_sets = [
+        {_norm_fix_path(p, repo_root) for p in (st.get("targetFiles") or []) if str(p).strip()}
+        | {_norm_fix_path(p, repo_root) for p in (res.get("changed_files") or []) if str(p).strip()}
+        for st, res in zip(batch, batch_results)
+    ]
+    per_stage_fixes: list[list[dict[str, Any]]] = [[] for _ in batch]
+    unattributed_fixes: list[dict[str, Any]] = []
+    for fx in fix_results:
+        fix_files = list(
+            dict.fromkeys(
+                norm
+                for p in (fx.get("changed_files") or [])
+                if (norm := _norm_fix_path(p, repo_root))
+            )
+        )
+        matched_any = False
+        for idx, owned in enumerate(owned_sets):
+            matched = [p for p in fix_files if p in owned]
+            if matched:
+                matched_any = True
+                per_stage_fixes[idx].append({**fx, "changed_files": matched})
+        unmatched = [p for p in fix_files if all(p not in owned for owned in owned_sets)]
+        if not matched_any:
+            unattributed_fixes.append({**fx, "changed_files": fix_files})
+        elif unmatched:
+            unattributed_fixes.append({**fx, "changed_files": unmatched})
+    return (per_stage_fixes, unattributed_fixes)
+
+
+def _build_batch_retry_briefing(batch_label: str, unattributed_fixes: list[dict[str, Any]]) -> dict[str, Any]:
+    notes = [note for fx in unattributed_fixes if (note := _fix_note(fx))]
+    summary = "; ".join(notes) if notes else "Batch-level retry fix"
+    changed: list[str] = []
+    for fx in unattributed_fixes:
+        for f in fx.get("changed_files") or []:
+            if f not in changed:
+                changed.append(f)
+    return {
+        "stage": batch_label,
+        "heading": f"Batch Retry ({batch_label})",
+        "summary": summary,
+        "what": summary,
+        "why": "",
+        "approach": "",
+        "nuances": "Batch-level retry fix (unattributed across parallel stages).",
         "changedFiles": changed,
     }
 
@@ -396,14 +479,14 @@ async def _run_waves_locked(progress: dict[str, Any] | None = None) -> None:
 
     async def _run_gate_with_retries(
         label: str, retry_stage: dict[str, Any]
-    ) -> tuple[dict[str, Any], dict[str, Any] | None, str | None, str]:
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], str | None, str]:
         nonlocal retries_count
         gate_res = waves.run_deterministic_gate(repo_root, plugin_root, gate_cmds, timeout_sec=gate_timeout)
         for r in gate_res.get("results") or []:
             gate_timings.append({"stage": label, "cmd": r["cmd"], "elapsedSec": r.get("elapsedSec", 0.0), "passed": r["passed"]})
         attempt = 0
         progress_bonus_used = False
-        fix_res_last: dict[str, Any] | None = None
+        fix_results: list[dict[str, Any]] = []
         prev_sig = _gate_failure_sig(gate_res)
         while not gate_res["passed"] and attempt < max_retries:
             attempt += 1
@@ -415,12 +498,12 @@ async def _run_waves_locked(progress: dict[str, Any] | None = None) -> None:
                 retry_stage, repo_root, plan_rel, failed_check, gate_res["errorTail"], plugin_root=plugin_root
             )
             fix_res = await _call_stage_agent(retry_prompt, f"Fix {label}", "inherit", retry_model)
-            fix_res_last = fix_res
+            fix_results.append(fix_res)
             for f in fix_res.get("changed_files") or []:
                 if f not in changed_all:
                     changed_all.append(f)
             if fix_res.get("status") != "done":
-                return gate_res, fix_res_last, f"{label}_retry_{fix_res.get('status', 'failed')}", str(
+                return gate_res, fix_results, f"{label}_retry_{fix_res.get('status', 'failed')}", str(
                     fix_res.get("blocker") or fix_res.get("summary") or "retry stopped"
                 )
             gate_res = waves.run_deterministic_gate(repo_root, plugin_root, gate_cmds, timeout_sec=gate_timeout)
@@ -440,8 +523,8 @@ async def _run_waves_locked(progress: dict[str, Any] | None = None) -> None:
             err_tail = str(gate_res.get("errorTail") or "")
             if len(err_tail) > 1400:
                 err_tail = err_tail[:300] + "\n... (truncated) ...\n" + err_tail[-1050:]
-            return gate_res, fix_res_last, f"{label}_gate_failed", f"failedCmd={gate_res['failedCmd']}\n{err_tail}"
-        return gate_res, fix_res_last, None, ""
+            return gate_res, fix_results, f"{label}_gate_failed", f"failedCmd={gate_res['failedCmd']}\n{err_tail}"
+        return gate_res, fix_results, None, ""
 
     for raw_batch in group_stage_batches(stages):
         batch: list[dict[str, Any]] = []
@@ -493,21 +576,24 @@ async def _run_waves_locked(progress: dict[str, Any] | None = None) -> None:
             "rawHeading": " + ".join(s["rawHeading"] for s in batch),
             "body": "\n\n".join(s["body"] for s in batch),
         }
-        _, fix_res_last, halted_reason, halted_detail = await _run_gate_with_retries(batch_label, retry_stage)
+        _, fix_results, halted_reason, halted_detail = await _run_gate_with_retries(batch_label, retry_stage)
         if halted_reason:
             log(f"HALT {batch_label}: {halted_detail}")
             break
 
+        def _record_briefing(sid: str, briefing: dict[str, Any]) -> None:
+            stage_briefings.append(briefing)
+            log(_format_briefing_log(sid, briefing))
+
+        per_stage_fixes, unattributed_fixes = _attribute_batch_fixes(batch, batch_results, fix_results, repo_root)
         summaries: list[str] = []
         marked_any = False
-        for st, res in zip(batch, batch_results):
+        for (st, res), st_fixes in zip(zip(batch, batch_results), per_stage_fixes):
             sid = st["id"]
             summaries.append(str(res.get("summary") or ""))
             if gate_info["skippedE2e"] and waves.is_e2e_stage(st):
                 unverified_e2e_stages.append(sid)
-                briefing = _build_stage_briefing(st, res, fix_res_last)
-                stage_briefings.append(briefing)
-                log(_format_briefing_log(sid, briefing))
+                _record_briefing(sid, _build_stage_briefing(st, res, st_fixes))
                 log(
                     f"DEFERRED-E2E {sid}: non-E2E checks passed; left [ ] in {plan_rel} "
                     f"until E2E runs ({', '.join(gate_info['skippedE2e'])})"
@@ -521,12 +607,12 @@ async def _run_waves_locked(progress: dict[str, Any] | None = None) -> None:
                     break
                 marked_any = True
                 log(f"AUTO-CHECK {sid}: deterministic gate passed; marked [x] in {plan_rel}")
-                briefing = _build_stage_briefing(st, res, fix_res_last)
-                stage_briefings.append(briefing)
-                log(_format_briefing_log(sid, briefing))
+                _record_briefing(sid, _build_stage_briefing(st, res, st_fixes))
                 completed.append(sid)
         if halted_reason:
             break
+        if unattributed_fixes:
+            _record_briefing(batch_label, _build_batch_retry_briefing(batch_label, unattributed_fixes))
         commit_res = waves.maybe_wip_commit(repo_root, batch_label, "; ".join(s for s in summaries if s), auto_commit_mode)
         commits.append({"stage": batch_label, **commit_res})
         tag = "" if marked_any else " (E2E pending)"

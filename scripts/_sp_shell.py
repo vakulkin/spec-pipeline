@@ -293,8 +293,8 @@ def is_affirmative_opt_in(user_text: str, token: str) -> bool:
 
 
 TARGETED_TEST_ARG_RE = re.compile(
-    r"\.(?:test|spec)\.[a-zA-Z0-9]+$|(?:^|/)(?:tests?|__tests__)/.+|"
-    r"(?:^|/)test_[^/]+\.py$|_test\.(?:py|go|rb)$|Test\.php$|Spec\.rb$|Tests?\.(?:java|kt|cs)$",
+    r"\.(?:test|spec)\.[a-zA-Z0-9]+$|(?:^|/)(?:tests?|__tests__|spec|specs)/.+|"
+    r"(?:^|/)test_[^/]+\.py$|_test\.(?:py|go|rb|dart|exs|rs)$|Tests?\.(?:php|java|kt|cs|swift)$|Spec\.(?:rb|scala|kt)$",
     re.IGNORECASE,
 )
 JS_TEST_SUBCMDS = {"run", "watch", "dev", "bench", "typecheck", "related", "list"}
@@ -413,6 +413,64 @@ def detect_test_command_kind(cmd: str) -> str | None:
             go_args = rest[1:]
             non_flags = [t for t in go_args if not t.startswith("-")]
             if "-run" in go_args or any(t.startswith("-run=") for t in go_args) or any(t not in ("./...", "...") for t in non_flags):
+                kind = kind or "targeted"
+            else:
+                return "full"
+        elif bin_name == "cargo" and rest and rest[0] == "test":
+            c_args = rest[1:]
+            if any(t in ("--test", "--bin", "--lib") or t.startswith("--test=") for t in c_args):
+                kind = kind or "targeted"
+            else:
+                opts_with_val = {"-p", "--package", "--features", "--target", "--manifest-path", "--profile", "--jobs", "-j", "--color"}
+                pos_args, i = [], 0
+                while i < len(c_args):
+                    t = c_args[i]
+                    if t in opts_with_val:
+                        i += 2
+                        continue
+                    if t == "--":
+                        i += 1
+                        continue
+                    if not t.startswith("-"):
+                        pos_args.append(t)
+                    i += 1
+                if pos_args:
+                    kind = kind or "targeted"
+                else:
+                    return "full"
+        elif bin_name == "rspec" or (bin_name == "bundle" and rest[:2] == ["exec", "rspec"]):
+            r_args = rest[2:] if bin_name == "bundle" else rest
+            non_flags = [t for t in r_args if not t.startswith("-")]
+            if any(t in ("-e", "--example") or t.startswith("--example=") for t in r_args) or any(t not in (".", "./", "spec", "spec/") for t in non_flags):
+                kind = kind or "targeted"
+            else:
+                return "full"
+        elif bin_name in ("dotnet", "swift") and rest and rest[0] == "test":
+            if any(t == "--filter" or t.startswith("--filter=") for t in rest[1:]):
+                kind = kind or "targeted"
+            else:
+                return "full"
+        elif bin_name in ("dart", "flutter") and rest and rest[0] == "test":
+            d_args = rest[1:]
+            non_flags = [t for t in d_args if not t.startswith("-")]
+            if any(t in ("-n", "--name") or t.startswith("--name=") for t in d_args) or any(t not in (".", "./", "test", "test/") for t in non_flags):
+                kind = kind or "targeted"
+            else:
+                return "full"
+        elif bin_name in ("mvn", "mvnw") and "test" in rest:
+            if any(t.startswith("-Dtest=") for t in rest):
+                kind = kind or "targeted"
+            else:
+                return "full"
+        elif bin_name in ("gradle", "gradlew") and "test" in rest:
+            if "--tests" in rest:
+                kind = kind or "targeted"
+            else:
+                return "full"
+        elif bin_name == "mix" and rest and rest[0] == "test":
+            m_args = rest[1:]
+            non_flags = [t for t in m_args if not t.startswith("-")]
+            if any(t == "--only" or t.startswith("--only=") for t in m_args) or any(t not in (".", "./", "test", "test/") for t in non_flags):
                 kind = kind or "targeted"
             else:
                 return "full"

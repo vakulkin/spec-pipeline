@@ -99,9 +99,13 @@ C_COMMENT_SPEC_RE = re.compile(r"(?:^|\s)(?://|/\*)\s*@spec\s+([A-Za-z0-9_.:/-]+
 HASH_COMMENT_SPEC_RE = re.compile(r"(?:^|\s)#\s*@spec\s+([A-Za-z0-9_.:/-]+)")
 HTML_COMMENT_SPEC_RE = re.compile(r"<!--\s*@spec\s+([A-Za-z0-9_.:/-]+)")
 DATA_SPEC_RE = re.compile(r"""\bdata-spec\s*=\s*["']([A-Za-z0-9_.:/-]+)["']""")
-HASH_EXTS = {".py", ".rb", ".sh"}
-HTML_EXTS = {".html", ".vue", ".svelte"}
-C_EXTS = {".ts", ".tsx", ".js", ".jsx", ".vue", ".svelte", ".css", ".scss", ".php", ".go", ".sql"}
+HASH_EXTS = {".py", ".rb", ".sh", ".ex", ".exs", ".yml", ".yaml", ".toml"}
+HTML_EXTS = {".html", ".vue", ".svelte", ".astro", ".twig", ".phtml", ".erb"}
+C_EXTS = {
+    ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte", ".astro",
+    ".css", ".scss", ".php", ".go", ".sql", ".rs", ".java", ".kt", ".kts",
+    ".cs", ".swift", ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".dart", ".scala", ".zig",
+}
 
 
 def _extract_spec_outline(repo_root: Path) -> dict[str, Any]:
@@ -562,7 +566,7 @@ def main() -> int:
     p_an.add_argument("repo_root", nargs="?", default=".")
     p_an.add_argument("--json", action="store_true")
 
-    p_dc = sub.add_parser("dead-code", help="Run deterministic knip / tsc / vue-tsc / ruff dead-code checks")
+    p_dc = sub.add_parser("dead-code", help="Run deterministic static dead-code/unused-symbol checks across detected repo languages")
     p_dc.add_argument("repo_root", nargs="?", default=".")
     p_dc.add_argument("--json", action="store_true")
     p_dc.add_argument("--require-verified", action="store_true")

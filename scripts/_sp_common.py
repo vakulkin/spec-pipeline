@@ -95,16 +95,16 @@ STATIC_BUDGETS: dict[str, int] = {
 }
 
 CODE_EXTS = (
-    ".php", ".js", ".jsx", ".ts", ".tsx", ".py",
-    ".go", ".rb", ".vue", ".svelte", ".css", ".scss",
+    ".php", ".phtml", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".py", ".go", ".rb",
+    ".rs", ".java", ".kt", ".kts", ".cs", ".swift", ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp",
+    ".dart", ".ex", ".exs", ".scala", ".zig", ".lua", ".vue", ".svelte", ".astro", ".css", ".scss",
 )
 SCAN_EXTS = CODE_EXTS + (".html", ".sql", ".sh")
 
 BASE_SKIP_DIRS = {
-    "vendor", "node_modules", "docs", "dist", "build",
-    ".git", ".hg", ".svn", "venv", ".venv",
-    "target", "coverage", "playwright-report", "test-results",
-    "__pycache__", "out",
+    "vendor", "node_modules", "docs", "dist", "build", ".git", ".hg", ".svn", "venv", ".venv",
+    "target", "coverage", "playwright-report", "test-results", "__pycache__", "out",
+    "Pods", "DerivedData", "_build", "zig-out",
 }
 SKIP_CODE_DIRS = BASE_SKIP_DIRS | {"tests", "test", "__tests__"}
 WALK_SKIP_DIRS = BASE_SKIP_DIRS
@@ -241,7 +241,10 @@ def list_prod_files(repo_root: Path, prefix: str = "", is_git: bool | None = Non
     ]
 
 
-LOCKFILE_NAMES = {"package-lock.json", "composer.lock", "pnpm-lock.yaml", "yarn.lock"}
+LOCKFILE_NAMES = {
+    "package-lock.json", "composer.lock", "pnpm-lock.yaml", "yarn.lock",
+    "go.sum", "Package.resolved", "bun.lockb", "gradle.lockfile", "packages.lock.json",
+}
 ARTIFACT_PATTERNS = ("*.lock", "*.min.js", "*.min.css", "*.map", "*.pyc", "*.sqlite*")
 
 
