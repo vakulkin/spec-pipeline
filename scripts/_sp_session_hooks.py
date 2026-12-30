@@ -14,7 +14,7 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-from _sp_common import parse_project_code, read_plugin_meta  # noqa: E402
+from _sp_common import (FENCE_RE, IGNORED_MCP_TOKENS, MCP_LINE_RE, MCP_SLUG_RE, _iter_declared_tokens, _read_lines, parse_declared_mcp_plugins, parse_declared_mcp_plugins_from_lines, parse_project_code, read_plugin_meta)  # noqa: E402, F401
 from _sp_radar import build_local_drift_badge, build_unseen_radar_badge, build_update_reminder  # noqa: E402
 
 TAIL_READ_BYTES = 262_144
@@ -40,11 +40,6 @@ DEFAULT_SESSION_LIMITS: dict[str, Any] = {
     "heavyPluginSkillThreshold": 8,
     "globalMcpAllowlist": list(DEFAULT_GLOBAL_MCP_ALLOWLIST),
 }
-MCP_LINE_RE = re.compile(
-    r"^\s*(?:[-*]\s+)?(?:\*\*|`)?(?:Required-MCP|Project-MCP|MCP-Plugins|MCP)(?:\*\*|`)?\s*:\s*(?:\*\*)?\s*(.+)$"
-    r"|^\s*(?:[-*]\s+)?\*\*(?:Required-MCP|Project-MCP|MCP-Plugins|MCP):\*\*\s*(.+)$",
-    re.IGNORECASE,
-)
 REQ_FILES_DECL_RE = re.compile(
     r"^\s*(?:[-*]\s+)?(?:\*\*|`)?(?:Required-Files|Preflight-Files|Required-Configs)(?:\*\*|`)?\s*:\s*(?:\*\*)?\s*(.+)$"
     r"|^\s*(?:[-*]\s+)?\*\*(?:Required-Files|Preflight-Files|Required-Configs):\*\*\s*(.+)$",
@@ -56,9 +51,6 @@ PREFLIGHT_CMD_RE = re.compile(
 )
 ANY_HEAD_RE = re.compile(r"^#{1,4}\s+")
 STAGE_HEAD_RE = re.compile(r"^#{1,4}\s+((?:Stage|Wave|Move)-[A-Za-z0-9_.-]+)\b", re.IGNORECASE)
-FENCE_RE = re.compile(r"^\s*(?:```|~~~)")
-IGNORED_MCP_TOKENS = {"none", "-", "n/a", "na"}
-MCP_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]*$")
 
 
 def _load_policy_limits(plugin_root: Path, data_dir: Path | None, label: str) -> list[tuple[Path, dict[str, Any]]]:
@@ -276,11 +268,11 @@ def _build_context_notice(
     if ctx >= crit_t or compacts > 0:
         bucket = "critical"
         escalate_from: tuple[str, ...] = ("critical",)
-        action_md = "hand off immediately to a fresh chat." if auto_handoff else "start a NEW CHAT now."
+        action_md = "auto-spawn a new chat via sp-handoff.py now." if auto_handoff else "start a NEW CHAT now."
         user_md = f"**Context CRITICAL: {ctx_k} / {win_k} ({pct}%{prompts_note}{compact_note})** - {action_md}"
         handoff_msg = (
-            f"Context is critical ({ctx_k}/{win_k}{compact_note}). Stop new edits and hand off immediately "
-            f"via scripts/sp-handoff.py{model_flag} per references/handoff.md."
+            f"Context is critical ({ctx_k}/{win_k}{compact_note}). MANDATORY: stop new edits, automatically spawn a new chat "
+            f"via scripts/sp-handoff.py{model_flag} per references/handoff.md, and return the clickable [Title](conversation://<id>) link (do not merely suggest a handoff)."
         )
         legacy_msg = (
             f"Context is critical ({ctx_k}/{win_k}{compact_note}). "
@@ -290,7 +282,7 @@ def _build_context_notice(
         bucket = "high"
         escalate_from = ("high", "critical")
         action_md = (
-            "Finish the current step and hand off immediately."
+            "Finish the current step; automatically spawn a new chat now."
             if auto_handoff
             else "Finish the current step and switch to a NEW CHAT."
         )
@@ -299,9 +291,9 @@ def _build_context_notice(
             f"recommended limit ({warn_k}) exceeded. {action_md}"
         )
         handoff_msg = (
-            f"Context is high ({ctx_k}/{win_k}). Wrap up the current step cleanly, "
-            "avoid starting a new stage or audit here, and hand off immediately via "
-            f"scripts/sp-handoff.py{model_flag} per references/handoff.md."
+            f"Context is high ({ctx_k}/{win_k}). Wrap up the current step cleanly (no new stage/audit here). "
+            "MANDATORY: automatically spawn a new chat via "
+            f"scripts/sp-handoff.py{model_flag} per references/handoff.md and return the clickable [Title](conversation://<id>) link (do not merely suggest a handoff)."
         )
         legacy_msg = (
             f"Context is high ({ctx_k}/{win_k}). Wrap up the current step cleanly, "
@@ -311,7 +303,7 @@ def _build_context_notice(
         bucket = "warn"
         escalate_from = ("warn", "high", "critical")
         action_md = (
-            "Finish the active step and hand off before starting the next task."
+            "Finish the active step and output a ready-to-paste handoff prompt for a clean new chat."
             if auto_handoff
             else "Start a NEW CHAT (or run /compact) before the next task to avoid Model-Switch Cold overhead."
         )
@@ -320,8 +312,8 @@ def _build_context_notice(
             f"optimal limit ({warn_k}) exceeded. {action_md}"
         )
         handoff_msg = (
-            f"Context is at {ctx_k}/{win_k}. Finish the active step cleanly and offer a 1-line handoff "
-            f"(or run scripts/sp-handoff.py{model_flag} per references/handoff.md now if starting a new large task)."
+            f"Context is at {ctx_k}/{win_k}. Finish the active step cleanly and proactively output a ready-to-paste "
+            f"handoff prompt (fenced block using references/handoff.md template) for a clean new chat (or run scripts/sp-handoff.py{model_flag})."
         )
         legacy_msg = ""
 
@@ -492,48 +484,6 @@ def handle_pre_invocation(
         ]
     }
     return out, state_changed
-
-
-def _read_lines(path: Path) -> list[str]:
-    try:
-        return path.read_text(encoding="utf-8", errors="replace").splitlines() if path.is_file() else []
-    except OSError:
-        return []
-
-
-def _iter_declared_tokens(lines: list[str], pattern: re.Pattern[str], *, strip_parens: bool = False) -> list[str]:
-    tokens: list[str] = []
-    in_fence = False
-    for line in lines:
-        if FENCE_RE.match(line):
-            in_fence = not in_fence
-            continue
-        if in_fence or not (m := pattern.match(line)):
-            continue
-        raw_val = (m.group(1) or m.group(2) or "").strip()
-        if strip_parens:
-            raw_val = re.sub(r"\([^)]*\)", " ", raw_val)
-        raw_val = re.sub(r"\s+\([^)]*\)\s*$", "", re.sub(r"\s+#.*$", "", raw_val))
-        for part in re.split(r"[,;]+", raw_val):
-            tokens.extend(part.strip().split())
-    return tokens
-
-
-def parse_declared_mcp_plugins_from_lines(lines: list[str]) -> list[str]:
-    """Extract declared MCP plugin slugs from lines outside fenced code blocks."""
-    found: list[str] = []
-    seen: set[str] = set()
-    for tok in _iter_declared_tokens(lines, MCP_LINE_RE, strip_parens=True):
-        cleaned = tok.strip("`*'\"()[]{}").lower()
-        if cleaned and cleaned not in IGNORED_MCP_TOKENS and MCP_SLUG_RE.match(cleaned) and cleaned not in seen:
-            seen.add(cleaned)
-            found.append(cleaned)
-    return found
-
-
-def parse_declared_mcp_plugins(agents_md_path: Path) -> list[str]:
-    """Extract declared MCP plugin slugs from AGENTS.md outside fenced code blocks."""
-    return parse_declared_mcp_plugins_from_lines(_read_lines(agents_md_path))
 
 
 def parse_declared_required_files(agents_md_path: Path) -> list[str]:
@@ -715,12 +665,9 @@ def handle_session_start(
     if check_global_mcp_guard(plugin_root) == "disabled":
         md_parts.append("**Global MCP guard:** mcp-readonly-guard is DISABLED in hooks.json")
 
-    upd_reminder = build_update_reminder(plugin_root, limits)
-    if upd_reminder:
+    if (upd_reminder := build_update_reminder(plugin_root, limits)):
         md_parts.append(upd_reminder)
-
-    radar_badge = build_unseen_radar_badge(plugin_root)
-    if radar_badge:
+    if (radar_badge := build_unseen_radar_badge(plugin_root)):
         md_parts.append(radar_badge)
 
     for ws_str in dict.fromkeys(str(w) for w in (payload.get("workspacePaths") or []) if w):

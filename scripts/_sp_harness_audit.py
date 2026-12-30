@@ -18,12 +18,15 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 from _sp_common import (  # noqa: E402
-    CHECK_RE,
-    STAGE_HEADING_RE,
-    parse_project_code,
+    parse_declared_mcp_plugins,
     read_plugin_meta,
-    safe_read_text,
-    strip_fenced_blocks,
+)
+from _sp_update_report import (  # noqa: E402, F401
+    _is_repo_dir,
+    _read_plan_status,
+    collect_portfolio_report,
+    format_model_check_markdown,
+    format_portfolio_markdown,
 )
 
 RULES_PASS_BYTES = 2048
@@ -46,24 +49,20 @@ PLUGIN_WORKSPACE_MARKERS: dict[str, tuple[str, ...]] = {
     "terraform": ("main.tf", ".terraform"),
     "stripe": (".stripe",),
 }
-WRITE_TOOLS = {"edit_file", "write_file", "run_command"}
-KNOWN_TOOLS = {
-    "read_file", "edit_file", "write_file", "run_command", "manage_task",
-    "send_message", "search_web", "invoke_subagent", "define_subagent",
-    "manage_subagents", "call_mcp_tool", "list_resources", "read_resource",
-    "ask_question", "ask_custom_permission", "update_focus", "update_steps",
-    "schedule", "run_workflow", "search_marketplace", "swarm", "list_plugin_accounts",
-}
+WRITE_TOOLS: frozenset[str] = frozenset(("edit_file", "run_command", "write_file"))
+KNOWN_TOOLS: frozenset[str] = frozenset((
+    "ask_custom_permission", "ask_question", "call_mcp_tool", "define_subagent",
+    "edit_file", "invoke_subagent", "list_plugin_accounts", "list_resources",
+    "manage_subagents", "manage_task", "read_file", "read_resource",
+    "run_command", "run_workflow", "schedule", "search_marketplace",
+    "search_web", "send_message", "swarm", "update_focus",
+    "update_steps", "write_file",
+))
 FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*(?:\n|$)", re.DOTALL)
 TOOLS_LIST_RE = re.compile(r"^\s*tools\s*:\s*\[([^\]]*)\]", re.MULTILINE)
 DESC_RE = re.compile(r"^\s*description\s*:\s*(.+)$", re.MULTILINE)
 RULE_GLOBS_RE = re.compile(r"^\s*globs\s*:\s*(.*)$", re.MULTILINE)
 RULE_TRIGGER_RE = re.compile(r"^\s*trigger\s*:\s*[\"']?model_decision[\"']?\s*$", re.MULTILINE)
-FENCE_RE = re.compile(r"^\s*(?:```|~~~)")
-AGENTS_PLUGIN_LINE_RE = re.compile(
-    r"^\s*(?:[-*]\s+)?(?:\*\*|`)?(?:Required-MCP|Project-MCP|MCP-Plugins|MCP|Required-Plugins|Plugins)(?:\*\*|`)?\s*:\s*(?:\*\*)?\s*(.+)$",
-    re.IGNORECASE,
-)
 
 
 def _parse_frontmatter(text: str) -> str:
@@ -283,32 +282,7 @@ def _load_plugins_json_sets(workspace_root: Path) -> tuple[set[str], set[str]]:
 
 
 def _parse_agents_declared_names(workspace_root: Path) -> set[str]:
-    agents_md = workspace_root / "AGENTS.md"
-    if not agents_md.is_file():
-        return set()
-    try:
-        lines = agents_md.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return set()
-    found: set[str] = set()
-    in_fence = False
-    for line in lines:
-        if FENCE_RE.match(line):
-            in_fence = not in_fence
-            continue
-        if in_fence:
-            continue
-        m = AGENTS_PLUGIN_LINE_RE.match(line)
-        if not m:
-            continue
-        raw_val = re.sub(r"\s+#.*$", "", m.group(1).strip())
-        raw_val = re.sub(r"\([^)]*\)", " ", raw_val)
-        for part in re.split(r"[,;]+", raw_val):
-            for tok in part.strip().split():
-                cleaned = tok.strip("`*'\"()[]{}").lower()
-                if cleaned and cleaned not in {"none", "-", "n/a", "na"}:
-                    found.add(cleaned)
-    return found
+    return set(parse_declared_mcp_plugins(workspace_root / "AGENTS.md"))
 
 
 def detect_unused_heavy_plugins(
@@ -468,9 +442,6 @@ def run_harness_audit(
 LOOPBACK_ADDR_RE = re.compile(r"^(\[::1\]|localhost|127\.0\.0\.1):([0-9]{1,5})$", re.IGNORECASE)
 AVAILABLE_MODELS_RE = re.compile(r"(?:available|valid|supported|allowed)\s+models?\s*(?:are|:|=)\s*(.+)", re.IGNORECASE | re.DOTALL)
 TRAILING_ERROR_ID_RE = re.compile(r"(?:\s*[\(\[]\s*(?:error|request|trace|correlation)\s*[-_ ]?id\s*:[^\)\]]*[\)\]]|\s*[;,]?\s*\b(?:error|request|trace|correlation)\s*[-_ ]?id\s*:.*)\.?\s*$", re.IGNORECASE)
-TRACKER_DEPLOY_RE = re.compile(
-    r"(?i)^\s*(?:[-*]\s*)?(?:\*\*Tracker-Deploy(?::\*\*|\*\*:)|`Tracker-Deploy(?::`|`:)|Tracker-Deploy:)\s*`?([A-Za-z0-9_-]+)`?"
-)
 GUARD_STATE_MAX_AGE_DAYS = 30
 PROBE_SENTINEL_MODEL = "__sp_invalid_model_probe__"
 
@@ -656,102 +627,3 @@ def prune_stale_guard_states(
             errors.append(f"{cand.name}: {exc}")
     empty.update({"deletedCount": len(deleted), "keptCount": kept, "deleted": sorted(deleted), "errors": errors})
     return empty
-
-
-def _is_repo_dir(d: Path) -> bool:
-    return (d / ".git").exists() or (d / "AGENTS.md").is_file() or (d / "docs" / "PLAN.md").is_file() or (d / "PLAN.md").is_file()
-
-
-def _read_plan_status(repo_dir: Path) -> dict[str, Any]:
-    for rel in ("docs/PLAN.md", "PLAN.md"):
-        if not (pp := repo_dir / rel).is_file():
-            continue
-        text, _ = safe_read_text(pp)
-        if text is None:
-            return {"exists": True, "path": rel, "done": 0, "pending": 0, "total": 0, "status": "unreadable"}
-        done = pending = 0
-        for _, line in strip_fenced_blocks(text.splitlines()):
-            if STAGE_HEADING_RE.match(line) and (cm := CHECK_RE.search(line)):
-                if cm.group(1).lower() == "x":
-                    done += 1
-                else:
-                    pending += 1
-        total = done + pending
-        return {"exists": True, "path": rel, "done": done, "pending": pending, "total": total, "status": "empty" if total == 0 else ("complete" if pending == 0 else "in-progress")}
-    return {"exists": False, "path": "", "done": 0, "pending": 0, "total": 0, "status": "none"}
-
-
-def collect_portfolio_report(roots: list[Path] | None = None) -> dict[str, Any]:
-    """Read-only portfolio report across local repositories (zero writes, zero subprocesses)."""
-    from _sp_radar import detect_local_deploy_drift
-    from _sp_waves import detect_gate_commands
-
-    if roots:
-        eff_roots = [r.expanduser() for r in roots]
-    else:
-        try:
-            list((parent := Path.cwd().parent).iterdir())
-            eff_roots = [parent]
-        except OSError:
-            eff_roots = [Path.cwd()]
-
-    discovered: dict[Path, Path] = {}
-    for root in eff_roots:
-        try:
-            if not (res_root := root.resolve()).is_dir():
-                continue
-            if _is_repo_dir(res_root):
-                discovered[res_root] = res_root
-                continue
-            for child in res_root.iterdir():
-                if not child.name.startswith(".") and not child.is_symlink() and child.is_dir() and _is_repo_dir(child):
-                    discovered[child.resolve()] = child.resolve()
-        except OSError:
-            continue
-
-    repos: list[dict[str, Any]] = []
-    for repo_dir in sorted(discovered.values(), key=lambda p: (p.name.lower(), str(p))):
-        agents_path = repo_dir / "AGENTS.md"
-        has_agents = agents_path.is_file()
-        project_code, code_err = parse_project_code(agents_path)
-        tracker_deploy = ""
-        if has_agents and (text := safe_read_text(agents_path)[0]):
-            for _, line in strip_fenced_blocks(text.splitlines()):
-                if (m := TRACKER_DEPLOY_RE.match(line)):
-                    tracker_deploy = m.group(1)
-                    break
-        gate_info = detect_gate_commands(repo_dir, allow_subprocess=False)
-        issues = [i for i in (code_err, "missing AGENTS.md" if not has_agents else "", "missing Gate-Full" if not gate_info.get("full") else "") if i]
-        repos.append({
-            "name": repo_dir.name, "path": str(repo_dir), "hasAgentsMd": has_agents, "projectCode": project_code,
-            "projectCodeError": code_err or "", "trackerDeploy": tracker_deploy,
-            "localDeploy": detect_local_deploy_drift(repo_dir),
-            "gates": {"source": str(gate_info.get("source") or "none"), "fast": list(gate_info.get("fast") or []), "full": list(gate_info.get("full") or [])},
-            "plan": _read_plan_status(repo_dir), "issues": issues,
-        })
-    return {"scannedRoots": [str(r) for r in eff_roots], "repoCount": len(repos), "repos": repos}
-
-
-def format_model_check_markdown(rep: dict[str, Any]) -> str:
-    lines = ["## Live Model Drift Check", f"- [{rep.get('status', 'SKIP')}] `live-models`: {rep.get('detail', '')}"]
-    for label, key in (("Stale `limits.models`", "staleModels"), ("Stale `limits.modelRegistry`", "staleRegistry"), ("Missing from `limits.modelRegistry`", "missingFromRegistry")):
-        if (items := rep.get(key) or []):
-            lines.append(f"- {label}: " + ", ".join(f"`{it}`" for it in items))
-    return "\n".join(lines)
-
-
-def format_portfolio_markdown(rep: dict[str, Any]) -> str:
-    from _sp_radar import format_local_drift_cell
-
-    lines = [
-        f"## Portfolio Status (n={rep.get('repoCount', 0)})",
-        "| Repo | Project-Code | Tracker-Deploy | Installed | Gate-Fast | Gate-Full | PLAN.md | Issues |",
-        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
-    ]
-    for r in rep.get("repos") or []:
-        code = r.get("projectCode") or ("INVALID" if r.get("projectCodeError") else "-")
-        gates = r.get("gates") or {}
-        plan = r.get("plan") or {}
-        plan_str = f"{plan.get('done', 0)}/{plan.get('total', 0)} ({plan.get('status', 'none')})" if plan.get("exists") else "none"
-        lines.append(f"| `{r['name']}` | `{code}` | `{r.get('trackerDeploy') or '-'}` | {format_local_drift_cell(r.get('localDeploy'))} | {'ok' if gates.get('fast') else '-'} | {'ok' if gates.get('full') else '-'} | {plan_str} | {'; '.join(r.get('issues') or []) or '-'} |")
-    return "\n".join(lines)

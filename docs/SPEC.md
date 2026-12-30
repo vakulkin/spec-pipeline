@@ -56,19 +56,7 @@ Every claim describes the affirmative current state in active voice.
 - **`API-004`** — `sidecars/sp-radar/sidecar.json` declares `"builtin": "schedule"`, `"restart_policy": "always"`, cron `"0 9 * * 1"`, executing read-only `sp-update.py --mode radar --fetch --out-file ${PLUGIN_DATA}/radar-latest.md`.
 - **`API-005`** — `docs/GUIDE.md` documents `/schedule` weekly radar setup, Antigravity UI efficiency controls (`Orchestrator (Neon)`, thinking levels, `@` mentions, Project Allowlists, `.agents/plugins.json`), and `/sp-plan` + `Orchestrator` coordination.
 
-## 3. Lazy MCP App Dashboard (`ui://spec-pipeline/dashboard`)
-
-### Interfaces and UI Contracts
-
-- **`API-006`** — `mcp_config.json` registers one lazy stdio server (`"eager": false`) launching `python3 -B ${PLUGIN_ROOT}/scripts/sp-mcp-dashboard.py --data-dir ${PLUGIN_DATA}` with zero third-party packages.
-- **`API-007`** — `sp-mcp-dashboard.py` exposes `sp_open_dashboard` with all arguments optional, `_meta.ui.resourceUri` set to `"ui://spec-pipeline/dashboard.html"`, and `aux_pane` plus `global` entrypoints titled `"Spec Pipeline"`, returning compact `content` and `structuredContent`.
-- **`API-008`** — `sp-mcp-dashboard.py` exposes app-only `sp_refresh_dashboard` with `_meta.ui.visibility` set to `["app"]` so the UI refreshes state without model turns.
-- **`UI-001`** — `ui://spec-pipeline/dashboard.html` serves a self-contained HTML document (`text/html;profile=mcp-app`, `<= 100 KB`) showing `PLAN.md` stage progress, `sp-verify` status, `msC%`/`Cold%` telemetry, eval deltas, and unused heavy plugin warnings.
-- **`UI-002`** — The dashboard applies host `theme` and `--color-*` / `--font-sans` CSS variables via SEP-1865 `postMessage` handshake with light and dark fallback values.
-- **`UI-003`** — The dashboard calls `sp_refresh_dashboard` via `tools/call` on user refresh and stays functional on both `aux_pane` and `global` views.
-- **`UI-004`** — The dashboard complies with default CSP `default-src 'none'` using inline styles and scripts with zero external asset or network fetches.
-
-## 4. Model Lifecycle, Project Identity, Maintenance & Local Deploy
+## 3. Model Lifecycle, Project Identity, Maintenance & Local Deploy
 
 ### Business Rules
 
@@ -76,8 +64,8 @@ Every claim describes the affirmative current state in active voice.
   - **Acceptance:** `INT/ARC [UNIT][INT]` Mock Connect server receives the mapped API slug for `"Orchestrator (Neon)"`, and unmapped display names fail fast with zero fallback.
 - **`BR-018`** — `sp-update.py` (`--mode audit` or `--check-models`) must compare `limits.models` and `limits.modelRegistry` against live `CreateConversation` available models when reachable and flag drift.
   - **Acceptance:** `INT/ARC [UNIT]` Stubbed `CreateConversation` error listing available models reports exact stale or missing configured entries and skips cleanly when the server is unreachable.
-- **`BR-019`** — `PreInvocation` Context Governor must escalate to `HIGH` auto-handoff at `contextHighTokens` (`200000`), keeping soft window `120K-199K` and `CRITICAL` at `400000`.
-  - **Acceptance:** `PERF/INT [UNIT]` Transcript at `205K` tokens triggers `HIGH` auto-handoff notice; transcript at `195K` emits only the soft `user_markdown` notice.
+- **`BR-019`** — `PreInvocation` Context Governor must enforce the two-tier handoff contract: soft window `120K-199K` emits a debounced `systemMessage` asking for a proactive ready-to-paste handoff prompt (`enableAutoHandoff=true`; `user_markdown` without `systemMessage` when `false`), while `200K+` (`contextHighTokens: 200000`) and `400K+` (`CRITICAL` / post-`/compact`) trigger mandatory auto-spawn via `scripts/sp-handoff.py` returning `[Title](conversation://<id>)`.
+  - **Acceptance:** `PERF/INT [UNIT]` Transcript at `195K` with `enableAutoHandoff=true` emits a soft `user_markdown` notice plus debounced `systemMessage` requesting a ready-to-paste handoff prompt (`enableAutoHandoff=false` omits `systemMessage`); transcripts at `205K` (`HIGH`) and `400K+` (`CRITICAL`) emit mandatory auto-spawn directives naming `scripts/sp-handoff.py` and `[Title](conversation://<id>)`.
 - **`BR-020`** — `scripts/_sp_common.py` must expose the single SSoT `Project-Code:` parser validating `^[A-Z][A-Z0-9]{1,7}$` from `AGENTS.md`.
   - **Acceptance:** `ARC/DAT [UNIT]` Parser accepts `"SP"`, `"PMOTK"`, and `"AGYG"` and rejects lowercase, spaces, leading digits, and `> 8` character values.
 - **`BR-021`** — `sp-verify.py` must fail on invalid `Project-Code:` in `AGENTS.md`; `sp-tasks.py` must emit `code=<CODE>` in `list` headers and `projectCode` in `get` JSON.
@@ -90,13 +78,15 @@ Every claim describes the affirmative current state in active voice.
   - **Acceptance:** `ARC/INT/SEC [UNIT][INT]` Parser handles directory and file-pair modes, ignores fenced blocks, rejects relative traversal, reports `SYNCED`/`DRIFT(N)`/`MISSING`, and `skills/sp-ship/SKILL.md` specifies `--check` with zero auto-deploy (`SEC-005`).
 - **`BR-025`** — Workflow replies must omit `Next:` mid-Q&A and otherwise emit `<= 4` lines (`Next:`, `Run:`, `Also useful now:`, `Model:`), emitting `Chat: NEW CHAT` only when state is persisted on disk/GitHub Issues or handed off with an explicit anchor, and `Chat: CONTINUE` otherwise.
   - **Acceptance:** `ARC/INT [UNIT]` `rules/AGENTS.md`, `references/briefing.md`, `README.md`, `docs/GUIDE.md`, and `skills/sp-ship/SKILL.md` enforce the identical `Next:` persistence contract.
+- **`BR-026`** — Chat mentions of GitHub Issues (`#<N>`) must include a clickable Markdown link `[#<N>](url)` paired with the issue short title and a concise user-language summary (never bare `#<N>`); `scripts/sp-tasks.py list` must append `| <url>` to each row and `get` must populate `url`, falling back to `https://github.com/<owner>/<repo>/issues/<N>` when omitted or empty.
+  - **Acceptance:** `ARC/INT/DAT [UNIT]` `sp-tasks.py list` and `get` emit explicit or deterministic fallback GitHub Issue URLs when `url` is omitted, and `sp-verify.py` accepts `Task: [#<N>](url)` alongside `Task: #<N>` and ``Task: `#<N>` ``.
 
 ### Interfaces
 
 - **`API-009`** — `AGENTS.md` supports optional `Project-Code: <CODE>`; `docs/GUIDE.md` and `README.md` define naming patterns `<CODE>_<KEY>`, `<code_lc>-<service>`, `[<CODE>] <Event>`, and `<code_lc>_<env>_<date>`.
 - **`API-010`** — `skills/sp-discover/SKILL.md` includes `Project-Code:` in `AGENTS.md` bootstrap previews; `skills/sp-update/SKILL.md` documents `--mode eval`, `--check-models`, and `--portfolio`.
 
-## 5. Invariants, Security, and Non-Goals
+## 4. Invariants, Security, and Non-Goals
 
 ### Invariants
 
@@ -111,10 +101,8 @@ Every claim describes the affirmative current state in active voice.
 
 ### Security
 
-- **`SEC-001`** — `sp-guard.py`, `sp-trim.py`, `sp-mcp-dashboard.py`, and `sidecars/sp-radar/sidecar.json` must never write inside `~/.gemini/config/plugins/spec-pipeline/`.
+- **`SEC-001`** — `sp-guard.py`, `sp-trim.py`, and `sidecars/sp-radar/sidecar.json` must never write inside `~/.gemini/config/plugins/spec-pipeline/`.
   - **Acceptance:** `SEC [UNIT][INT]` Runtime path checks confirm mutable writes target only `--log-dir`, `artifactDirectoryPath/scratch/`, or `${PLUGIN_DATA}`.
-- **`SEC-002`** — `sp-mcp-dashboard.py` tools must remain strictly read-only, must never run shell mutations, and must never emit `ANTIGRAVITY_CSRF_TOKEN`.
-  - **Acceptance:** `SEC [UNIT][INT]` Calling `sp_open_dashboard` and `sp_refresh_dashboard` with a synthetic `ANTIGRAVITY_CSRF_TOKEN` in env leaves the workspace unchanged and omits the token from stdout and stderr.
 - **`SEC-003`** — `sidecars/sp-radar/sidecar.json` must never declare `write_file` or repository-mutating `agent_permissions` grants.
   - **Acceptance:** `SEC [UNIT]` JSON schema test inspects `sidecars/sp-radar/sidecar.json` and rejects any `write_file(` grant or mutating `command(` grant.
 - **`SEC-004`** — `sp-trim.py` must sanitize generated log filenames and reject path traversal outside `--log-dir`.
@@ -125,6 +113,6 @@ Every claim describes the affirmative current state in active voice.
 ### Non-Goals
 
 - **`NG-001`** — `spec-pipeline` does not add hidden model fallback chains when a configured model name is missing or unavailable.
-- **`NG-002`** — `spec-pipeline` does not modify repository source files from background sidecars or MCP dashboard actions.
+- **`NG-002`** — `spec-pipeline` does not modify repository source files from background sidecars.
 - **`NG-003`** — `spec-pipeline` does not register eager MCP servers or add slash commands beyond the 9 canonical skills.
 - **`NG-004`** — `spec-pipeline` does not bundle Node.js or npm build artifacts inside the Python plugin runtime.

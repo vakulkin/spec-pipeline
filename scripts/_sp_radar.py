@@ -21,7 +21,6 @@ MAX_FEED_BYTES = 5_242_880
 MAX_RADAR_BADGE_BYTES = 262_144
 MAX_SEEN_URLS = 200
 MAX_SUMMARY_CHARS = 220
-USER_AGENT = "Mozilla/5.0 (compatible; spec-pipeline-updater/5.2)"
 HTML_TAG_RE = re.compile(r"<[^>]+>")
 ISO_DATE_RE = re.compile(r"(?<!\d)(20\d\d-\d\d-\d\d)(?!\d)")
 MD_HEADING_RE = re.compile(r"^##\s+(.+)$")
@@ -87,6 +86,9 @@ def resolve_plugin_version(plugin_root: Path) -> str:
         if ver:
             return ver
     return ""
+
+
+USER_AGENT = f"Mozilla/5.0 (compatible; spec-pipeline-updater/{resolve_plugin_version(Path(__file__).resolve().parent.parent) or '0.0.0'})"
 
 
 def _with_current_version(state: dict[str, Any], plugin_root: Path) -> dict[str, Any]:
@@ -630,25 +632,25 @@ def detect_local_deploy_drift(repo_dir: Path) -> dict[str, Any]:
     if (cfg := parse_local_deploy(repo_dir / "AGENTS.md")) is None:
         return {"configured": False, "status": "UNCONFIGURED", "cmd": "", "target": "", "mode": "", "driftCount": 0, "driftedFiles": []}
     base = {"configured": True, "cmd": cfg["cmd"], "target": cfg["target"], "mode": cfg["mode"]}
-    drifted: list[str] = []
+    drifted, repo_res = [], repo_dir.resolve()
     if cfg["mode"] == "pairs":
-        repo_res, any_dst = repo_dir.resolve(), False
+        any_dst = False
         for pair in cfg["pairs"]:
-            src_raw, dst_p = pair["src"], Path(pair["dest"]).expanduser()
-            any_dst = any_dst or dst_p.is_file()
-            src_p = Path(src_raw).expanduser()
-            if not src_p.is_absolute():
-                if not (src_cand := (repo_dir / src_p).resolve()).is_relative_to(repo_res):
-                    drifted.append(src_raw)
-                    continue
-                src_p = src_cand
-            if not src_p.is_file() or not dst_p.is_file() or src_p.is_symlink() or dst_p.is_symlink() or not _files_equal(src_p, dst_p):
+            src_raw, src_p, dst_p = pair["src"], Path(pair["src"]).expanduser(), Path(pair["dest"]).expanduser()
+            src_rp = None if src_p.is_absolute() else repo_dir / src_p
+            dst_rp = None if dst_p.is_absolute() else repo_dir / dst_p
+            src_p, dst_p = (src_p if src_rp is None else src_rp.resolve()), (dst_p if dst_rp is None else dst_rp.resolve())
+            src_ok, dst_ok = (src_rp is None or src_p.is_relative_to(repo_res)), (dst_rp is None or dst_p.is_relative_to(repo_res))
+            src_lnk, dst_lnk = (src_p if src_rp is None else src_rp).is_symlink(), (dst_p if dst_rp is None else dst_rp).is_symlink()
+            any_dst = any_dst or (dst_ok and dst_p.is_file())
+            if not src_ok or not dst_ok or src_lnk or dst_lnk or not src_p.is_file() or not dst_p.is_file() or not _files_equal(src_p, dst_p):
                 drifted.append(src_raw)
         if not any_dst:
             return {**base, "status": "MISSING", "driftCount": 0, "driftedFiles": []}
     else:
         tdir = Path(cfg["target"]).expanduser()
-        tdir = tdir if tdir.is_absolute() else (repo_dir / tdir)
+        if not tdir.is_absolute() and not (tdir := (repo_dir / tdir).resolve()).is_relative_to(repo_res):
+            return {**base, "status": "DRIFT", "driftCount": 1, "driftedFiles": [cfg["target"]]}
         if not tdir.is_dir():
             return {**base, "status": "MISSING", "driftCount": 0, "driftedFiles": []}
         smap, dmap = _collect_deploy_files(repo_dir), _collect_deploy_files(tdir)

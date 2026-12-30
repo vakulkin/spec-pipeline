@@ -28,7 +28,9 @@ from _sp_common import (  # noqa: E402
     is_prod_code_path,
     list_prod_files,
     list_repo_files,
+    parse_github_remote,
     parse_project_code,
+    parse_tracker_meta,
     resolve_repo_root,
     safe_read_text,
     strip_fenced_blocks,
@@ -52,17 +54,8 @@ RANGE_RE = re.compile(
     r"\b(BR|UI|DB|API|INV|NG|SEC|ADR)-(\d{1,3})\s*\.\.\s*(?:(BR|UI|DB|API|INV|NG|SEC|ADR)-)?(\d{1,3})\b"
 )
 SINGLE_ID_RE = re.compile(r"\b(BR|UI|DB|API|INV|NG|SEC|ADR)-(\d{1,3})\b")
-TRACKER_REPO_RE = re.compile(
-    r"(?i)^\s*(?:[-*]\s*)?(?:\*\*Tracker-Repo(?::\*\*|\*\*:)|Tracker-Repo:)\s*`?([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)`?"
-)
-TRACKER_DEPLOY_RE = re.compile(
-    r"(?i)^\s*(?:[-*]\s*)?(?:\*\*Tracker-Deploy(?::\*\*|\*\*:)|Tracker-Deploy:)\s*`?([A-Za-z0-9_-]+)`?"
-)
-GITHUB_ORIGIN_RE = re.compile(
-    r"(?i)^(?:(?:ssh://)?git@github\.com[:/]|https?://(?:[^@/]+@)?github\.com/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?/?$"
-)
 PLAN_TASK_ID_RE = re.compile(
-    r"(?i)^\s*(?:[-*]\s*)?(?:#\s*Task\s+Plan\s*:|(?:\*\*Task(?:\s+ID)?(?::\*\*|\*\*:)|Task(?:\s+ID)?:))\s*`?#(\d+)`?"
+    r"(?i)^\s*(?:[-*]\s*)?(?:#\s*Task\s+Plan\s*:|(?:\*\*Task(?:\s+ID)?(?::\*\*|\*\*:)|Task(?:\s+ID)?:))\s*`?(?:\[#(\d+)\]\([^)\s]+\)|#(\d+))`?"
 )
 GATE_LABEL_RE = re.compile(r"(?i)^\s*(?:[-*]\s*)?(?:\*\*|`)?(Gate-Fast|Gate-Full)(?:\*\*|`)?\s*:?\s*(?:\*\*)?(.*)$")
 BACKTICK_SNIP_RE = re.compile(r"`[^`]+`")
@@ -425,7 +418,7 @@ def _has_github_origin(repo_root: Path | None) -> bool:
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
-    return proc.returncode == 0 and bool(GITHUB_ORIGIN_RE.match(proc.stdout.strip()))
+    return proc.returncode == 0 and bool(parse_github_remote(proc.stdout))
 
 
 def check_tracker_plan_header(
@@ -433,13 +426,8 @@ def check_tracker_plan_header(
     plan_lines: list[tuple[int, str]],
     repo_root: Path | None = None,
 ) -> str | None:
-    reason = ""
-    for _, raw in agents_lines:
-        if (m := TRACKER_REPO_RE.match(raw)):
-            reason = f"Tracker-Repo ({m.group(1)})"
-            break
-        if not reason and (m := TRACKER_DEPLOY_RE.match(raw)):
-            reason = f"Tracker-Deploy ({m.group(1)})"
+    slug, deploy = parse_tracker_meta([raw for _, raw in agents_lines])
+    reason = f"Tracker-Repo ({slug})" if slug else (f"Tracker-Deploy ({deploy})" if deploy else "")
     if not reason and _has_github_origin(repo_root):
         reason = "GitHub origin remote"
     if not reason:

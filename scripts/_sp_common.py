@@ -8,13 +8,25 @@ import functools
 import json
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+from _sp_shell import (  # noqa: E402, F401
+    ANSI_RE, COMMAND_WRAPPERS, ENV_ASSIGN_RE, GIT_GLOBAL_FLAGS, GIT_GLOBAL_OPTS_WITH_ARG,
+    JS_BROAD_ARGS, JS_TEST_FILTER_OPTS, JS_TEST_OPTS_WITH_ARG, JS_TEST_SUBCMDS,
+    MAX_SHELL_DEPTH, NEGATION_PREFIX_RE, SHELL_NAMES, SHELL_SEPARATORS, SP_TRIM_OPTS_WITH_ARG,
+    TARGETED_TEST_ARG_RE, WORKTREE_WIPE_PATHSPECS, _has_targeted_js_arg, _ran_sp_verify,
+    _split_safe_segments, _to_text, detect_destructive_git, detect_test_command_kind,
+    format_error_tail, is_affirmative_opt_in, run_safe_command, run_safe_command_detailed,
+    shell_c_script, split_shell_segments, strip_command_wrappers,
+)
 
 # SSoT Memory & Cohesion Budgets
 SINGLE_SPEC_CAP = 28672
@@ -474,285 +486,82 @@ def check_markdown_tables(rel_path: str, active_lines: list[tuple[int, str]]) ->
     return errors
 
 
-ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-
-
-def format_error_tail(text: str, limit: int = 3000) -> str:
-    """Strip ANSI codes; over `limit` keep the first 1200 and last 1600 chars so root-cause lines survive."""
-    clean = ANSI_RE.sub("", text or "").strip()
-    if len(clean) <= limit:
-        return clean
-    return clean[:1200] + "\n... (truncated) ...\n" + clean[-1600:]
-
-
-def _split_safe_segments(cmd: str) -> tuple[list[str], str]:
-    """Split on unquoted `&&`; return ([], error) when an unquoted shell metacharacter is present."""
-    segs: list[str] = []
-    cur: list[str] = []
-    quote: str | None = None
-    i, n = 0, len(cmd)
-    while i < n:
-        c = cmd[i]
-        if quote:
-            cur.append(c)
-            if c == "\\" and quote == '"' and i + 1 < n:
-                cur.append(cmd[i + 1])
-                i += 2
-                continue
-            if c == quote:
-                quote = None
-        elif c == "\\" and i + 1 < n:
-            cur.extend((c, cmd[i + 1]))
-            i += 2
-            continue
-        elif c in "'\"":
-            quote = c
-            cur.append(c)
-        elif cmd.startswith("&&", i):
-            segs.append("".join(cur))
-            cur = []
-            i += 2
-            continue
-        elif c in "|;`<>\n&" or cmd.startswith("$(", i):
-            return [], f"unsupported unquoted shell metacharacter {c!r} (allowed: quoting, `&&`, leading KEY=VAL)"
-        else:
-            cur.append(c)
-        i += 1
-    if quote:
-        return [], "unterminated quote"
-    segs.append("".join(cur))
-    return segs, ""
-
-
-def _to_text(val: Any) -> str:
-    """Safely decode subprocess byte/str output fragments."""
-    if isinstance(val, bytes):
-        return val.decode("utf-8", errors="replace")
-    return str(val) if val else ""
-
-
-def run_safe_command_detailed(
-    cmd: str, cwd: Path, timeout: int, *, total_timeout: int | None = None
-) -> tuple[int, str, str]:
-    """Run `a && b` command lines with shell=False. Returns (exit code, output, failed_segment); -2 = rejected, -1 = timeout, 127 = not found."""
-    segs, err = _split_safe_segments(cmd.strip())
-    if err:
-        return -2, err, ""
-    total_cap = total_timeout if total_timeout is not None else min(timeout * max(1, len(segs)), max(timeout, 300))
-    deadline = time.monotonic() + total_cap
-    workdir = Path(cwd)
-    out: list[str] = []
-    for seg in segs:
-        clean_seg = seg.strip()
-        try:
-            toks = shlex.split(seg)
-        except ValueError as exc:
-            return -2, f"cannot parse command: {exc}", clean_seg
-        env = os.environ.copy()
-        while toks and ENV_ASSIGN_RE.match(toks[0]):
-            key, val = toks.pop(0).split("=", 1)
-            env[key] = val
-        if not toks:
-            return -2, "empty command segment", clean_seg
-        if toks[0] == "cd":
-            if len(toks) != 2:
-                return -2, "cd needs exactly one argument", clean_seg
-            workdir = (workdir / toks[1]).resolve()
-            if not workdir.is_dir():
-                return 1, f"cd: no such directory: {toks[1]}", clean_seg
-            continue
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return -1, f"Command {clean_seg!r} skipped: total chain timeout ({total_cap}s) exceeded", clean_seg
-        seg_timeout = min(float(timeout), remaining)
-        try:
-            proc = subprocess.run(
-                toks, shell=False, cwd=str(workdir), env=env,
-                capture_output=True, text=True, timeout=seg_timeout, check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            partial = (_to_text(exc.stdout) + "\n" + _to_text(exc.stderr)).strip()
-            if partial:
-                out.append(partial)
-            out.append(f"Command {clean_seg!r} timed out after {round(seg_timeout, 1)}s")
-            return -1, "\n".join(out), clean_seg
-        except FileNotFoundError as exc:
-            return 127, f"command not found: {toks[0]} ({exc})", clean_seg
-        out.append((proc.stdout or "") + (proc.stderr or ""))
-        if proc.returncode != 0:
-            return proc.returncode, "\n".join(out), clean_seg
-    return 0, "\n".join(out), ""
-
-
-def run_safe_command(cmd: str, cwd: Path, timeout: int) -> tuple[int, str]:
-    """Run `a && b` command lines with shell=False. Returns (exit code, output); -2 = rejected, 127 = not found."""
-    code, out, _ = run_safe_command_detailed(cmd, cwd, timeout)
-    return code, out
-
-
-SHELL_SEPARATORS = {"&&", "||", ";", "|", "&", "\n"}
-COMMAND_WRAPPERS = {"env", "command", "builtin", "nohup", "time", "sudo", "rtk"}
-SP_TRIM_OPTS_WITH_ARG = {"--log-dir", "--max-lines", "--max-bytes"}
-SHELL_NAMES = {"bash", "sh", "zsh", "dash", "ksh"}
-
-
-def split_shell_segments(cmd: str) -> list[list[str]]:
-    """Tokenize a shell command into pipeline/statement segments, handling line continuations and quotes."""
-    normalized = re.sub(r"\\\r?\n", " ", cmd)
-    try:
-        lex = shlex.shlex(normalized, posix=True, punctuation_chars=";&|\n")
-        lex.whitespace_split = True
-        tokens = list(lex)
-    except ValueError:
-        raw_parts = re.split(r"(&&|\|\||[;\n|&])", normalized)
-        tokens = []
-        for part in raw_parts:
-            if part in SHELL_SEPARATORS:
-                tokens.append(part)
-            else:
-                tokens.extend(t.strip("\"'") for t in part.split() if t.strip("\"'"))
-
-    segments: list[list[str]] = []
-    cur: list[str] = []
-    for tok in tokens:
-        if tok in SHELL_SEPARATORS or set(tok) <= set(";&|\n"):
-            if cur:
-                segments.append(cur)
-                cur = []
-        else:
-            cur.append(tok)
-    if cur:
-        segments.append(cur)
-    return segments
-
-
-def shell_c_script(rest: list[str]) -> str | None:
-    """Script text of `<shell> [-flags] -c <script>` (also combined flags such as `-lc`)."""
-    for i, tok in enumerate(rest):
-        if not tok.startswith("-") or tok == "--":
-            return None
-        if not tok.startswith("--") and "c" in tok[1:]:
-            return rest[i + 1] if i + 1 < len(rest) else None
-    return None
-
-
-def strip_command_wrappers(seg: list[str]) -> int:
-    idx = 0
-    while idx < len(seg):
-        word = seg[idx]
-        base = Path(word).name.lower()
-        if "=" in word and not word.startswith("-") and "/" not in word.split("=", 1)[0]:
-            idx += 1
-            continue
-        if base in COMMAND_WRAPPERS:
-            idx += 1
-            while idx < len(seg) and seg[idx].startswith("-"):
-                idx += 1
-            continue
-        trim_idx: int | None = idx if base == "sp-trim.py" else None
-        if trim_idx is None and (base in ("python", "python3") or base.startswith("python3.")):
-            j = idx + 1
-            while j < len(seg) and seg[j].startswith("-"):
-                if seg[j] == "-m" or seg[j] == "-c":
-                    j = len(seg)
-                    break
-                j += 1
-            if j < len(seg) and Path(seg[j]).name.lower() == "sp-trim.py":
-                trim_idx = j
-        if trim_idx is not None:
-            k = trim_idx + 1
-            if "--" in seg[k:]:
-                idx = seg.index("--", k) + 1
-                continue
-            while k < len(seg) and seg[k].startswith("-"):
-                opt = seg[k]
-                k += 2 if opt in SP_TRIM_OPTS_WITH_ARG else 1
-            idx = k
-            continue
-        break
-    return idx
-
-
-GIT_GLOBAL_OPTS_WITH_ARG = {"-c", "-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
-GIT_GLOBAL_FLAGS = {
-    "-p", "-P", "--paginate", "--no-pager", "--bare",
-    "--no-replace-objects", "--literal-pathspecs", "--glob-pathspecs",
-    "--noglob-pathspecs", "--icase-pathspecs", "--no-optional-locks",
-}
-NEGATION_PREFIX_RE = re.compile(
-    r"(?:^|[\s,.;:(\[])(?:never|don'?t|do\s+not|avoid|without|no|not|не|нельзя|никогда|запрещено)"
-    r"(?:\s+[^\s,.;:!?\n]+){0,3}\s+$",
+FENCE_RE = re.compile(r"^\s*(?:```|~~~)")
+TRACKER_REPO_RE = re.compile(r"(?i)^\s*(?:[-*]\s*)?(?:\*\*Tracker-Repo(?::\*\*|\*\*:)|Tracker-Repo:)\s*`?([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)`?")
+TRACKER_DEPLOY_RE = re.compile(r"(?i)^\s*(?:[-*]\s*)?(?:\*\*Tracker-Deploy(?::\*\*|\*\*:)|Tracker-Deploy:)\s*`?([A-Za-z0-9_-]+)`?")
+GITHUB_SSH_RE = re.compile(r"^(?:ssh://)?git@github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$", re.I)
+GITHUB_HTTPS_RE = re.compile(r"^https?://(?:[^@/]+@)?github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$", re.I)
+MCP_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s+)?(?:\*\*|`)?(?:Required-MCP|Project-MCP|MCP-Plugins|MCP)(?:\*\*|`)?\s*:\s*(?:\*\*)?\s*(.+)$"
+    r"|^\s*(?:[-*]\s+)?\*\*(?:Required-MCP|Project-MCP|MCP-Plugins|MCP):\*\*\s*(.+)$",
     re.IGNORECASE,
 )
-WORKTREE_WIPE_PATHSPECS = {".", "./", ":/"}  # `git checkout [<ref>] .` discards every uncommitted edit under the pathspec
-MAX_SHELL_DEPTH = 3
+IGNORED_MCP_TOKENS = {"none", "-", "n/a", "na"}
+MCP_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]*$")
 
 
-def detect_destructive_git(cmd: str, _depth: int = 0) -> str | None:
-    """Return canonical destructive git label if cmd (or a `bash -c` sub-script) contains a destructive git invocation."""
-    for seg in split_shell_segments(cmd):
-        idx = strip_command_wrappers(seg)
-        if idx < len(seg) and Path(seg[idx]).name.lower() in SHELL_NAMES:
-            inner = shell_c_script(seg[idx + 1 :])
-            if inner and _depth < MAX_SHELL_DEPTH and (label := detect_destructive_git(inner, _depth + 1)):
-                return label
-            continue
-        if idx >= len(seg) or Path(seg[idx]).name.lower() != "git":
-            continue
-        idx += 1
+def parse_github_remote(url: str) -> str:
+    """Extract owner/repo from SSH or HTTPS GitHub remote URL."""
+    raw = url.strip()
+    for pat in (GITHUB_SSH_RE, GITHUB_HTTPS_RE):
+        if (m := pat.match(raw)):
+            return m.group(1)
+    return ""
 
-        while idx < len(seg):
-            tok = seg[idx]
-            if tok in GIT_GLOBAL_OPTS_WITH_ARG:
-                idx += 2
-                continue
-            if any(tok.startswith(opt + "=") for opt in GIT_GLOBAL_OPTS_WITH_ARG):
-                idx += 1
-                continue
-            if tok in GIT_GLOBAL_FLAGS or (tok.startswith("-C") and len(tok) > 2):
-                idx += 1
-                continue
+
+def parse_tracker_meta(lines: list[str]) -> tuple[str, str]:
+    """Extract optional (tracker_repo, tracker_deploy) from Markdown lines outside fenced blocks."""
+    slug, deploy = "", ""
+    for _, raw in strip_fenced_blocks(lines):
+        if not slug and (m := TRACKER_REPO_RE.match(raw)):
+            slug = m.group(1)
+        if not deploy and (m := TRACKER_DEPLOY_RE.match(raw)):
+            deploy = m.group(1)
+        if slug and deploy:
             break
+    return slug, deploy
 
-        if idx >= len(seg):
+
+def _read_lines(path: Path) -> list[str]:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").splitlines() if path.is_file() else []
+    except OSError:
+        return []
+
+
+def _iter_declared_tokens(lines: list[str], pattern: re.Pattern[str], *, strip_parens: bool = False) -> list[str]:
+    tokens: list[str] = []
+    in_fence = False
+    for line in lines:
+        if FENCE_RE.match(line):
+            in_fence = not in_fence
             continue
-        sub, rest = seg[idx].lower(), seg[idx + 1 :]
-
-        if sub == "reset" and any(t == "--hard" for t in rest):
-            return "git reset --hard"
-        if sub == "clean":
-            for t in rest:
-                if t == "--force" or (t.startswith("-") and not t.startswith("--") and "f" in t[1:]):
-                    return "git clean -f"
-        if sub == "checkout":
-            if "--" in rest or any(t in ("-f", "--force") for t in rest):
-                return "git checkout --"
-            if any(t in WORKTREE_WIPE_PATHSPECS for t in rest):
-                return "git checkout ."
-        if sub == "restore":
-            staged_only = any(t in ("-S", "--staged") for t in rest) and not any(t in ("-W", "--worktree") for t in rest)
-            if not staged_only:
-                return "git restore"
-        if sub == "branch" and any(t == "-D" for t in rest):
-            return "git branch -D"
-        if sub == "push":
-            for t in rest:
-                if t == "--force-with-lease" or t.startswith("--force-with-lease="):
-                    continue
-                if t in ("-f", "--force") or (not t.startswith("-") and t.startswith("+") and len(t) > 1):
-                    return "git push --force"
-    return None
+        if in_fence or not (m := pattern.match(line)):
+            continue
+        raw_val = (m.group(1) or m.group(2) or "").strip()
+        if strip_parens:
+            raw_val = re.sub(r"\([^)]*\)", " ", raw_val)
+        raw_val = re.sub(r"\s+\([^)]*\)\s*$", "", re.sub(r"\s+#.*$", "", raw_val))
+        for part in re.split(r"[,;]+", raw_val):
+            tokens.extend(part.strip().split())
+    return tokens
 
 
-def is_affirmative_opt_in(user_text: str, token: str) -> bool:
-    """Return True if token appears in user_text without an immediate negation prefix."""
-    pattern = re.compile(r"(?<![A-Za-z0-9_/-])" + re.escape(token) + r"(?![A-Za-z0-9_/-])", re.IGNORECASE)
-    for m in pattern.finditer(user_text):
-        prefix = user_text[max(0, m.start() - 32) : m.start()]
-        if not NEGATION_PREFIX_RE.search(prefix):
-            return True
-    return False
+def parse_declared_mcp_plugins_from_lines(lines: list[str]) -> list[str]:
+    """Extract declared MCP plugin slugs from lines outside fenced code blocks."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for tok in _iter_declared_tokens(lines, MCP_LINE_RE, strip_parens=True):
+        cleaned = tok.strip("`*'\"()[]{}").lower()
+        if cleaned and cleaned not in IGNORED_MCP_TOKENS and MCP_SLUG_RE.match(cleaned) and cleaned not in seen:
+            seen.add(cleaned)
+            found.append(cleaned)
+    return found
+
+
+def parse_declared_mcp_plugins(agents_md_path: Path) -> list[str]:
+    """Extract declared MCP plugin slugs from AGENTS.md outside fenced code blocks."""
+    return parse_declared_mcp_plugins_from_lines(_read_lines(agents_md_path))
 
 
 PROJECT_CODE_RE = re.compile(r"^[A-Z][A-Z0-9]{1,7}$")

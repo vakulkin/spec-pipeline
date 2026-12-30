@@ -3,7 +3,7 @@ name: sp-sync
 description: Unified 8-vertical audit & Spec/UI/Code + T-Ref reconciliation via Cold-Eyes subagents.
 ---
 
-# /sp-sync [all|arch|db|sec|qa|ui|perf|sync|refactor] [scope] [--model flash|pro|inherit]
+# /sp-sync [all|arch|db|sec|qa|ui|perf|sync|refactor] [scope] [--model <display-name>]
 
 1. Read `~/.gemini/config/plugins/spec-pipeline/references/verticals.md` (`Gate: CLOSED`).
 2. **Deterministic Pre-Checks**: Run ONE command: `python3 -B ~/.gemini/config/plugins/spec-pipeline/scripts/sp-audit-prep.py digest <repo_root> --lens <lens>`. Delegate mechanical dead code to `AGENTS.md` validators.
@@ -11,7 +11,7 @@ description: Unified 8-vertical audit & Spec/UI/Code + T-Ref reconciliation via 
 4. **Unit-Scoped Sequential `sp-cold-eyes` (`4–6` units max, ONE at a time)**:
    - Before each unit, build a scoped pointer map via `python3 -B ~/.gemini/config/plugins/spec-pipeline/scripts/sp-context.py <repo_root> --no-git --no-confidence --text "<unit files/keywords>"` and pass ONLY that map, the unit's `crosscut` slice, assigned files, direct shared imports, SSOT anchors, and Monolith Symbol Index (`<= 150L`/lookup).
    - If `[scope]` > `10` files or `8k` LOC, split into vertical units (`<= 8–10k` LOC/unit; **hard cap `4` units for single lens, `6` for `all`**). Run units sequentially, passing each next unit a `<= 1 KB` digest of earlier findings.
-   - **Model Routing**: Pass `Model="flash"` for `ui`/`qa`/`perf`/`arch`/`db`/`sync`/`refactor`/`all`, `Model="pro"` only for `sec` (unless `--model` overrides); orchestrator re-verifies every `P0/P1`. Cap at `<= 8` turns and `<= 25 read_file` calls/unit.
+   - **Model Routing**: Pass `limits.models.sync` (`Gemini Helium (Medium)`) for audit units and `limits.models.retry` (`Gemini Neon (High)`) for escalations/retries from `config/guard-policy.json` (zero hidden fallback unless `--model` explicitly overrides); orchestrator re-verifies every `P0/P1`. Cap at `<= 8` turns and `<= 25 read_file` calls/unit.
    - For `qa`/`all`, pass only a compact PASS/FAIL summary + last `<= 2 KB` of error output; invoke passive `browser` smoke only if requested or given a preview URL. Enforce **Observable Behavior Floor**, **Zero-Invention Law**, and **`Observed Risks`** quarantine.
 5. **Verify & Act**:
    - Re-verify `P0/P1` via bounded `read_file` (`±20L`), deduplicate root causes, and output: Scorecard + active sources/dead-code status, confirmed `P0/P1/P2` findings (`ID | Priority | Status | Verticals | file:line | Evidence | Fix`; `sec` `P0/P1` MUST include **PoC**), `Observed Risks`, wave-capped stage plan (`<= 5` findings inline; else write `docs/PLAN.md` `<= 16 KB` and print findings + 1-line stage count), and Question Ledger for trade-offs. Read `~/.gemini/config/plugins/spec-pipeline/references/briefing.md` and include a chat-only plain-language **Audit Briefing** summarizing top findings/risks, why they matter, and the recommended approach (honor `Explain-Mode:` in `AGENTS.md`). For inline `<= 5` findings awaiting `'apply'`, end with `Next: Chat: CONTINUE` (unpersisted findings), `Run: apply`, `Also useful now: /sp-tasks add` (defer `P2`/`Observed Risks`); when persisted to `docs/PLAN.md`, end with `Next: Chat: NEW CHAT` (persisted in `docs/PLAN.md`), `Run: /sp-build all` (explicit anchor: `docs/PLAN.md`), `Also useful now: /sp-tasks add` (defer `P2`/`Observed Risks`).

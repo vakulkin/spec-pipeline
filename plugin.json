@@ -2,7 +2,7 @@
   "name": "spec-pipeline",
   "displayName": "Spec Pipeline",
   "version": "5.3.0",
-  "description": "Contract-first harness (9 commands): hybrid CLI compression (sp-trim.py / rtk), strict limits.models routing, opt-in Parallel: safe wave autopilot, --mode eval telemetry + optional ast-grep, read-only weekly radar sidecar, lazy MCP App dashboard (ui://spec-pipeline/dashboard.html), runtime read-only sp-cold-eyes, Context Governor & Auto Context Handoff, Project MCP check, /sp-tasks per-repo GitHub Issues tracker, /sp-sync 8-vertical audit, and /sp-update radar.",
+  "description": "Contract-first harness (9 commands): hybrid CLI compression (sp-trim.py / rtk), strict limits.models routing, opt-in Parallel: safe wave autopilot, --mode eval telemetry + optional ast-grep, read-only weekly radar sidecar, runtime read-only sp-cold-eyes, Context Governor & Auto Context Handoff, Project MCP check, /sp-tasks per-repo GitHub Issues tracker, /sp-sync 8-vertical audit, and /sp-update radar.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "/sp-tasks list Show active GitHub Issues for this repository",

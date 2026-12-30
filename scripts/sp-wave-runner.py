@@ -337,17 +337,39 @@ async def _run_waves_locked(progress: dict[str, Any] | None = None) -> None:
     halted_reason: str | None = None
     halted_detail: str = ""
 
+    def _normalize_agent_result(res: Any, role: str) -> dict[str, Any]:
+        if isinstance(res, dict):
+            return res
+        return {
+            "status": "failed",
+            "summary": "",
+            "blocker": f"{role} ended without calling finish",
+            "changed_files": [],
+        }
+
+    async def _call_stage_agent(prompt: str, role: str, workspace: str, model: str) -> dict[str, Any]:
+        try:
+            res = await agent(
+                prompt,
+                schema=STAGE_RESULT_SCHEMA,
+                role=role,
+                type_name=worker_type,
+                workspace=workspace,
+                model=model,
+            )
+        except Exception as exc:
+            return {
+                "status": "failed",
+                "summary": "",
+                "blocker": f"{role} failed: {exc}",
+                "changed_files": [],
+            }
+        return _normalize_agent_result(res, role)
+
     async def _run_stage_agent(st: dict[str, Any], workspace: str) -> dict[str, Any]:
         nonlocal continuations_count
         prompt = waves.build_stage_prompt(st, repo_root, plan_rel, fast_cmds, gate_cmds, plugin_root=plugin_root)
-        res = await agent(
-            prompt,
-            schema=STAGE_RESULT_SCHEMA,
-            role=f"Wave {st['id']}",
-            type_name=worker_type,
-            workspace=workspace,
-            model=worker_model,
-        )
+        res = await _call_stage_agent(prompt, f"Wave {st['id']}", workspace, worker_model)
         cont = 0
         waves.heartbeat_run_lock(repo_root)
         while (
@@ -362,15 +384,13 @@ async def _run_waves_locked(progress: dict[str, Any] | None = None) -> None:
             for f in res.get("changed_files") or []:
                 if f not in changed_all:
                     changed_all.append(f)
-            res = await agent(
+            res = await _call_stage_agent(
                 waves.build_continue_prompt(
                     st, repo_root, plan_rel, str(res.get("blocker")), fast_cmds, plugin_root=plugin_root
                 ),
-                schema=STAGE_RESULT_SCHEMA,
-                role=f"Continue {st['id']}",
-                type_name=worker_type,
-                workspace=workspace,
-                model=worker_model,
+                f"Continue {st['id']}",
+                workspace,
+                worker_model,
             )
         return res
 
@@ -394,14 +414,7 @@ async def _run_waves_locked(progress: dict[str, Any] | None = None) -> None:
             retry_prompt = waves.build_retry_prompt(
                 retry_stage, repo_root, plan_rel, failed_check, gate_res["errorTail"], plugin_root=plugin_root
             )
-            fix_res = await agent(
-                retry_prompt,
-                schema=STAGE_RESULT_SCHEMA,
-                role=f"Fix {label}",
-                type_name=worker_type,
-                workspace="inherit",
-                model=retry_model,
-            )
+            fix_res = await _call_stage_agent(retry_prompt, f"Fix {label}", "inherit", retry_model)
             fix_res_last = fix_res
             for f in fix_res.get("changed_files") or []:
                 if f not in changed_all:
@@ -533,14 +546,18 @@ async def _run_waves_locked(progress: dict[str, Any] | None = None) -> None:
             phase("Final Read-Only /sp-sync")
             prescan = waves.run_final_prescan(repo_root, plugin_root, scoped_changed, start_sha)
             sync_prompt = waves.build_final_sync_prompt(repo_root, plugin_root, prescan, scoped_changed, start_sha)
-            final_sync_report = await agent(
-                sync_prompt,
-                schema={"type": "string"},
-                role="Final Sync Audit",
-                type_name="sp-cold-eyes",
-                workspace="inherit",
-                model=sync_model,
-            )
+            try:
+                raw_sync = await agent(
+                    sync_prompt,
+                    schema={"type": "string"},
+                    role="Final Sync Audit",
+                    type_name="sp-cold-eyes",
+                    workspace="inherit",
+                    model=sync_model,
+                )
+            except Exception as exc:
+                raw_sync = f"Final Sync error: {exc}"
+            final_sync_report = raw_sync if isinstance(raw_sync, str) else ""
             final_sync_ran = True
             log(f"Final Sync complete ({len(final_sync_report)} chars)")
 

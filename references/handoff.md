@@ -4,10 +4,10 @@ Spawn a clean Antigravity conversation with compact context instead of letting a
 
 ## Hybrid Thresholds
 
-- `120K-199K` tokens (soft window): finish the current reply cleanly, then suggest or prepare a handoff if remaining work spans multiple steps or files.
-- `200K+` / `400K+` tokens (hard ceiling): stop starting new multi-file edits after the active step, write a handoff prompt, and hand off immediately.
-- Chat-only decisions at `>= 120K` tokens: persist via `scripts/sp-handoff.py` or a GitHub Issue (`#<N>`) before opening a new chat.
-- Manual trigger: hand off at any size when the user asks for a new chat or fresh context.
+- `120K-199K` tokens (soft window): finish the active step cleanly and proactively output a ready-to-paste handoff prompt (fenced block using the compact template below) so the user can launch a clean chat and attach files if needed.
+- `200K+` / `400K+` tokens (hard ceiling): stop new multi-file edits after the active step; mandatory automatic new-chat spawn via `scripts/sp-handoff.py` (not a suggestion), returning clickable `[Title](conversation://<id>)`.
+- Chat-only decisions at `>= 120K`: persist via `scripts/sp-handoff.py` or GitHub Issue (`#<N>`) before opening a new chat.
+- Manual trigger: hand off at any size when asked for a new chat.
 
 ## Handoff Modes
 

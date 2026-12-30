@@ -134,11 +134,11 @@ For `/sp-tasks import`: run `sp-tasks.py --repo <repo_root> import [--plan <path
 
 ### 3.5 Single-Task `docs/PLAN.md` Lifecycle
 
-1. **List active issues:** `sp-tasks.py --repo <repo_root> list` (hides closed/`Done` issues for O(1) context; add `--all`, `--status`, `--priority`, or `--owner` to filter). In Antigravity sandbox, `GH_TOKEN` is injected only into top-level plugin `gh` commands — run `sp-tasks.py --repo <repo_root> meta`, then pipe top-level `gh issue list ... | python3 -B .../sp-tasks.py --repo <repo_root> --input - list`.
+1. **List active issues:** `sp-tasks.py --repo <repo_root> list` (hides closed/`Done` issues for O(1) context and appends `| <url>` using the explicit `url` or deterministic `https://github.com/<owner>/<repo>/issues/<N>` fallback; add `--all`, `--status`, `--priority`, or `--owner` to filter). In chat reports, Briefings, Triage, and `Next:`, always format GitHub Issues as clickable `[#<N>](url)` + short title and concise user-language summary (never bare `#<N>`). In Antigravity sandbox, `GH_TOKEN` is injected only into top-level plugin `gh` commands — run `sp-tasks.py --repo <repo_root> meta`, then pipe top-level `gh issue list ... | python3 -B .../sp-tasks.py --repo <repo_root> --input - list`.
 2. **Plan one issue:** `/sp-plan #<N>`
-   - Reads only that issue via `sp-tasks.py --repo <repo_root> get <N>` (or pipe top-level `gh issue view <N> ... | sp-tasks.py --repo <repo_root> --input - get <N>` in sandbox).
+   - Reads only that issue via `sp-tasks.py --repo <repo_root> get <N>` (populates `url` with the same deterministic fallback when omitted; or pipe top-level `gh issue view <N> ... | sp-tasks.py --repo <repo_root> --input - get <N>` in sandbox).
    - If `docs/PLAN.md` already has unchecked `[ ]` stages for another `Task:` ID (or a legacy multi-stage roadmap without `Task:`), pauses and asks before replacing it.
-   - Writes `Task: #<N>` in the first `25` lines of `docs/PLAN.md` (enforced as a warning by `sp-verify.py` when `Tracker-Repo:`, `Tracker-Deploy:`, or a GitHub `origin` remote is present).
+   - Writes `Task: #<N>` (or linked `Task: [#<N>](url)`) in the first `25` lines of `docs/PLAN.md` (accepted by `sp-verify.py`, which warns when `Tracker-Repo:`, `Tracker-Deploy:`, or a GitHub `origin` remote is present and no task header is set).
    - Transitions status from `To Do` to `In Progress` via `sp-tasks.py --repo <repo_root> update <N> --status "In Progress"` (with `--input - --emit-gh` in sandbox, then execute the emitted top-level `gh` command).
 3. **Build:** `/sp-build all` (or wave-by-wave `/sp-build Stage-N`) executes stages strictly scoped to that issue.
 4. **Ship & close:** `/sp-ship` verifies the 7-point gate. When `VERDICT: SHIP` and all stages are `[x]`, `apply`:
@@ -154,18 +154,7 @@ For `/sp-tasks import`: run `sp-tasks.py --repo <repo_root> import [--plan <path
 | `manual-staging-prod` | `To Do` / `In Progress` | `In Progress` (open) | Local work shipped; awaits manual Staging replay. |
 | `manual-staging-prod` | `Staging` | `Staging` (open) | Remains in `Staging` until manual Prod verification completes; then close via `update <N> --status Done`, `close <N>`, or `Closes #<N>` on PR merge. |
 
-### 3.7 One-Time Migration from Legacy Google Sheets
-
-Use the temporary helper `scripts/migrate-sheets-to-github.py` to move existing rows from `~/.gemini/antigravity/sp-data/tracker.json` (via `gsheets readonly read`) into a target repository:
-
-```bash
-python3 -B ~/.gemini/config/plugins/spec-pipeline/scripts/migrate-sheets-to-github.py \
-  --project MYAPP --repo owner/myapp --dry-run
-```
-
-Add `--apply` to run `init-labels` and create issues, and `--include-done` to also migrate completed rows (created and immediately closed). In Antigravity sandbox (where OAuth tokens are injected only into top-level `gsheets`/`gh` calls), fetch inputs at top level (`gsheets readonly read ... --json`, `gh issue list ... --json`), pass `--sheets-json <path> --github-json <path> --emit-gh`, and run the emitted top-level `gh` commands. The script is idempotent: it skips any row whose `Legacy-ID: <TASK_ID>` marker already exists in an open or closed issue body.
-
-### 3.8 Direct CLI Reference (`scripts/sp-tasks.py`)
+### 3.7 Direct CLI Reference (`scripts/sp-tasks.py`)
 
 Global flags: `--repo <repo_root>` (reads `AGENTS.md` and `git remote get-url origin`), `--repo-slug / -R <owner/repo>`, `--gh-bin <path>` (or `SP_GH_BIN`), `--input / --mock-data <path|->` (JSON file or stdin pipe from top-level `gh`), `--emit-gh` (print top-level `gh` write commands + REST 403 fallbacks instead of spawning `gh`).
 
@@ -173,8 +162,8 @@ Global flags: `--repo <repo_root>` (reads `AGENTS.md` and `git remote get-url or
 | :--- | :--- | :--- |
 | `meta` | Print resolved `repo`, `deployMode`, `projectCode`, `ghBin`, and top-level `gh` read commands | none |
 | `init-labels` | Idempotently create all 9 standard labels | `--emit-gh` |
-| `list` | Compact filtered view of issues (hides `Done` by default) | `--status`, `--priority`, `--owner`, `--all`, `--limit 40` |
-| `get <#N\|N>` | JSON record for 1 issue with parsed body metadata | positional `<#N\|N>` |
+| `list` | Compact filtered view of issues with trailing `\| <url>` (hides `Done` by default) | `--status`, `--priority`, `--owner`, `--all`, `--limit 40` |
+| `get <#N\|N>` | JSON record for 1 issue with parsed body metadata and fallback `url` | positional `<#N\|N>` |
 | `check-dup` | Duplicate check across open + closed issues | `--title`, `--ref`, `--out-index` |
 | `prepare-add` | Read-only enum validation + dup check + ready `add` command | `--title`, `--priority`, `--status`, `--owner`, `--ref`, `--notes`, `--due`, `--out-index` |
 | `add` | Create issue (REST 403 fallback) | `--title`, `--priority`, `--status`, `--owner`, `--ref`, `--notes`, `--due` |
@@ -222,9 +211,9 @@ Global flags: `--repo <repo_root>` (reads `AGENTS.md` and `git remote get-url or
 Implemented in `scripts/_sp_session_hooks.py` (invoked via `sp-guard.py` on `invocationNum == 0`; zero hard blocks, skipped for subagents):
 
 - `< 120K`: silent.
-- `120K - 199K`: `user_markdown` notice only (`0` model tokens, zero cache invalidation), recommending a handoff or `NEW CHAT` / `/compact` before a large new task.
-- `200K - 399K`: `HIGH` notice + 1-time debounced `systemMessage` instructing the agent to finish the active step and hand off immediately (`contextHighTokens: 200000`).
-- `>= 400K` or post-`/compact`: `CRITICAL` notice + resets read dedup log on `CHECKPOINT` + immediate handoff directive.
+- `120K - 199K`: with `enableAutoHandoff` `true` (default), emits a `user_markdown` notice plus 1-time debounced `systemMessage` instructing the agent to finish the active step and proactively output a ready-to-paste handoff prompt (fenced block using `references/handoff.md` template, or run `scripts/sp-handoff.py`). With `enableAutoHandoff` `false`, emits a `user_markdown` notice with zero `systemMessage` recommending `NEW CHAT` or `/compact`.
+- `200K - 399K`: `HIGH` notice (`contextHighTokens: 200000`) + 1-time debounced `systemMessage` with mandatory auto-spawn via `scripts/sp-handoff.py` per `references/handoff.md` returning the clickable `[Title](conversation://<id>)` link (with `enableAutoHandoff` `false`, wraps up and ends with `Next: Chat: NEW CHAT`).
+- `>= 400K` or post-`/compact`: `CRITICAL` notice + resets read dedup log on `CHECKPOINT` + mandatory stop-edits auto-spawn via `scripts/sp-handoff.py` returning `[Title](conversation://<id>)` (with `enableAutoHandoff` `false`, ends with `Next: Chat: NEW CHAT`).
 
 When `enableAutoHandoff` is `true` (default), follow [references/handoff.md](../references/handoff.md) (`execute` or `pause` mode) and invoke `scripts/sp-handoff.py` using the prefix-match-safe `--prompt-file` flow:
 
@@ -318,13 +307,7 @@ Invoked via `run_workflow` by `/sp-build all` or `apply all` (never `read_file` 
   python3 -B scripts/sp-verify.py . --strict-budgets --full-scan
   ```
 
-### 6.3 Lazy MCP App Dashboard (`ui://spec-pipeline/dashboard.html`)
-
-- `mcp_config.json` registers one lazy stdio server (`"eager": false`) running `python3 -B ${PLUGIN_ROOT}/scripts/sp-mcp-dashboard.py --data-dir ${PLUGIN_DATA}` with zero third-party packages and zero idle token overhead.
-- `sp_open_dashboard` opens `ui://spec-pipeline/dashboard.html` in `aux_pane` or `global` view (titled `"Spec Pipeline"`), displaying `PLAN.md` stage progress, `sp-verify` status, `msC%`/`Cold%` telemetry, eval deltas, and heavy unused plugin warnings.
-- `sp_refresh_dashboard` is app-only (`_meta.ui.visibility: ["app"]`) so UI refreshes never consume model turns. All dashboard actions are strictly read-only and never emit `ANTIGRAVITY_CSRF_TOKEN`.
-
-### 6.4 Weekly Radar Sidecar & `/schedule` Setup
+### 6.3 Weekly Radar Sidecar & `/schedule` Setup
 
 - **Sidecar (`sidecars/sp-radar/sidecar.json`):** Uses `"builtin": "schedule"`, `"restart_policy": "always"`, and cron `"0 9 * * 1"` to run read-only `sp-update.py --mode radar --fetch --out-file ${PLUGIN_DATA}/radar-latest.md` with empty `agent_permissions` (zero repository mutations). When `${PLUGIN_DATA}/radar-latest.md` contains unseen items vs `last-update.json`, `SessionStart` emits a compact zero-token `user_markdown` badge for main sessions only.
 - **`/schedule` Alternative:** If you prefer not to run a background sidecar, configure a recurring Monday automation via `/schedule`:
@@ -335,7 +318,7 @@ Invoked via `run_workflow` by `/sp-build all` or `apply all` (never `read_file` 
 
   Keep scheduled radar jobs read-only and scoped to `${PLUGIN_DATA}/radar-latest.md`.
 
-### 6.5 Antigravity UI Efficiency Controls & `/sp-plan` + `Orchestrator` Coordination
+### 6.4 Antigravity UI Efficiency Controls & `/sp-plan` + `Orchestrator` Coordination
 
 - **Model Selection (`Orchestrator (Neon)`):** Use `Orchestrator (Neon)` for multi-step coordination and auto-handoff chats (`limits.models.handoff`). Reserve `Gemini Helium (High)` for implementation waves, `Gemini Neon (High)` for failed-stage retries, and `Gemini Helium (Medium)` for scoped `sp-cold-eyes` audits.
 - **Thinking Levels:** Match thinking level to task complexity (`Low` for mechanical edits/lookups, `Medium` for bounded audits/reviews, `High` for complex debugging or multi-file stage execution) to avoid wasting budget on trivial turns.
@@ -357,7 +340,7 @@ Invoked via `run_workflow` by `/sp-build all` or `apply all` (never `read_file` 
 
 - **`Could not determine GitHub repository (owner/repo)`:** Ensure `git remote get-url origin` points to GitHub, add `Tracker-Repo: owner/repo` to `AGENTS.md`, or pass `--repo-slug owner/repo`.
 - **`gh CLI not found` or `HTTP 401`:** Verify GitHub is connected via `list_plugin_accounts` (or install `gh` on `PATH`), then confirm `~/.gemini/config/plugins/github/skills/github/scripts/gh auth status`.
-- **`gh auth login` inside `sp-tasks.py` while direct plugin `gh` works:** Expected in Antigravity sandbox, which injects `GH_TOKEN` (and Google OAuth for `gsheets`) only into top-level plugin CLI commands, not `python3` child subprocesses. Run `sp-tasks.py --repo <repo_root> meta`, pipe top-level `gh issue list|view ... | python3 -B .../sp-tasks.py --repo <repo_root> --input - ...` for reads, and pass `--emit-gh` for writes (or `--sheets-json`/`--github-json`/`--emit-gh` for `migrate-sheets-to-github.py`).
-- **GraphQL write `HTTP 403`:** Expected in strict read-only GraphQL egress environments; `sp-tasks.py` and `migrate-sheets-to-github.py` automatically retry via REST (`gh api -X POST|PATCH`) and mark `"via": "rest"`.
+- **`gh auth login` inside `sp-tasks.py` while direct plugin `gh` works:** Expected in Antigravity sandbox, which injects `GH_TOKEN` only into top-level plugin CLI commands, not `python3` child subprocesses. Run `sp-tasks.py --repo <repo_root> meta`, pipe top-level `gh issue list|view ... | python3 -B .../sp-tasks.py --repo <repo_root> --input - ...` for reads, and pass `--emit-gh` for writes.
+- **GraphQL write `HTTP 403`:** Expected in strict read-only GraphQL egress environments; `sp-tasks.py` automatically retries via REST (`gh api -X POST|PATCH`) and marks `"via": "rest"`.
 - **`sp-verify.py` warns `Repo uses GitHub tracker (...) but docs/PLAN.md has no 'Task: #<N>' header`:** Add `Task: #<N>` near the top of `docs/PLAN.md` or retire the completed plan via `/sp-ship`.
 - **Writes blocked in `~/.gemini/config/plugins/spec-pipeline/`:** Expected when `agy-security-guard` is active. Stage changes in a writable directory or scratch folder, or run the operator-only `scripts/deploy-local.sh` manually from your terminal (with `SP_TARGET_DIR`, `SP_BACKUP_DIR`, `SP_SKIP_GATE`, or `--dry-run` as needed).

@@ -30,11 +30,17 @@ if str(SCRIPT_DIR) not in sys.path:
 from _sp_common import atomic_write_text  # noqa: E402
 from _sp_harness_audit import (  # noqa: E402
     check_live_models,
+    prune_stale_guard_states,
+    run_harness_audit,
+)
+from _sp_update_report import (  # noqa: E402, F401
+    _fmt_delta,
+    _fmt_k,
+    _print_markdown,
+    _print_release_summary,
     collect_portfolio_report,
     format_model_check_markdown,
     format_portfolio_markdown,
-    prune_stale_guard_states,
-    run_harness_audit,
 )
 from _sp_radar import (  # noqa: E402
     REAL_PLUGIN_ROOT,
@@ -52,14 +58,6 @@ CHANGELOG_URL = "https://antigravity.google/docs/changelog.md"
 SP_LEAD_CMD_RE = re.compile(r"^\s*(/sp-[a-z][a-z0-9]*(?:-[a-z0-9]+)*)(?:\s|$)", re.IGNORECASE)
 SP_SKILL_TAG_RE = re.compile(r'use the "(sp-[a-z][a-z0-9]*(?:-[a-z0-9]+)*)" skill', re.IGNORECASE)
 SUBAGENT_MARKERS = ("You are a subagent", "<SUBAGENT", "Single-wave execution agent")
-
-
-def _fmt_k(val: float) -> str:
-    if val >= 1_000_000:
-        return f"{val / 1_000_000:.2f}M"
-    if val >= 1_000:
-        return f"{val / 1_000:.1f}K"
-    return f"{int(round(val))}"
 
 
 def _load_compare_module(plugin_root: Path) -> Any:
@@ -340,36 +338,6 @@ def collect_releases_report(
     }
 
 
-def _print_release_summary(rel_rep: dict[str, Any]) -> None:
-    if rel_rep.get("latestAppVersion"):
-        print(f"- Latest hub release: `{rel_rep['latestAppVersion']}`")
-    by_prod = rel_rep.get("latestByProduct")
-    if isinstance(by_prod, dict) and by_prod:
-        print(f"- Latest: {', '.join(f'{prod}={ver}' for prod, ver in by_prod.items())}")
-        return
-    releases = rel_rep.get("releases")
-    if not releases:
-        return
-    if isinstance(releases, dict):
-        latest = releases.get("latest")
-        entries: list[str] = []
-        if isinstance(latest, dict):
-            for prod, info in latest.items():
-                if isinstance(info, dict) and info.get("version"):
-                    ver = str(info["version"])
-                    dt = str(info.get("date") or "").strip()
-                    entries.append(f"{prod}={ver} ({dt})" if dt else f"{prod}={ver}")
-                elif isinstance(info, str) and info.strip():
-                    entries.append(f"{prod}={info.strip()}")
-        if entries:
-            print(f"- Latest: {', '.join(entries)}")
-        else:
-            keys = sorted(releases.keys())[:8]
-            print(f"- Payload keys: {', '.join(keys)}")
-    elif isinstance(releases, list):
-        print(f"- Payload items: {len(releases)}")
-
-
 def _validate_out_file(raw_path: str, plugin_root: Path) -> Path:
     """Reject --out-file targets inside plugin source or installed plugin root (SEC-001)."""
     resolved = Path(raw_path).expanduser().resolve()
@@ -462,153 +430,6 @@ def collect_eval_report(
         "previous": prev,
         "deltas": deltas,
     }
-
-
-def _fmt_delta(val: float | int | None, suffix: str = "") -> str:
-    if val is None:
-        return "n/a"
-    if isinstance(val, int):
-        return f"{val:+d}{suffix}"
-    return f"{val:+.1f}{suffix}"
-
-
-def _print_markdown(
-    mode: str,
-    tokens_rep: dict[str, Any] | None,
-    rel_rep: dict[str, Any] | None,
-    state_saved_to: str = "",
-    eval_rep: dict[str, Any] | None = None,
-    model_check_rep: dict[str, Any] | None = None,
-    pruned_rep: dict[str, Any] | None = None,
-    portfolio_rep: dict[str, Any] | None = None,
-) -> None:
-    emitted = False
-    if tokens_rep is not None:
-        print(f"## Token & Efficiency Report (n={tokens_rep['sessionCount']})")
-        if tokens_rep.get("brainWarning"):
-            print(f"> Warning: {tokens_rep['brainWarning']}")
-        print("| Role | Sessions | Avg Turns | Total Uncached | Avg Uncached | msC% | Cold% | Avg Max Ctx | Dup | CmpDup | Compacts |")
-        print("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
-        for role in ("main", "worker", "sub"):
-            s = tokens_rep["byRole"][role]
-            print(
-                f"| {role} | {s['sessions']} | {s['avgTurns']:.1f} | {_fmt_k(s['uncached'])} "
-                f"| {_fmt_k(s['avgUncached'])} | {s['msCPct']:.1f}% | {s['coldPct']:.1f}% "
-                f"| {_fmt_k(s['avgMaxCtx'])} | {s['dup']} | {s['cmpDup']} | {s['compacts']} |"
-            )
-        if tokens_rep["topBurners"]:
-            print("\n### Top Token-Burning Sessions")
-            print("| Session | Command | Role | Turns | Uncached In | msC% | Max Ctx | Prompts | Max1P | Sw | CtxN | Dup | CmpDup | Compacts |")
-            print("| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
-            for r in tokens_rep["topBurners"]:
-                print(
-                    f"| {r['label']} | `{r['command']}` | {r['role']} | {r['turns']} "
-                    f"| {_fmt_k(r['uncachedIn'])} | {r['msCPct']:.1f}% | {_fmt_k(r['maxCtx'])} "
-                    f"| {r['prompts']} | {r['maxTurns1P']} | {r['switches']} | {r['ctxNotices']} "
-                    f"| {r['dup']} | {r['cmpDup']} | {r['compacts']} |"
-                )
-        if tokens_rep["commands"]:
-            cmd_line = ", ".join(f"`{k}`={v}" for k, v in tokens_rep["commands"].items())
-            print(f"\n### Command Usage\n{cmd_line}")
-        if tokens_rep.get("unusedSkills"):
-            print(f"Unused skills (in sample): {', '.join(f'`{s}`' for s in tokens_rep['unusedSkills'])}")
-        sc = tokens_rep["selfCheck"]
-        print(
-            f"\n### Plugin Self-Check\n- {sc['verifyLine']}\n"
-            f"- Scripts: {sc['scriptCount']} (max: `{sc['maxScriptFile']}` {sc['maxScriptLoc']} LOC)\n"
-            f"- rules/AGENTS.md: {sc['rulesBytes']} B"
-        )
-        if sc["tests"] is not None:
-            status = "PASS" if sc["tests"]["ok"] else "FAIL"
-            print(f"- Unit tests: {status} ({sc['tests']['summary']})")
-        ha = tokens_rep.get("harnessAudit")
-        if isinstance(ha, dict):
-            print(f"\n### Harness Audit ({ha['passCount']} PASS, {ha['warnCount']} WARN, {ha['failCount']} FAIL)")
-            for chk in ha.get("checks") or []:
-                print(f"- [{chk['status']}] `{chk['id']}`: {chk['detail']}")
-        emitted = True
-
-    if rel_rep is not None:
-        if emitted:
-            print()
-        lu = rel_rep["lastUpdate"]
-        print("## Antigravity & AI-Dev Radar")
-        print(f"- Last checked: `{rel_rep.get('sinceDate') or lu.get('lastCheckedDate', 'unknown')}` (plugin v`{lu.get('pluginVersion', '?')}`, app v`{lu.get('lastAntigravityAppVersion', '') or '?'}`)")
-        if rel_rep.get("statePath"):
-            print(f"- State file: `{rel_rep['statePath']}`")
-        print(f"- Releases JSON: {rel_rep['sources']['releasesJson']}")
-        print(f"- Changelog MD: {rel_rep['sources']['changelogMd']}")
-        print(f"- Fetch status: {rel_rep['fetchStatus']} ({rel_rep.get('okCount', 0)}/{rel_rep.get('feedSourcesCount', 0)} feeds ok, {rel_rep.get('totalNewItems', 0)} new items)")
-        _print_release_summary(rel_rep)
-        quiet: list[str] = []
-        for fr in rel_rep.get("feedResults") or []:
-            if fr["status"] == "error":
-                print(f"\n#### {fr['name']} [ERROR]\n- {fr['error']}")
-            elif fr["items"]:
-                print(f"\n#### {fr['name']} ({len(fr['items'])} new)")
-                for it in fr["items"]:
-                    dt = f"[{it['date']}] " if it.get("date") else ""
-                    summ = f" - {it['summary']}" if it.get("summary") else ""
-                    print(f"- {dt}[{it['title']}]({it['url']}){summ}")
-            else:
-                quiet.append(fr["id"])
-        if quiet:
-            print(f"\n- Quiet feeds (0 new): {', '.join(f'`{q}`' for q in quiet)}")
-        search_srcs = rel_rep.get("searchSources") or []
-        if search_srcs:
-            print("\n### Search-Only Sources")
-            for ss in search_srcs:
-                print(f"- `{ss['id']}` ({ss['name']}): {ss['url']} | query: `{ss['searchQuery']}`")
-        if state_saved_to:
-            print(f"\n- State saved: `{state_saved_to}`")
-        emitted = True
-
-    if eval_rep is not None:
-        if emitted:
-            print()
-        snap = eval_rep["snapshot"]
-        prev = eval_rep.get("previous")
-        deltas = eval_rep.get("deltas") or {}
-        print("## Eval Telemetry Snapshot")
-        if eval_rep.get("brainWarning"):
-            print(f"> Warning: {eval_rep['brainWarning']}")
-        print(
-            f"- Timestamp: `{snap['timestamp']}` (plugin v`{snap['pluginVersion']}`, "
-            f"sessions={snap['sessions']}, entries={eval_rep['entryCount']})"
-        )
-        print(f"- History file: `{eval_rep['historyPath']}`")
-        print("| Metric | Current | Previous | Delta |")
-        print("| :--- | ---: | ---: | ---: |")
-        metrics = (
-            ("tokens/task", "tokensPerTask", ""),
-            ("Cold%", "coldPct", "%"),
-            ("msC%", "msCPct", "%"),
-            ("avgTurns", "avgTurns", ""),
-            ("retries", "retries", ""),
-        )
-        for label, key, suffix in metrics:
-            cur_val = snap[key]
-            prev_val = prev.get(key) if isinstance(prev, dict) else None
-            prev_str = f"{prev_val}{suffix}" if isinstance(prev_val, (int, float)) else "n/a"
-            print(f"| {label} | {cur_val}{suffix} | {prev_str} | {_fmt_delta(deltas.get(key), suffix)} |")
-        emitted = True
-
-    if model_check_rep is not None:
-        if emitted:
-            print()
-        print(format_model_check_markdown(model_check_rep))
-        emitted = True
-
-    if pruned_rep is not None and int(pruned_rep.get("deletedCount") or 0) > 0:
-        if emitted:
-            print()
-        print(f"- Pruned {pruned_rep['deletedCount']} stale guard-state file(s) (>{pruned_rep.get('maxAgeDays', 30)}d) from `{pruned_rep.get('dataDir', '')}`")
-        emitted = True
-
-    if portfolio_rep is not None:
-        if emitted:
-            print()
-        print(format_portfolio_markdown(portfolio_rep))
 
 
 def main(argv: list[str] | None = None) -> int:

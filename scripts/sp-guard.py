@@ -18,7 +18,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from _sp_common import (  # noqa: E402
+from _sp_common import atomic_write_text  # noqa: E402
+from _sp_shell import (  # noqa: E402, F401
     COMMAND_WRAPPERS,
     GIT_GLOBAL_FLAGS,
     GIT_GLOBAL_OPTS_WITH_ARG,
@@ -26,9 +27,12 @@ from _sp_common import (  # noqa: E402
     NEGATION_PREFIX_RE,
     SHELL_NAMES,
     SHELL_SEPARATORS,
+    TARGETED_TEST_ARG_RE,
     WORKTREE_WIPE_PATHSPECS,
-    atomic_write_text,
+    _has_targeted_js_arg,
+    _ran_sp_verify,
     detect_destructive_git,
+    detect_test_command_kind,
     is_affirmative_opt_in,
     shell_c_script as _shell_c_script,
     split_shell_segments as _split_shell_segments,
@@ -335,11 +339,6 @@ TEST_FILE_RE = re.compile(
     r"(?:^|/)(?:tests?|__tests__)/|\.(?:test|spec)\.[a-zA-Z0-9]+$|(?:^|/)test_[^/]+\.py$",
     re.IGNORECASE,
 )
-TARGETED_TEST_ARG_RE = re.compile(
-    r"\.(?:test|spec)\.[a-zA-Z0-9]+$|(?:^|/)(?:tests?|__tests__)/.+|"
-    r"(?:^|/)test_[^/]+\.py$|_test\.(?:py|go|rb)$|Test\.php$|Spec\.rb$|Tests?\.(?:java|kt|cs)$",
-    re.IGNORECASE,
-)
 
 
 def _is_test_file(target_key: str) -> bool:
@@ -366,128 +365,6 @@ def _is_subagent_or_wave_worker(payload: dict[str, Any], last_user: str) -> bool
         if str(payload.get(key) or "").strip() == "sp-wave-worker":
             return True
     return bool(WAVE_WORKER_PROMPT_RE.search(last_user.lstrip()))
-
-
-JS_TEST_SUBCMDS = {"run", "watch", "dev", "bench", "typecheck", "related", "list"}
-JS_TEST_FILTER_OPTS = {"-t", "--testnamepattern", "--testpathpattern", "--grep", "-g"}
-JS_TEST_OPTS_WITH_ARG = {
-    "-c", "--config", "-r", "--root", "--dir", "--reporter", "--reporters", "--outputfile",
-    "--pool", "--maxworkers", "--minworkers", "--maxconcurrency", "--environment", "--env",
-    "--mode", "--project", "--shard", "--testtimeout", "--hooktimeout", "--bail",
-    "--coverage.reporter", "--sequence.seed", "--setupfiles", "--timeout",
-}
-JS_BROAD_ARGS = {".", "./", "tests", "tests/", "test", "test/", "__tests__", "__tests__/"}
-
-
-def _has_targeted_js_arg(tokens: list[str]) -> bool:
-    i = 0
-    while i < len(tokens):
-        tok = tokens[i]
-        low = tok.lower()
-        if tok == "--":
-            i += 1
-            continue
-        if low in JS_TEST_FILTER_OPTS or any(low.startswith(opt + "=") for opt in JS_TEST_FILTER_OPTS):
-            return True
-        if low in JS_TEST_OPTS_WITH_ARG:
-            i += 2
-            continue
-        if tok.startswith("-"):
-            i += 1
-            continue
-        if low in JS_TEST_SUBCMDS or low in JS_BROAD_ARGS:
-            i += 1
-            continue
-        return True
-    return False
-
-
-def _ran_sp_verify(cmd: str) -> bool:
-    for seg in _split_shell_segments(cmd):
-        idx = _strip_wrappers(seg)
-        if any(Path(tok).name == "sp-verify.py" for tok in seg[idx:]):
-            return True
-    return False
-
-
-def detect_test_command_kind(cmd: str) -> str | None:
-    """Return 'full' for full-suite test runs, 'targeted' for scoped test runs, or None."""
-    kind: str | None = None
-    for seg in _split_shell_segments(cmd):
-        idx = _strip_wrappers(seg)
-        if idx >= len(seg):
-            continue
-        bin_name = Path(seg[idx]).name.lower()
-        rest = seg[idx + 1 :]
-        if bin_name in ("npm", "pnpm", "yarn", "bun"):
-            non_flag_idx = [(i, t) for i, t in enumerate(rest) if not t.startswith("-")]
-            sub = [t for _, t in non_flag_idx]
-            rest_after, sub_after = rest, sub
-            if sub and (sub[0] in ("exec", "dlx") or (bin_name == "bun" and sub[0] == "x")):
-                cut = non_flag_idx[0][0] + 1
-                rest_after = rest[cut:]
-                sub_after = sub[1:]
-            if sub_after[:2] == ["run", "test"] or (bin_name != "bun" and sub_after[:1] == ["test"]):
-                if "--" in rest_after and _has_targeted_js_arg(rest_after[rest_after.index("--") + 1 :]):
-                    kind = kind or "targeted"
-                else:
-                    return "full"
-            elif bin_name == "bun" and sub_after[:1] == ["test"]:
-                pos = rest_after.index("test")
-                if _has_targeted_js_arg(rest_after[pos + 1 :]):
-                    kind = kind or "targeted"
-                else:
-                    return "full"
-            elif sub_after[:2] in (["run", "test:unit"], ["run", "test:integration"]):
-                return "full"
-            elif sub_after and sub_after[0] in ("vitest", "jest"):
-                pos = rest_after.index(sub_after[0])
-                if _has_targeted_js_arg(rest_after[pos + 1 :]):
-                    kind = kind or "targeted"
-                else:
-                    return "full"
-        elif bin_name in ("npx", "bunx", "vitest", "jest"):
-            args: list[str] = []
-            if bin_name in ("npx", "bunx"):
-                non_flag_idx = [(i, t) for i, t in enumerate(rest) if not t.startswith("-")]
-                if non_flag_idx and Path(non_flag_idx[0][1]).name.lower() in ("vitest", "jest"):
-                    args = rest[non_flag_idx[0][0] + 1 :]
-                else:
-                    continue
-            else:
-                args = rest
-            if _has_targeted_js_arg(args):
-                kind = kind or "targeted"
-            else:
-                return "full"
-        elif bin_name == "pytest" or (bin_name in ("python", "python3") and "-m" in rest):
-            py_args: list[str] | None = None
-            if bin_name == "pytest":
-                py_args = rest
-            else:
-                m_idx = rest.index("-m")
-                if m_idx + 1 < len(rest) and rest[m_idx + 1] in ("pytest", "unittest"):
-                    py_args = rest[m_idx + 2 :]
-            if py_args is not None:
-                non_flags = [t for t in py_args if not t.startswith("-")]
-                if any("*" not in t and (TARGETED_TEST_ARG_RE.search(t) or "::" in t or t.endswith(".py")) for t in non_flags):
-                    kind = kind or "targeted"
-                else:
-                    return "full"
-        elif bin_name == "phpunit":
-            non_flags = [t for t in rest if not t.startswith("-")]
-            if any(TARGETED_TEST_ARG_RE.search(t) or t.endswith(".php") for t in non_flags):
-                kind = kind or "targeted"
-            else:
-                return "full"
-        elif bin_name == "go" and rest and rest[0] == "test":
-            go_args = rest[1:]
-            non_flags = [t for t in go_args if not t.startswith("-")]
-            if "-run" in go_args or any(t.startswith("-run=") for t in go_args) or any(t not in ("./...", "...") for t in non_flags):
-                kind = kind or "targeted"
-            else:
-                return "full"
-    return kind
 
 
 def handle_pre_tool_use(payload: dict[str, Any], policy: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
